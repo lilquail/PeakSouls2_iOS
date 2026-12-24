@@ -9,11 +9,14 @@ typedef enum {
 static inline PSHomeStep PSHomeNext(int reading, int signingIn, int gameReady,
                                     int online, int ticket, int steamFolder) {
     if (reading) return PSHomeReading;
+    // Both folders and a usable ownership ticket are sufficient for local
+    // play while the remembered Steam connection recovers.
+    if (gameReady && steamFolder && ticket) return PSHomePlay;
     if (signingIn) return PSHomeSigningIn;
     if (!online) return PSHomeSignIn;
     if (!ticket) return PSHomeOwnership;
     if (!gameReady) return PSHomeGameFolder;
-    return steamFolder ? PSHomePlay : PSHomeSteamFolder;
+    return PSHomeSteamFolder;
 }
 
 typedef enum {

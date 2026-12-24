@@ -73,6 +73,8 @@ The first build translates the game, compiles the ARM64 library, runs the tests 
 
 On later launches, the home screen shows your Steam connection and selected display mode. Tap the stethoscope for **Diagnostics**, or open **Options → Last Startup Report** to review the previous session.
 
+**Switching apps.** Choose **Connect and remember** to let PeakSouls reconnect automatically. With both folders set up, **Steam Verified** means you can tap **Play** while the connection recovers. PeakSouls holds the ownership ticket in memory until it expires, you disconnect, or the app closes. Opening a fresh copy of the app checks ownership again. Downloads need a live Steam connection.
+
 **Saves.** Open **Files → On My iPhone → PeakSouls → Saves**. Scholar creates a `DarkSoulsII` folder there with a profile subfolder for your `.sl2` file. Quit to the title screen and stop the game before copying or restoring saves. Keep a backup outside the app. Older builds’ private saves stay where they were and are not imported.
 
 ## Development

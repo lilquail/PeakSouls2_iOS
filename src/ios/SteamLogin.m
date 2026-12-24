@@ -5,6 +5,10 @@
 // No access to a folder, the guest, dev server, pasteboard or report buffers.
 // All state transitions and URLSession completions run on the main queue.
 static uint64_t nowMS(void) { return (uint64_t)(CACurrentMediaTime()*1000); }
+static uint64_t unixSeconds(void) {
+    struct timespec t;
+    return !clock_gettime(CLOCK_REALTIME,&t) && t.tv_sec>0 ? (uint64_t)t.tv_sec : 0;
+}
 static PSBytes view(NSData *d) {
     return d.length>1048576 ? (PSBytes){0} : (PSBytes){d.bytes,(unsigned)d.length};
 }
@@ -162,9 +166,8 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     BOOL userDisconnected,autoConnectPending;
     unsigned reconnectAttempts;
     PSCM cm;
-    uint64_t cachedSteamId;
-    uint32_t cachedTicketLen;
-    uint8_t cachedTicket[1024];
+    PSNativeSteamSession cached;
+    uint32_t ticketExpiry;
     uint64_t nextBeat,liveUntil,queryDeadline;
     uint64_t depotJob,depotDeadline;
     unsigned depotAction;
@@ -180,9 +183,14 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     hasSaved=SecItemCopyMatching((__bridge CFDictionaryRef)item(),0)==0;
 }
 - (BOOL)busy { return (session && (!cm.session || closing)) || autoConnectPending; }
-- (BOOL)online { return (cm.session && !closing) || (cachedTicketLen>=50 && autoConnectPending); }
+- (BOOL)online { return cm.session && !closing; }
 - (BOOL)saved { return hasSaved; }
-- (BOOL)canDownload { return socket && !closing && PSCMCanDownload(&cm); }
+- (BOOL)canDownload {
+    if (!socket || closing || !PSCMCanDownload(&cm)) return 0;
+    if (!ticketExpiry) return 1; // Unrecognized layouts are live-only.
+    uint64_t now=unixSeconds();
+    return now && now<ticketExpiry;
+}
 - (void)finishDepot:(BOOL)success {
     void (^completion)(const PSDepotAccess *)=depotCompletion;
     depotCompletion=nil;
@@ -223,48 +231,59 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     [self sendDepot:PS_CDN_TOKEN server:server];
 }
 - (BOOL)inLibrary {
-    if (cm.session && !closing) return cm.library==PS_LIBRARY_LISTED;
-    return cachedTicketLen>=50;
+    return self.online && cm.library==PS_LIBRARY_LISTED;
 }
 - (BOOL)checkingOwnership {
     return cm.session && !closing &&
         (cm.library==PS_LIBRARY_PENDING || cm.ticketState==PS_TICKET_PENDING);
 }
 - (BOOL)hasTicket {
-    if (cm.session && !closing && cm.ticketState==PS_TICKET_RECEIVED &&
-        cm.ticketLength>=50 && cm.ticketLength<=sizeof cm.ticket)
-        return 1;
-    return cachedSteamId && cachedTicketLen>=50 && cachedTicketLen<=sizeof cachedTicket;
+    if (self.canDownload) return 1;
+    // Bridge only an automatic reconnect for the same remembered account.
+    // An explicit refresh, cancellation or negative reply invalidates the cache.
+    if (!cached.steamId || !ticketExpiry || closing || userDisconnected || !hasSaved ||
+        !(autoConnectPending || usingSaved) || (cm.user && cm.user!=cached.steamId) ||
+        (cm.session && cm.library!=PS_LIBRARY_PENDING)) return 0;
+    uint64_t now=unixSeconds();
+    return now && now<ticketExpiry;
+}
+- (void)updateOwnership {
+    if (cm.library==PS_LIBRARY_LISTED && cm.ticketState==PS_TICKET_NONE) {
+        PSBytes prior={cached.ticket,cached.ticketLength};
+        if (usingSaved && PSCMResumeTicket(&cm,prior,unixSeconds())) return;
+        [self clearCachedTicket];
+        [self command:PS_CM_OWNERSHIP];
+        return;
+    }
+
+    [self clearCachedTicket];
+    if (!PSCMCanDownload(&cm)) return;
+    ticketExpiry=PSCMTicketExpiry((PSBytes){cm.ticket,cm.ticketLength},cm.user);
+    if (!ticketExpiry) return;
+    if (unixSeconds()>=ticketExpiry) {
+        [self clearCachedTicket];
+        cm.ticketState=PS_TICKET_FAILED;
+        return;
+    }
+    if (hasSaved) [self fillNativeSession:&cached];
 }
 - (BOOL)fillNativeSession:(PSNativeSteamSession *)out {
-    if (!out) return 0;
-    if (cm.session && !closing && cm.ticketState==PS_TICKET_RECEIVED &&
-        cm.ticketLength>=50 && cm.ticketLength<=sizeof cm.ticket && cm.user) {
+    if (!out || !self.hasTicket) return 0;
+    if (cm.ticketState==PS_TICKET_RECEIVED) {
         *out=(PSNativeSteamSession){0};
         out->steamId=cm.user;
         out->appId=PS_SCHOLAR_APP_ID;
         out->ticketLength=cm.ticketLength;
         __builtin_memcpy(out->ticket,cm.ticket,cm.ticketLength);
-        return 1;
-    }
-    if (cachedSteamId && cachedTicketLen>=50 && cachedTicketLen<=sizeof cachedTicket) {
-        *out=(PSNativeSteamSession){0};
-        out->steamId=cachedSteamId;
-        out->appId=PS_SCHOLAR_APP_ID;
-        out->ticketLength=cachedTicketLen;
-        __builtin_memcpy(out->ticket,cachedTicket,cachedTicketLen);
-        return 1;
-    }
-    return 0;
+    } else *out=cached;
+    return 1;
 }
 - (void)clearCachedTicket {
-    cachedSteamId=0;
-    cachedTicketLen=0;
-    clearBytes(cachedTicket,sizeof cachedTicket);
+    ticketExpiry=0;
+    clearBytes(&cached,sizeof cached);
 }
 - (unsigned)library {
-    if (cm.session && !closing) return cm.library;
-    return cachedTicketLen>=50 ? PS_LIBRARY_LISTED : cm.library;
+    return cm.library;
 }
 - (NSString *)ownershipSummary {
     if (self.hasTicket) return @"iPhone Steam received the Scholar ownership ticket.";
@@ -308,6 +327,7 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     autoConnectPending=0;
     reconnectAttempts=0;
     notice=nil;
+    [self clearCachedTicket];
     [self dropTransport];
     [host steamDidChange];
 }
@@ -329,7 +349,8 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     [self connect:nil persist:1];
 }
 - (void)scheduleAutoReconnect:(double)delay {
-    if (!hasSaved || userDisconnected || session || autoConnectPending || reconnectAttempts>=5) return;
+    if (!foreground || gameRunning || !hasSaved || userDisconnected || session ||
+        autoConnectPending || reconnectAttempts>=5) return;
     autoConnectPending=1;
     [host steamDidChange];
     [self performSelector:@selector(runAutoReconnect) withObject:nil afterDelay:delay];
@@ -338,10 +359,7 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     if (!autoConnectPending) return;
     autoConnectPending=0;
     if (!hasSaved || userDisconnected || session || closing) { [host steamDidChange]; return; }
-    if (!foreground) {
-        [self scheduleAutoReconnect:1.0];
-        return;
-    }
+    if (!foreground || gameRunning) return;
     ++reconnectAttempts;
     [self connect:nil persist:1];
 }
@@ -393,6 +411,7 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     // User cancellation already invalidated the task, so its completion
     // cannot reach here. iOS may also cancel a task during an app switch.
     BOOL suspended=switched && [error.domain isEqualToString:NSURLErrorDomain] && error.code==NSURLErrorCancelled;
+    if (usingSaved && (suspended || interrupted(error))) { [self clientError:error]; return; }
     if ((suspended || interrupted(error)) && [self recoverPoll]) return;
     [self fail:[NSString stringWithFormat:@"%@ failed (network %ld).",operation,(long)error.code]];
 }
@@ -405,6 +424,7 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
         if (session) [self performSelector:@selector(tick) withObject:nil afterDelay:1.0];
         return;
     }
+    if (usingSaved && now>=timeout) { [self clientError:nil]; return; }
     if (guard.deadline && now>=guard.deadline) {
         [self finish:@"The two-minute Steam Guard request expired. No sign-in saved."];
         return;
@@ -421,20 +441,25 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     if (session) [self performSelector:@selector(tick) withObject:nil afterDelay:0.4];
 }
 - (void)active:(BOOL)active {
+    if (foreground==active) return;
     foreground=active;
     if (!active && session) switched=1;
+    if (!active && autoConnectPending) {
+        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(runAutoReconnect) object:nil];
+        autoConnectPending=0;
+    }
     if (active) {
         if (cm.session && socket && !closing) {
-            // Verify WebSocket survived iOS background suspension; auto-reconnect if dead.
-            NSURLSessionWebSocketTask *task=socket;
-            [task sendPingWithPongReceiveHandler:^(NSError *err) {
-                if (task!=self->socket || self->closing) return;
-                if (err) [self clientError:err];
-                else self->liveUntil=nowMS()+4000*(self->cm.heartbeat ? self->cm.heartbeat : 15)+30000;
-            }];
+            // An overdue tick can run before the first pong after suspension.
+            // Give a stale connection one short probe before replacing it.
+            uint64_t now=nowMS();
+            liveUntil=now+5000;
+            if ((cm.query || cm.ticketJob) && queryDeadline<now+5000) queryDeadline=now+5000;
+            if (now>=nextBeat) [self sendHeartbeat:now];
+            else [self probeClient];
         } else if (hasSaved && !userDisconnected && !session && !autoConnectPending && !gameRunning) {
             reconnectAttempts=0;
-            [self scheduleAutoReconnect:0.35];
+            [self scheduleAutoReconnect:0.1];
         }
         if (notice && !gameRunning) [self displayNotice];
     }
@@ -611,6 +636,7 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     autoConnectPending=0;
     account=[name dataUsingEncoding:4];
     usingSaved=!name && persist && hasSaved;
+    if (!usingSaved) [self clearCachedTicket];
     if (!usingSaved && (!account.length || account.length>64)) { [self finish:@"Check the Steam account name."]; return; }
     remember=persist;
     NSURLSessionConfiguration *cfg=[NSURLSessionConfiguration ephemeralSessionConfiguration];
@@ -685,8 +711,11 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     }];
 }
 - (void)resumeSaved {
-    // Read only our own device-local item, on explicit user action and
-    // after connecting to a validated CM. Never expose it to a guest DLL.
+    // Read the remembered account only after connecting to a validated CM.
+    // Never expose it to a guest DLL.
+    // If the phone locked during the handshake, wait for the next activation
+    // instead of treating a locked Keychain as a failed sign-in.
+    if (!foreground) { [self dropTransport]; return; }
     NSDictionary *query=keychainQuery((__bridge id)kSecReturnData,(__bridge id)kCFBooleanTrue,nil,nil);
     CFTypeRef found=0;
     int err=SecItemCopyMatching((__bridge CFDictionaryRef)query,&found);
@@ -703,13 +732,26 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     if (hasSaved && !userDisconnected && reconnectAttempts<5) {
         [self dropTransport];
         // Rotate past flaky CM servers with gentle exponential backoff.
-        double delay=1.5*(double)(1u<<(reconnectAttempts<4 ? reconnectAttempts : 4));
-        if (delay>25.0) delay=25.0;
+        double delay=reconnectAttempts ? 1.5*(double)(1u<<(reconnectAttempts-1)) : 0.25;
         [self scheduleAutoReconnect:delay];
         return;
     }
     [self finish:[NSString stringWithFormat:@"Steam disconnected (network %ld). %@",(long)error.code,
         hasSaved ? @"Tap Connect to resume." : @"Sign in to reconnect."]];
+}
+- (void)sendHeartbeat:(uint64_t)now {
+    nextBeat=now+1000*cm.heartbeat;
+    [self command:PS_CM_HEARTBEAT];
+}
+- (void)probeClient {
+    // A successful write can be buffered. Only an inbound message or pong
+    // establishes that the remote endpoint is still responding.
+    NSURLSessionWebSocketTask *task=socket;
+    [task sendPingWithPongReceiveHandler:^(NSError *error) {
+        if (task!=self->socket || self->closing) return;
+        if (error) [self clientError:error];
+        else self->liveUntil=nowMS()+4000*self->cm.heartbeat+30000;
+    }];
 }
 - (void)command:(unsigned)action {
     if (!cm.session || closing || !socket) return;
@@ -731,16 +773,7 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
         if (task!=self->socket) return;
         if (action==PS_CM_DISCONNECT) [self cancel];
         else if (error && !self->closing) [self clientError:error];
-        else if (action==PS_CM_HEARTBEAT && !self->closing) {
-            // Valve's ClientHeartBeat is one-way; pair it with an RFC 6455 WebSocket ping
-            // so liveUntil tracks real transport liveness instead of expiring during gameplay.
-            self->liveUntil=nowMS()+4000*(self->cm.heartbeat ? self->cm.heartbeat : 15)+30000;
-            [task sendPingWithPongReceiveHandler:^(NSError *pongErr) {
-                if (task!=self->socket || self->closing) return;
-                if (pongErr) [self clientError:pongErr];
-                else self->liveUntil=nowMS()+4000*(self->cm.heartbeat ? self->cm.heartbeat : 15)+30000;
-            }];
-        }
+        else if (action==PS_CM_HEARTBEAT && !self->closing) [self probeClient];
     }];
 }
 - (void)checkOwnership {
@@ -748,6 +781,7 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
 }
 - (void)serviceClient:(uint64_t)now {
     if (depotJob && now>=depotDeadline) [self cancelDepot];
+    if (!foreground) return;
     if (!cm.session) {
         if (now>=timeout) {
             if (hasSaved && !userDisconnected && reconnectAttempts<5) {
@@ -768,11 +802,16 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
         }
         return;
     }
-    if (now>=queryDeadline && PSCMExpireQuery(&cm)) [host steamDidChange];
-    if (foreground && now>=nextBeat) {
-        nextBeat=now+1000*(cm.heartbeat ? cm.heartbeat : 15);
-        [self command:PS_CM_HEARTBEAT];
+    if (now>=queryDeadline && PSCMExpireQuery(&cm)) {
+        [self clearCachedTicket];
+        [host steamDidChange];
     }
+    if (!gameRunning && ticketExpiry && unixSeconds()>=ticketExpiry) {
+        [self clearCachedTicket];
+        if (cm.ticketState==PS_TICKET_RECEIVED) [self command:PS_CM_LOOKUP];
+        else [host steamDidChange];
+    }
+    if (now>=nextBeat) [self sendHeartbeat:now];
 }
 - (void)receiveClient {
     NSURLSessionWebSocketTask *task=socket;
@@ -807,7 +846,6 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
                 [self scheduleAutoReconnect:2.0];
                 return;
             }
-            [self clearCachedTicket];
             [self finish:[NSString stringWithFormat:@"Steam %@ (result %u). %@",
                 self->cm.session ? @"ended the session" : @"declined client logon",reason,
                 self->usingSaved ? @"If the saved sign-in expired, remove it and sign in again." : @"Tap Connect to retry."]];
@@ -825,20 +863,14 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
         if (connected) {
             self->reconnectAttempts=0;
             self->nextBeat=now+1000*(next.heartbeat ? next.heartbeat : 15);
+            if (self->cached.steamId!=next.user) [self clearCachedTicket];
             if (self->saveFailed) {
                 self->notice=@"Steam is online. Keychain couldn’t save this sign-in, so it only lasts for this connection.";
                 [self displayNotice];
             }
             [self command:PS_CM_LOOKUP];
         } else if (updated) {
-            if (self->cm.ticketState==PS_TICKET_RECEIVED &&
-                self->cm.ticketLength>=50 && self->cm.ticketLength<=sizeof self->cachedTicket && self->cm.user) {
-                self->cachedSteamId=self->cm.user;
-                self->cachedTicketLen=self->cm.ticketLength;
-                __builtin_memcpy(self->cachedTicket,self->cm.ticket,self->cm.ticketLength);
-            }
-            if (self->cm.library==PS_LIBRARY_LISTED && !self->cm.ticketJob && !self->cm.ticketState)
-                [self command:PS_CM_OWNERSHIP];
+            [self updateOwnership];
             [self->host steamDidChange];
         }
         if (self->socket==task && !self->closing) [self receiveClient];
@@ -865,6 +897,7 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     if (self.online) {
         if (!cm.query) [a addAction:[UIAlertAction actionWithTitle:@"Refresh library" style:0 handler:^(UIAlertAction *action){
             (void)action;
+            [self clearCachedTicket];
             [self command:PS_CM_LOOKUP];
         }]];
         [a addAction:[UIAlertAction actionWithTitle:@"Disconnect" style:0 handler:^(UIAlertAction *action){

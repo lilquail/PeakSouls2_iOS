@@ -14,14 +14,6 @@ extern int close(int);
 enum { O_RDONLY=0, O_NOFOLLOW=0x100, O_NONBLOCK=4, SEEK_SET=0, SEEK_END=2 };
 #endif
 
-#if __has_include(<time.h>)
-#include <time.h>
-#else
-struct timespec { long tv_sec, tv_nsec; };
-extern int clock_gettime(int, struct timespec *);
-enum { CLOCK_REALTIME=0 };
-#endif
-
 static uint64_t sampleClock(unsigned wall) {
     if (!wall) return (uint64_t)(CACurrentMediaTime()*1000000000.0);
     struct timespec t;

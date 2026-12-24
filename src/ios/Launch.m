@@ -34,7 +34,7 @@ enum {
 @end
 
 BOOL PSOfferLaunch(PSSteamLogin *login, PSGameFolder *folder) {
-    return !login.busy && [PSGameFolder hasBookmark] &&
+    return (!login.busy || login.hasTicket) && [PSGameFolder hasBookmark] &&
            (!folder || (folder->saved && folder->passed));
 }
 
@@ -369,7 +369,7 @@ enum { rows = 6 };
         icon = PSDS2IconDownload;
         break;
     case PSHomePlay:
-        headline.text = @"Steam Connected";
+        headline.text = login.canDownload ? @"Steam Connected" : @"Steam Verified";
         detail.text = nil;
         icon = PSDS2IconPlay;
         badgeColor = good;
@@ -384,7 +384,7 @@ enum { rows = 6 };
     }
     badge.kind = ready ? PSDS2IconCheck : icon;
     badge.colorRGB = badgeColor;
-    [self progressSteps:step count:ready ? 0 : 3 spinning:reading || login.busy || checking
+    [self progressSteps:step count:ready ? 0 : 3 spinning:reading || (!ready && login.busy) || checking
                 fillRGB:issue ? bad : crimson];
     [self action:cta icon:ready ? PSDS2IconPlay : PSDS2IconNone primary:primaryCTA
          enabled:!reading && !checking];

@@ -325,6 +325,34 @@ int PSCMSaved(PSBytes record,PSBytes *name,PSBytes *renewal) {
     return 1;
 }
 
+// SteamKit Resources/Structs/steam3_appticket.hsl, OWNERSHIPTICKET.
+// Read the little-endian metadata only to restrict reuse. The source must
+// be this process's matched CM reply, never a file or a caller's import.
+uint32_t PSCMTicketExpiry(PSBytes ticket,uint64_t user) {
+    if (!user || !ticket.p || ticket.n<50+128 || ticket.n>sizeof ((PSCM *)0)->ticket) return 0;
+    uint32_t length,app,issued,expires;
+    uint64_t owner;
+    __builtin_memcpy(&length,ticket.p,4);
+    __builtin_memcpy(&owner,ticket.p+8,8);
+    __builtin_memcpy(&app,ticket.p+16,4);
+    __builtin_memcpy(&issued,ticket.p+32,4);
+    __builtin_memcpy(&expires,ticket.p+36,4);
+    if (length!=ticket.n-128 || owner!=user || app!=PS_SCHOLAR_APP_ID ||
+        !issued || expires<=issued) return 0;
+    return expires;
+}
+
+int PSCMResumeTicket(PSCM *cm,PSBytes ticket,uint64_t now) {
+    // A reconnect still needs a new, positive library response for this user.
+    if (!cm->session || cm->library!=PS_LIBRARY_LISTED || cm->query || cm->ticketJob ||
+        cm->ticketState!=PS_TICKET_NONE || !now || now>=PSCMTicketExpiry(ticket,cm->user)) return 0;
+    __builtin_memcpy(cm->ticket,ticket.p,ticket.n);
+    cm->ticketLength=ticket.n;
+    cm->ticketState=PS_TICKET_RECEIVED;
+    cm->ticketResult=1;
+    return 1;
+}
+
 int PSCMLogon(PSFrame *f,PSBytes name,PSBytes renewal,uint32_t instance,int remember) {
     f->n=0;
     if (!name.p || !name.n || name.n>64 || !renewal.p || !renewal.n || renewal.n>8192 || !instance) return 0;

@@ -1,4 +1,12 @@
 #pragma once
+#if __has_include(<time.h>)
+#include <time.h>
+#else
+struct timespec { long tv_sec, tv_nsec; };
+extern int clock_gettime(int, struct timespec *);
+enum { CLOCK_REALTIME=0 };
+#endif
+
 // With Xcode prefer Apple's headers. Windows only needs the public declarations
 // used by this probe. All the implementations are supplied by the device.
 #if __has_include(<UIKit/UIKit.h>)

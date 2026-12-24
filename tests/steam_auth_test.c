@@ -269,6 +269,54 @@ static void native_session(void) {
     assert(!cm.user && !cm.session && !cm.library && !PSCMCommand(&out,&cm,PS_CM_LOOKUP,7));
 }
 
+static void ownership_on_reconnect(void) {
+    // Opaque test data for the metadata filter only. The game still verifies
+    // the signature on real ownership tickets on every launch.
+    const uint64_t user=0x0110000100000021ULL;
+    uint8_t bytes[50+128]={50,0,0,0,4,0,0,0,33,0,0,0,1,0,16,1,196,29,5,0};
+    bytes[32]=10;
+    bytes[36]=100;
+    PSBytes prior={bytes,sizeof bytes};
+    assert(PSCMTicketExpiry(prior,user)==100);
+    assert(!PSCMTicketExpiry(prior,user+1));
+    assert(!PSCMTicketExpiry((PSBytes){0},user));
+    for (unsigned n=0;n<sizeof bytes;n++) assert(!PSCMTicketExpiry((PSBytes){bytes,n},user));
+    bytes[16]++;
+    assert(!PSCMTicketExpiry(prior,user));
+    bytes[16]--;
+    bytes[32]=100;
+    assert(!PSCMTicketExpiry(prior,user));
+    bytes[32]=10;
+
+    PSCM cm={.user=user,.library=PS_LIBRARY_LISTED};
+    assert(!PSCMResumeTicket(&cm,prior,50));
+    cm.session=7;
+    for (unsigned library=PS_LIBRARY_UNKNOWN;library<=PS_LIBRARY_FAILED;library++) {
+        cm.library=library;
+        if (library!=PS_LIBRARY_LISTED) assert(!PSCMResumeTicket(&cm,prior,50));
+    }
+    cm.library=PS_LIBRARY_LISTED;
+    cm.user++;
+    assert(!PSCMResumeTicket(&cm,prior,50));
+    cm.user=user;
+    assert(!PSCMResumeTicket(&cm,prior,0));
+    assert(!PSCMResumeTicket(&cm,prior,100));
+    assert(!PSCMResumeTicket(&cm,prior,101));
+    cm.query=3;
+    assert(!PSCMResumeTicket(&cm,prior,50));
+    cm.query=0;
+    cm.ticketState=PS_TICKET_FAILED;
+    assert(!PSCMResumeTicket(&cm,prior,50));
+    cm.ticketState=PS_TICKET_NONE;
+    assert(!PSCMCanDownload(&cm));
+    assert(PSCMResumeTicket(&cm,prior,99));
+    assert(cm.ticketLength==sizeof bytes && !memcmp(cm.ticket,bytes,sizeof bytes));
+    assert(!PSCMResumeTicket(&cm,prior,99));
+    assert(PSCMCanDownload(&cm));
+    cm.session=0;
+    assert(!PSCMCanDownload(&cm));
+}
+
 static void depot_jobs(void) {
     PSCM cm={.user=42,.session=73,.library=PS_LIBRARY_LISTED};
     PSFrame packet;
@@ -331,6 +379,7 @@ static void depot_jobs(void) {
 
 int main(void) {
     depot_jobs();
+    ownership_on_reconnect();
     routing();
     approval();
     interrupted_poll();

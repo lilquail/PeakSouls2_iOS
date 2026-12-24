@@ -34,6 +34,10 @@ int PSCMCommand(PSFrame *,PSCM *,unsigned action,uint64_t job);
 int PSCMExpireQuery(PSCM *);
 int PSCMRead(PSCM *,PSBytes frame,unsigned *status);
 int PSCMSaved(PSBytes record,PSBytes *account,PSBytes *renewal);
+// Only for ownership tickets already received on a verified Steam connection.
+// The game's own verification still receives the full, unmodified ticket.
+uint32_t PSCMTicketExpiry(PSBytes ticket,uint64_t user);
+int PSCMResumeTicket(PSCM *,PSBytes ticket,uint64_t now);
 
 // Content jobs use the live CM session only. Never persist their responses.
 enum { PS_DEPOT_KEY, PS_MANIFEST_CODE, PS_CDN_TOKEN };

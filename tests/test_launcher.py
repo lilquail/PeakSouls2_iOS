@@ -35,12 +35,12 @@ int main(void) {
     for (int i=0;i<64;i++) {
         int step=PSHomeNext(i&1,i&2,i&4,i&8,i&16,i&32);
         if (i&1) assert(step==PSHomeReading);
+        else if ((i&4) && (i&16) && (i&32)) assert(step==PSHomePlay);
         else if (i&2) assert(step==PSHomeSigningIn);
         else if (!(i&8)) assert(step==PSHomeSignIn);
         else if (!(i&16)) assert(step==PSHomeOwnership);
         else if (!(i&4)) assert(step==PSHomeGameFolder);
-        else if (!(i&32)) assert(step==PSHomeSteamFolder);
-        else assert(step==PSHomePlay);
+        else assert(step==PSHomeSteamFolder);
     }
     screen(320,568,0,20,0,0);
     screen(568,320,0,0,0,0);
