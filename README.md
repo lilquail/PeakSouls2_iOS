@@ -6,7 +6,7 @@ PeakSouls lets you play your Steam copy of *Dark Souls II: Scholar of the First 
 
 This is the first playable preview. You can watch the opening movie, create a character, light a bonfire and fast travel. There’s still a lot of Drangleic to test.
 
-> **Bring your own game.** You need the Steam edition of Scholar, a Windows PC and a way to sign and sideload an iPhone app. This repository contains the tools and runtime. Game files, translated game code and installable apps stay on your own devices.
+> **Bring your own game.** You need the Steam edition of Scholar, a Windows PC and a way to sign and sideload an iPhone app. This repository contains the tools and runtime. Game files, translated game code and installable apps stay on your own devices. I plan on making the setup easier in the future :P
 
 ## What to expect
 
