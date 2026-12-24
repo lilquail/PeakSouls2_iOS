@@ -57,6 +57,11 @@ enum {
     FM_STATE_INFOONLY = 32,
     FM_FINISHED = 4,
     FM_INVALID = 36,
+    FM_EVENT_FAILED = 83,
+    FM_STEAL_OLDEST = 1,
+    FM_STEAL_NEWEST = 2,
+    FM_STEAL_QUIETEST = 3,
+    FM_REJECT_NEW = 4,
     // Fallback silent-cue duration (in EventSystem::update ticks) when an event
     // has no decoded sample available, so menus/cutscenes never stall.
     FM_CUE_UPDATES = 8,
@@ -143,10 +148,11 @@ typedef struct {
     uint64_t vtable;
     char name[64];
     float volume;
-    float pitch;
+    float pitch_raw;
     uint8_t muted;
     uint8_t paused;
     uint8_t vol_overridden;
+    uint8_t pitch_overridden;
     uint8_t in_use;
     uint8_t index;
 } FMCategory;
@@ -200,6 +206,7 @@ static void fm_locks_ensure(void) { InitOnceExecuteOnce(&g_fm_lock_once, fm_lock
 static void loose_lock(void) { fm_locks_ensure(); EnterCriticalSection(&g_loose_cs); }
 static void loose_unlock(void) { LeaveCriticalSection(&g_loose_cs); }
 static void fm_lock(void) { fm_locks_ensure(); EnterCriticalSection(&g_fm_cs); }
+static int fm_try_lock(void) { fm_locks_ensure(); return TryEnterCriticalSection(&g_fm_cs); }
 static void fm_unlock(void) { LeaveCriticalSection(&g_fm_cs); }
 #else
 #include <pthread.h>
@@ -208,18 +215,42 @@ static pthread_mutex_t g_fm_mu = PTHREAD_MUTEX_INITIALIZER;
 static void loose_lock(void) { pthread_mutex_lock(&g_loose_mu); }
 static void loose_unlock(void) { pthread_mutex_unlock(&g_loose_mu); }
 static void fm_lock(void) { pthread_mutex_lock(&g_fm_mu); }
+static int fm_try_lock(void) { return !pthread_mutex_trylock(&g_fm_mu); }
 static void fm_unlock(void) { pthread_mutex_unlock(&g_fm_mu); }
 #endif
 static FMStreamLru g_stream_lru[FM_STREAM_LRU];
 static uint64_t g_stream_lru_clock;
 static _Atomic uint64_t g_fmod_perf_ns, g_fmod_perf_calls;
 static _Atomic unsigned g_starts, g_started, g_audible, g_steals, g_bank_unloads;
+static uint64_t g_voice_start_seq;
+enum { FM_RECENT = 16 };
+typedef struct {
+    char name[11];
+    uint8_t spatial, position_update;
+} FMRecentEffect;
+static FMRecentEffect recent_effects[FM_RECENT];
 
 // Safe to call from the UI even if a guest thread is stuck inside FMOD.
 void PSRecompFmodReport(char *out, unsigned capacity) {
-    snprintf(out, capacity, "FMOD starts %u, returned %u, mixed %u, replaced %u, bank unloads %u",
+    int n = snprintf(out, capacity, "FMOD starts %u, returned %u, mixed %u, replaced %u, bank unloads %u",
              atomic_load(&g_starts), atomic_load(&g_started), atomic_load(&g_audible),
              atomic_load(&g_steals), atomic_load(&g_bank_unloads));
+    if (n < 0 || (unsigned)n >= capacity || !fm_try_lock()) return;
+    FMRecentEffect snapshot[FM_RECENT];
+    memcpy(snapshot, recent_effects, sizeof snapshot);
+    uint64_t last = g_voice_start_seq;
+    fm_unlock();
+    int first = 1;
+    for (unsigned i = 1; i <= FM_RECENT && (unsigned)n < capacity; ++i) {
+        const FMRecentEffect *e = &snapshot[(last + i) % FM_RECENT];
+        if (!e->name[0]) continue;
+        int written = snprintf(out + n, capacity - n, "%s%s/%s%s",
+            first ? "\nRecent effects (* position updated) " : " ", e->name,
+            e->spatial ? "3D" : "2D", e->position_update ? "*" : "");
+        if (written < 0) break;
+        n += written;
+        first = 0;
+    }
 }
 
 static uint64_t fmod_now_ns(void) {
@@ -257,7 +288,6 @@ static float g_listener_fwd[3] = {0.0f, 0.0f, 1.0f};
 static float g_listener_up[3]  = {0.0f, 1.0f, 0.0f};
 
 static unsigned project_count, key_count, next_voice;
-static uint64_t g_voice_start_seq;
 
 // All guest-facing handles start with a vtable. Validate the whole handle
 // before treating it as a particular type, including on the error paths.
@@ -401,13 +431,18 @@ static int resolve_audio_file(const char *rel_in, char *out, size_t cap) {
     return 0;
 }
 
+// FMOD Designer stores signed, logarithmic pitch offsets in FEV records.
+// One raw unit spans four octaves. The mixer takes a linear frequency ratio.
+enum { FM_PITCH_RAW, FM_PITCH_OCTAVES, FM_PITCH_SEMITONES, FM_PITCH_TONES };
+static const float pitch_units_per_raw[] = { 1.0f, 4.0f, 48.0f, 24.0f };
+
+static float pitch_to_raw(float pitch, uint32_t units) {
+    if (units > FM_PITCH_TONES || !isfinite(pitch)) return 0.0f;
+    return pitch / pitch_units_per_raw[units];
+}
+
 static float pitch_units_to_mult(float pitch, uint32_t units) {
-    switch (units) {
-        case 1: return powf(2.0f, pitch);         // FMOD_EVENT_PITCHUNITS_OCTAVES
-        case 2: return powf(2.0f, pitch / 12.0f); // FMOD_EVENT_PITCHUNITS_SEMITONES
-        case 3: return powf(2.0f, pitch / 6.0f);  // FMOD_EVENT_PITCHUNITS_TONES
-        default: return pitch > 0.01f ? pitch : 1.0f; // RAW
-    }
+    return powf(2.0f, pitch_to_raw(pitch, units) * pitch_units_per_raw[FM_PITCH_OCTAVES]);
 }
 
 static uint8_t infer_category_for_name(const char *name) {
@@ -434,7 +469,6 @@ static FMCategory *get_or_create_category_locked(const char *name) {
             cat->vtable = (uintptr_t)g_fmod_vtbl_category;
             snprintf(cat->name, sizeof(cat->name), "%s", name);
             cat->volume = 1.0f;
-            cat->pitch = 1.0f;
             cat->in_use = 1;
             cat->index = (uint8_t)i;
             return cat;
@@ -452,7 +486,6 @@ static void init_default_categories_locked(void) {
             cat->vtable = (uintptr_t)g_fmod_vtbl_category;
             snprintf(cat->name, sizeof(cat->name), "%s", defaults[i]);
             cat->volume = 1.0f;
-            cat->pitch = 1.0f;
             cat->in_use = 1;
             cat->index = (uint8_t)i;
         }
@@ -827,9 +860,10 @@ static FMProject *register_project(const PSFev *fev) {
         for (uint32_t i = 0; i < g.cat_count; ++i) {
             if (!g.cats[i].name[0]) continue;
             FMCategory *cat = get_or_create_category_locked(g.cats[i].name);
-            if (cat && !cat->vol_overridden && g.cats[i].volume > 0.0f && g.cats[i].volume <= 2.0f) {
+            if (cat && !cat->vol_overridden && g.cats[i].volume >= 0.0f && g.cats[i].volume <= 2.0f) {
                 cat->volume = g.cats[i].volume;
             }
+            if (cat && !cat->pitch_overridden) cat->pitch_raw = g.cats[i].pitch;
         }
         for (uint32_t i = 0; i < g.event_count; ++i) {
             const char *name = g.events[i].name;
@@ -888,6 +922,38 @@ static void project_events(CPU *c) {
     fm_unlock();
 }
 
+static float event_gain_squared(const FMVoice *v) {
+    float gain = 0.0f;
+    for (uint8_t i = 0; i < v->mix_count; ++i)
+        gain += ps_audio_voice_gain_squared(v->mix_handles[i]);
+    return gain;
+}
+
+// Return the instance selected by the event's limit, or NULL if there's room.
+// Evicted voices still awaiting a callback no longer occupy a playback slot.
+static FMVoice *limited_instance_locked(const FMKey *key, const PSFevEvent *ev, const FMVoice *exclude) {
+    if (!ev || !ev->max_playbacks) return NULL;
+    FMVoice *candidate = NULL;
+    uint32_t active = 0;
+    float quietest = 0;
+    for (unsigned i = 0; i < FM_VOICES; ++i) {
+        FMVoice *o = &voices[i];
+        if (o == exclude || !o->remaining || o->stolen || o->key != key) continue;
+        ++active;
+        if (ev->max_behavior == FM_STEAL_QUIETEST) {
+            float gain = event_gain_squared(o);
+            if (!candidate || gain < quietest || (gain == quietest && o->start_seq < candidate->start_seq)) {
+                candidate = o;
+                quietest = gain;
+            }
+        } else if (!candidate || (ev->max_behavior == FM_STEAL_NEWEST ?
+                   o->start_seq > candidate->start_seq : o->start_seq < candidate->start_seq)) {
+            candidate = o;
+        }
+    }
+    return active >= ev->max_playbacks ? candidate : NULL;
+}
+
 // Info-only lookups return stable metadata. Only playable requests need a
 // voice. Keep a finished voice around until the pool wraps for late polls.
 static void event_result(CPU *c, const FMKey *key, const char *raw_name) {
@@ -895,10 +961,15 @@ static void event_result(CPU *c, const FMKey *key, const char *raw_name) {
         fm_result(c, c->r9, key);
         return;
     }
+    const PSFevEvent *ev = key_fev_event_locked(key, NULL);
+    if (ev && ev->max_behavior == FM_REJECT_NEW && limited_instance_locked(key, ev, NULL)) {
+        if (c->r9) wr64(c->r9, 0);
+        c->rax = FM_EVENT_FAILED;
+        return;
+    }
     for (unsigned n = 0; n < FM_VOICES; ++n) {
         FMVoice *v = &voices[next_voice++ % FM_VOICES];
         if (v->remaining || v->paused || v->finishing) continue;
-        const PSFevEvent *ev = key_fev_event_locked(key, NULL);
         uint8_t cat_idx = infer_category_for_name(key ? key->name : raw_name);
         if (ev && ev->category[0]) {
             FMCategory *cobj = get_or_create_category_locked(ev->category);
@@ -909,8 +980,8 @@ static void event_result(CPU *c, const FMKey *key, const char *raw_name) {
             .key = key,
             .volume = 1.0f,
             .pitch = 1.0f,
-            .base_vol = (ev && ev->volume > 0.0f) ? ev->volume : 1.0f,
-            .base_pitch = ev ? powf(2.0f, ev->pitch) : 1.0f,
+            .base_vol = (ev && ev->volume >= 0.0f) ? ev->volume : 1.0f,
+            .base_pitch = ev ? pitch_units_to_mult(ev->pitch, FM_PITCH_RAW) : 1.0f,
             .is_3d = (ev && ev->mode == 0x10u) ? 1 : 0,
             .is_2d_locked = (ev && ev->mode == 0x08u) ? 1 : 0,
             .category = cat_idx,
@@ -993,6 +1064,12 @@ static void finish_voice(CPU *c, FMVoice *v) {
 
 // ---- Category vtable handlers ----
 
+static void wr_f32_guest(uint64_t dst, float f) {
+    uint32_t bits;
+    memcpy(&bits, &f, 4);
+    wr32(dst, bits);
+}
+
 static void cat_get_info(CPU *c) {
     fm_lock();
     FMCategory *cat = FM_HANDLE(categories, FM_CATEGORIES, c->rcx);
@@ -1032,11 +1109,30 @@ static void cat_get_volume(CPU *c) {
     FMCategory *cat = FM_HANDLE(categories, FM_CATEGORIES, c->rcx);
     float vol = cat ? cat->volume : 1.0f;
     fm_unlock();
-    if (c->rdx) {
-        uint32_t bits;
-        memcpy(&bits, &vol, 4);
-        wr32(c->rdx, bits);
+    if (c->rdx) wr_f32_guest(c->rdx, vol);
+    c->rax = 0;
+}
+static void cat_set_pitch(CPU *c) {
+    float raw = pitch_to_raw(c->xmm[1].f[0], (uint32_t)c->r8);
+    fm_lock();
+    FMCategory *cat = FM_HANDLE(categories, FM_CATEGORIES, c->rcx);
+    uint8_t idx = 0;
+    if (cat) {
+        cat->pitch_raw = raw;
+        cat->pitch_overridden = 1;
+        idx = cat->index;
     }
+    fm_unlock();
+    if (cat) ps_audio_set_category_pitch(idx, pitch_units_to_mult(raw, FM_PITCH_RAW));
+    c->rax = 0;
+}
+static void cat_get_pitch(CPU *c) {
+    uint32_t units = (uint32_t)c->r8;
+    fm_lock();
+    FMCategory *cat = FM_HANDLE(categories, FM_CATEGORIES, c->rcx);
+    float value = cat && units <= FM_PITCH_TONES ? cat->pitch_raw * pitch_units_per_raw[units] : 0.0f;
+    fm_unlock();
+    if (c->rdx) wr_f32_guest(c->rdx, value);
     c->rax = 0;
 }
 static void cat_set_paused(CPU *c) {
@@ -1195,7 +1291,8 @@ static uint64_t fmod_obj(int kind) {
         g_fmod_vtbl_category[7] = PSRecompHostFn(cat_stop_all, "fmod!catStopAll");
         g_fmod_vtbl_category[8] = PSRecompHostFn(cat_set_volume, "fmod!catSetVol");
         g_fmod_vtbl_category[9] = PSRecompHostFn(cat_get_volume, "fmod!catGetVol");
-        g_fmod_vtbl_category[11] = z32;   // getPitch
+        g_fmod_vtbl_category[10] = PSRecompHostFn(cat_set_pitch, "fmod!catSetPitch");
+        g_fmod_vtbl_category[11] = PSRecompHostFn(cat_get_pitch, "fmod!catGetPitch");
         g_fmod_vtbl_category[12] = PSRecompHostFn(cat_set_paused, "fmod!catSetPaused");
         g_fmod_vtbl_category[13] = PSRecompHostFn(cat_get_paused, "fmod!catGetPaused");
         g_fmod_vtbl_category[14] = PSRecompHostFn(cat_set_mute, "fmod!catSetMute");
@@ -1238,18 +1335,12 @@ void I_fmod_event64_dll__load_EventSystem_FMOD__QEAA_AW4FMOD_RESULT__PEBDPEAUFMO
     }
     fm_lock();
     FMProject *p = register_project(&fev);
-    float cat_vols[FM_CATEGORIES];
+    float cat_vols[FM_CATEGORIES], cat_pitch[FM_CATEGORIES];
     uint8_t cat_valid[FM_CATEGORIES];
-    int master_valid = 0;
-    float master_vol = 1.0f;
     for (int i = 0; i < FM_CATEGORIES; ++i) {
         cat_valid[i] = (p && categories[i].in_use) ? 1u : 0u;
         cat_vols[i] = categories[i].volume;
-        if (cat_valid[i] && fm_strcasecmp(categories[i].name, "master") == 0) {
-            master_valid = 1;
-            master_vol = categories[i].volume;
-            cat_valid[i] = 0;
-        }
+        cat_pitch[i] = categories[i].pitch_raw;
     }
     if (fm_trace_enabled()) {
         fprintf(stderr, "[fmod] load fev='%s' size=%u keys=%u\n", fev.name, size, p ? p->count : 0);
@@ -1257,9 +1348,11 @@ void I_fmod_event64_dll__load_EventSystem_FMOD__QEAA_AW4FMOD_RESULT__PEBDPEAUFMO
     if (c->r9) wr64(c->r9, (uintptr_t)p);
     c->rax = p ? 0 : FM_INVALID;
     fm_unlock();
-    if (master_valid) ps_audio_set_master_volume(master_vol);
     for (int i = 0; i < FM_CATEGORIES; ++i) {
-        if (cat_valid[i]) ps_audio_set_category_volume((uint8_t)i, cat_vols[i]);
+        if (!cat_valid[i]) continue;
+        if (i == 0) ps_audio_set_master_volume(cat_vols[i]);
+        else ps_audio_set_category_volume((uint8_t)i, cat_vols[i]);
+        ps_audio_set_category_pitch((uint8_t)i, pitch_units_to_mult(cat_pitch[i], FM_PITCH_RAW));
     }
 }
 void I_fmod_event64_dll__getProject_EventSystem_FMOD__QEAA_AW4FMOD_RESULT__PEBDPEAPEAVEventProject_2__Z(CPU *c) {
@@ -1467,12 +1560,6 @@ void I_fmod_event64_dll__getValue_EventParameter_FMOD__QEAA_AW4FMOD_RESULT__PEAM
     if (c->rdx) wr32(c->rdx, 0);
     c->rax = 0;
 }
-static void wr_f32_guest(uint64_t dst, float f) {
-    uint32_t bits;
-    memcpy(&bits, &f, 4);
-    wr32(dst, bits);
-}
-
 void I_fmod_event64_dll__getProperty_Event_FMOD__QEAA_AW4FMOD_RESULT__PEBDPEAX_N_Z(CPU *c) {
     const char *prop = (const char *)(uintptr_t)c->rdx;
     uint64_t out = c->r8;
@@ -1511,18 +1598,23 @@ void I_fmod_event64_dll__getPropertyByIndex_Event_FMOD__QEAA_AW4FMOD_RESULT__HPE
     const PSFevEvent *ev = key_fev_event_locked(key, NULL);
     switch (idx) {
         case 1:  wr_f32_guest(out, ev ? ev->volume : 1.0f); break; // VOLUME
-        case 3:
-        case 4:  wr_f32_guest(out, ev ? ev->pitch : 0.0f); break;  // PITCH / PITCH_OCTAVES
-        case 7:  wr_f32_guest(out, 0.0f); break;                   // PITCH_RANDOMIZATION
+        case 2:  wr_f32_guest(out, ev ? ev->vol_rand : 0.0f); break;
+        case 3: case 4: case 5: case 6: // Pitch in raw units, octaves, semitones, tones
+            wr_f32_guest(out, ev ? ev->pitch * pitch_units_per_raw[idx - 3] : 0.0f);
+            break;
+        case 7: case 8: case 9: case 10: // Pitch randomization, same unit order
+            wr_f32_guest(out, ev ? ev->pitch_rand * pitch_units_per_raw[idx - 7] : 0.0f);
+            break;
         case 11: wr32(out, ev ? ev->priority : 128u); break;       // PRIORITY
         case 12: wr32(out, (ev && ev->max_playbacks) ? ev->max_playbacks : 5u); break; // MAX_PLAYBACKS
-        case 13: wr32(out, 1u); break;                             // MAX_PLAYBACKS_BEHAVIOR (steal oldest)
+        case 13: wr32(out, ev && ev->max_behavior ? ev->max_behavior : FM_STEAL_OLDEST); break;
         case 14: wr32(out, (ev && ev->mode) ? (uint32_t)ev->mode : 0x08u); break;      // MODE (2D/3D)
+        case 16: wr32(out, ev ? ev->rolloff : 0u); break;
         case 17: wr_f32_guest(out, ev ? ev->min_dist : 1.0f); break;                   // 3D_MINDISTANCE
         case 18: wr_f32_guest(out, (ev && ev->max_dist > 0.0f) ? ev->max_dist : 100.0f); break; // 3D_MAXDISTANCE
         case 35: wr32(out, ev ? (uint32_t)ev->oneshot : 1u); break;// ONESHOT
-        case 36: wr32(out, 0u); break;                             // FADEIN
-        case 37: wr32(out, 0u); break;                             // FADEOUT
+        case 36: wr32(out, ev ? ev->fade_in_ms : 0u); break;
+        case 37: wr32(out, ev ? ev->fade_out_ms : 0u); break;
         default: wr32(out, 0u); break;
     }
     fm_unlock();
@@ -1651,6 +1743,7 @@ void PSRecompFmodReset(void) {
         }
     }
     memset(voices, 0, sizeof voices);
+    memset(recent_effects, 0, sizeof recent_effects);
     project_count = key_count = next_voice = 0;
     atomic_store_explicit(&g_fmod_perf_ns, 0, memory_order_relaxed);
     atomic_store_explicit(&g_fmod_perf_calls, 0, memory_order_relaxed);
@@ -1664,26 +1757,30 @@ void I_fmod_event64_dll__release_EventSystem_FMOD__QEAA_AW4FMOD_RESULT__XZ(CPU *
 }
 
 void I_fmod_event64_dll__set3DAttributes_Event_FMOD__QEAA_AW4FMOD_RESULT__PEBUFMOD_VECTOR__00_Z(CPU *c) {
+    c->rax = 0;
+    if (!c->rdx) return;
     float pos[3];
-    int has_pos = c->rdx != 0;
-    if (has_pos) memcpy(pos, (const void *)(uintptr_t)c->rdx, 12);
     uint32_t mhs[PS_FEV_MAX_LAYERS];
     uint8_t mc = 0;
     fm_lock();
     FMVoice *v = FM_HANDLE(voices, FM_VOICES, c->rcx);
-    if (v && has_pos) {
-        memcpy(v->pos, pos, 12);
+    // Position can drive a distance envelope even on a 2D event. Preserve
+    // its stereo mix instead of enabling 3D panning or inverse rolloff.
+    int spatial = 0;
+    if (v) {
+        if (v->mix_count && g_voice_start_seq - v->start_seq < FM_RECENT)
+            recent_effects[v->start_seq % FM_RECENT].position_update = 1;
+        memcpy(pos, (const void *)(uintptr_t)c->rdx, sizeof pos);
+        memcpy(v->pos, pos, sizeof pos);
         if (!v->is_2d_locked) v->is_3d = 1;
+        spatial = v->is_3d;
         mc = v->mix_count;
-        for (uint8_t i = 0; i < mc; ++i) mhs[i] = v->mix_handles[i];
+        memcpy(mhs, v->mix_handles, mc * sizeof(*mhs));
     }
     fm_unlock();
-    if (has_pos) {
-        for (uint8_t i = 0; i < mc; ++i) {
-            if (mhs[i]) ps_audio_voice_set_3d(mhs[i], pos);
-        }
+    for (uint8_t i = 0; i < mc; ++i) {
+        if (mhs[i]) ps_audio_voice_set_position(mhs[i], pos, spatial);
     }
-    c->rax = 0;
 }
 
 void I_fmod_event64_dll__set3DListenerAttributes_EventSystem_FMOD__QEAA_AW4FMOD_RESULT__HPEBUFMOD_VECTOR__000_Z(CPU *c) {
@@ -1780,16 +1877,15 @@ void I_fmod_event64_dll__setPitch_Event_FMOD__QEAA_AW4FMOD_RESULT__MW4FMOD_EVENT
     uint32_t mhs[PS_FEV_MAX_LAYERS];
     float lpitches[PS_FEV_MAX_LAYERS];
     uint8_t mc = 0;
-    float eff_pitch = pitch;
     fm_lock();
     FMVoice *v = FM_HANDLE(voices, FM_VOICES, c->rcx);
     if (v) {
         v->pitch = pitch;
-        eff_pitch = pitch * (v->base_pitch > 0.01f ? v->base_pitch : 1.0f);
+        float eff_pitch = pitch * v->base_pitch;
         mc = v->mix_count;
         for (uint8_t i = 0; i < mc; ++i) {
             mhs[i] = v->mix_handles[i];
-            lpitches[i] = eff_pitch * (v->layer_pitch[i] > 0.01f ? v->layer_pitch[i] : 1.0f);
+            lpitches[i] = eff_pitch * v->layer_pitch[i];
         }
     }
     fm_unlock();
@@ -1809,16 +1905,15 @@ void I_fmod_event64_dll__setVolume_Event_FMOD__QEAA_AW4FMOD_RESULT__M_Z(CPU *c) 
     uint32_t mhs[PS_FEV_MAX_LAYERS];
     float lvols[PS_FEV_MAX_LAYERS];
     uint8_t mc = 0;
-    float eff_vol = vol;
     fm_lock();
     FMVoice *v = FM_HANDLE(voices, FM_VOICES, c->rcx);
     if (v) {
         v->volume = vol;
-        eff_vol = vol * (v->base_vol > 0.0f ? v->base_vol : 1.0f);
+        float eff_vol = vol * v->base_vol;
         mc = v->mix_count;
         for (uint8_t i = 0; i < mc; ++i) {
             mhs[i] = v->mix_handles[i];
-            lvols[i] = eff_vol * (v->layer_vol[i] > 0.0f ? v->layer_vol[i] : 1.0f);
+            lvols[i] = eff_vol * v->layer_vol[i];
         }
     }
     fm_unlock();
@@ -1835,6 +1930,7 @@ typedef struct {
     uint32_t length_ms;
     float vol_mult;
     float pitch_mult;
+    PsAudioDistanceCurve distance_curve;
     int looping;
 } FMLayerPlan;
 
@@ -1844,7 +1940,7 @@ void I_fmod_event64_dll__start_Event_FMOD__QEAA_AW4FMOD_RESULT__XZ(CPU *c) {
     FMLayerPlan plans[PS_FEV_MAX_LAYERS];
     memset(plans, 0, sizeof plans);
     uint8_t plan_count = 0;
-    uint32_t old_mhs[PS_FEV_MAX_LAYERS * 4];
+    uint32_t old_mhs[PS_FEV_MAX_LAYERS * 2]; // previous playback and optional victim
     uint8_t old_mc = 0;
     PsAudioPlayParams base_params;
     memset(&base_params, 0, sizeof base_params);
@@ -1860,6 +1956,16 @@ void I_fmod_event64_dll__start_Event_FMOD__QEAA_AW4FMOD_RESULT__XZ(CPU *c) {
         atomic_fetch_add(&g_started, 1);
         return;
     }
+    const PSFevGraph *g = NULL;
+    const PSFevEvent *ev = key_fev_event_locked(v->key, &g);
+    // Two handles may have been acquired before either started.
+    FMVoice *victim = limited_instance_locked(v->key, ev, v);
+    if (victim && ev->max_behavior == FM_REJECT_NEW) {
+        fm_unlock();
+        c->rax = FM_EVENT_FAILED;
+        atomic_fetch_add(&g_started, 1);
+        return;
+    }
     for (uint8_t i = 0; i < v->mix_count && old_mc < sizeof(old_mhs) / sizeof(old_mhs[0]); ++i) {
         if (v->mix_handles[i]) old_mhs[old_mc++] = v->mix_handles[i];
         v->mix_handles[i] = 0;
@@ -1870,44 +1976,32 @@ void I_fmod_event64_dll__start_Event_FMOD__QEAA_AW4FMOD_RESULT__XZ(CPU *c) {
     const char *ev_name = v->key ? v->key->name : v->raw_name;
     if (ev_name) snprintf(ev_copy, sizeof ev_copy, "%s", ev_name);
 
-    const PSFevGraph *g = NULL;
-    const PSFevEvent *ev = key_fev_event_locked(v->key, &g);
-
-    // One start adds at most one instance. Never count an evicted voice
-    // awaiting its callback as an active playback, or wait for update()
-    // while holding the very lock it needs.
-    if (v->key && ev && ev->max_playbacks > 0) {
-        uint32_t active = 0;
-        FMVoice *oldest = NULL;
-        for (unsigned i = 0; i < FM_VOICES; ++i) {
-            FMVoice *o = &voices[i];
-            if (o == v || !o->remaining || o->stolen || o->key != v->key) continue;
-            ++active;
-            if (!oldest || o->start_seq < oldest->start_seq) oldest = o;
+    if (victim) {
+        for (uint8_t k = 0; k < victim->mix_count; ++k) {
+            if (victim->mix_handles[k]) old_mhs[old_mc++] = victim->mix_handles[k];
+            victim->mix_handles[k] = 0;
         }
-        if (oldest && active >= ev->max_playbacks) {
-            for (uint8_t k = 0; k < oldest->mix_count && old_mc < sizeof(old_mhs) / sizeof(old_mhs[0]); ++k) {
-                if (oldest->mix_handles[k]) old_mhs[old_mc++] = oldest->mix_handles[k];
-                oldest->mix_handles[k] = 0;
-            }
-            oldest->mix_count = 0;
-            oldest->has_audio = 0;
-            oldest->paused = 0;
-            oldest->stolen = 1;
-            atomic_fetch_add(&g_steals, 1);
-            oldest->remaining = 1; // deliver FM_FINISHED cleanly on next EventSystem::update
-        }
+        victim->mix_count = 0;
+        victim->has_audio = 0;
+        victim->paused = 0;
+        victim->stolen = 1;
+        atomic_fetch_add(&g_steals, 1);
+        victim->remaining = 1; // deliver FM_FINISHED on next EventSystem::update
     }
     v->stolen = 0;
     uint64_t start_seq = v->start_seq = ++g_voice_start_seq;
+    FMRecentEffect *recent = &recent_effects[start_seq % FM_RECENT];
+    *recent = (FMRecentEffect){ .spatial = v->is_3d };
+    if (ev && !strcmp(ev->category, "SE") && strlen(ev->name) == 10)
+        memcpy(recent->name, ev->name, sizeof recent->name);
 
-    base_params.volume = v->volume * (v->base_vol > 0.0f ? v->base_vol : 1.0f);
-    base_params.pitch = (v->pitch > 0.01f ? v->pitch : 1.0f) * (v->base_pitch > 0.01f ? v->base_pitch : 1.0f);
+    base_params.volume = v->volume * v->base_vol;
+    base_params.fade_in_ms = ev ? ev->fade_in_ms : 0;
+    base_params.pitch = v->pitch * v->base_pitch;
     base_params.is_3d = v->is_3d;
     if (ev) {
         float max_d = ev->max_dist > 0.5f ? ev->max_dist : (ev->has_stop_dist && ev->stop_dist > 0.5f ? ev->stop_dist : 40.0f);
-        float min_d = ev->min_dist > 0.05f ? ev->min_dist : (max_d * 0.12f > 1.5f ? max_d * 0.12f : 1.5f);
-        base_params.min_dist = min_d;
+        base_params.min_dist = ev->min_dist;
         base_params.max_dist = max_d;
     } else {
         base_params.min_dist = 2.0f;
@@ -1922,29 +2016,38 @@ void I_fmod_event64_dll__start_Event_FMOD__QEAA_AW4FMOD_RESULT__XZ(CPU *c) {
         used_graph = 1;
         float ev_vr = (ev->vol_rand > 0.0f && ev->vol_rand < 1.0f)
             ? (1.0f - fmod_rand01() * ev->vol_rand) : 1.0f;
-        float ev_pr_oct = (ev->pitch_rand > 0.0f)
+        float event_pitch_offset = (ev->pitch_rand > 0.0f)
             ? ((fmod_rand01() * 2.0f - 1.0f) * ev->pitch_rand) : 0.0f;
         for (uint8_t li = 0; li < ev->layer_count && plan_count < PS_FEV_MAX_LAYERS; ++li) {
             const PSFevSdefEntry *ent = pick_weighted_entry(g, ev->sdef_idx[li]);
             if (!ent || ent->wb_idx >= g->wb_count) continue;
             const PSFevSdef *sd = &g->sdefs[ev->sdef_idx[li]];
-            float sd_vol = sd->volume > 0.0f ? sd->volume : 1.0f;
+            float sd_vol = sd->volume;
             if (sd->vol_rand > 0.0f && sd->vol_rand < 1.0f) {
                 sd_vol *= sd->vol_rand + fmod_rand01() * (1.0f - sd->vol_rand);
             }
-            float lvol = (ev->layer_vol[li] > 0.0f ? ev->layer_vol[li] : 1.0f) * ev_vr * sd_vol;
-            float sd_pit_oct = ev_pr_oct + sd->pitch;
+            float layer_pitch_raw = event_pitch_offset + sd->pitch;
             if (sd->pitch_rand > 0.0f) {
-                sd_pit_oct += (fmod_rand01() * 2.0f - 1.0f) * sd->pitch_rand;
+                layer_pitch_raw += (fmod_rand01() * 2.0f - 1.0f) * sd->pitch_rand;
             }
-            float lpit = powf(2.0f, sd_pit_oct);
+            float lpit = pitch_units_to_mult(layer_pitch_raw, FM_PITCH_RAW);
             const char *wb_key = g->wavebanks[ent->wb_idx];
             FMLayerPlan *pl = &plans[plan_count++];
             pl->bank = find_loaded_bank_by_key_locked(wb_key);
             if (!pl->bank) snprintf(pl->loose_key, sizeof pl->loose_key, "%s", wb_key);
             pl->sample_idx = ent->subsound_idx;
             pl->length_ms = ent->length_ms;
-            pl->vol_mult = lvol;
+            pl->vol_mult = ev_vr * sd_vol;
+            if (ev->curve_id[li]) {
+                const PsAudioDistanceCurve *curve = &g->curves[ev->curve_id[li] - 1];
+                if (ev->curve_max > ev->curve_min) {
+                    pl->distance_curve = *curve;
+                    base_params.min_dist = ev->curve_min;
+                    base_params.max_dist = ev->curve_max;
+                } else {
+                    pl->vol_mult *= curve->points[0].gain;
+                }
+            }
             pl->pitch_mult = lpit;
             pl->looping = (ev->sdef_loop[li] != 1) ? 1 : 0;
         }
@@ -1997,8 +2100,8 @@ void I_fmod_event64_dll__start_Event_FMOD__QEAA_AW4FMOD_RESULT__XZ(CPU *c) {
         Fsb5Bank *b = plans[i].bank;
         if (!b) continue;
         const Fsb5Sample *samp = fsb5_get_sample(b, plans[i].sample_idx);
-        float lv = plans[i].vol_mult > 0.0f ? plans[i].vol_mult : 1.0f;
-        float lp_mul = plans[i].pitch_mult > 0.01f ? plans[i].pitch_mult : 1.0f;
+        float lv = plans[i].vol_mult;
+        float lp_mul = plans[i].pitch_mult;
         if (fm_trace_enabled()) {
             fprintf(stderr, "[fmod] start ev='%s' layer=%u/%u found=%d samp='%s' idx=%u mode=%u rate=%u ch=%u vol=%.3f pit=%.3f 3d=%d loop=%d\n",
                     ev_copy, i + 1, plan_count, samp != NULL, samp ? samp->name : "-",
@@ -2011,6 +2114,7 @@ void I_fmod_event64_dll__start_Event_FMOD__QEAA_AW4FMOD_RESULT__XZ(CPU *c) {
             lp.volume = base_params.volume * lv;
             lp.pitch = base_params.pitch * lp_mul;
             lp.looping = plans[i].looping;
+            lp.distance_curve = plans[i].distance_curve;
             uint32_t mh = ps_audio_play(b, plans[i].sample_idx, &lp);
             if (mh) {
                 if (start_paused) ps_audio_voice_set_paused(mh, 1);
@@ -2060,6 +2164,17 @@ void I_fmod_event64_dll__start_Event_FMOD__QEAA_AW4FMOD_RESULT__XZ(CPU *c) {
 void I_fmod_event64_dll__stop_Event_FMOD__QEAA_AW4FMOD_RESULT___N_Z(CPU *c) {
     fm_lock();
     FMVoice *v = FM_HANDLE(voices, FM_VOICES, c->rcx);
+    const PSFevEvent *ev = v ? key_fev_event_locked(v->key, NULL) : NULL;
+    if (ev && ev->fade_out_ms && !(uint8_t)c->rdx && v->mix_count && !v->paused && ps_audio_mixed_frames()) {
+        // Keep the event live until update() observes EOF on all layers.
+        uint32_t handles[PS_FEV_MAX_LAYERS], ms = ev->fade_out_ms;
+        uint8_t count = v->mix_count;
+        memcpy(handles, v->mix_handles, count * sizeof(*handles));
+        fm_unlock();
+        for (uint8_t i = 0; i < count; ++i) ps_audio_fade_out(handles[i], ms);
+        c->rax = 0;
+        return;
+    }
     if (v) finish_voice(c, v);
     c->rax = v ? 0 : FM_INVALID;
     fm_unlock();

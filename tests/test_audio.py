@@ -118,6 +118,22 @@ static void test_mixer_core(void) {
     // 1200 frames @ 24 kHz = 2400 frames @ 48 kHz -> should finish after 3 more 1024-frame blocks.
     for (int i = 0; i < 4; ++i) ps_audio_mix(out, 1024);
     assert(ps_audio_voice_is_finished(vh) && !ps_audio_voice_is_playing(vh));
+
+    // Category changes affect active voices and compose with master pitch.
+    vh = ps_audio_play(bank, 0, &p);
+    ps_audio_set_category_pitch(2, 0.5f);
+    ps_audio_mix(out, 960);
+    assert(ps_audio_voice_position_ms(vh) == 10);
+    ps_audio_set_category_pitch(0, 2.0f);
+    ps_audio_mix(out, 480);
+    assert(ps_audio_voice_position_ms(vh) == 20);
+    ps_audio_set_category_paused(0, 1);
+    ps_audio_mix(out, 480);
+    assert(ps_audio_voice_position_ms(vh) == 20);
+    ps_audio_set_category_paused(0, 0);
+    ps_audio_set_category_pitch(0, 1.0f);
+    ps_audio_set_category_pitch(2, 1.0f);
+    ps_audio_stop(vh);
     fsb5_release(bank);
 
     // 2) Looping sample stays alive past 5x its duration.
@@ -147,6 +163,50 @@ static void test_mixer_core(void) {
     assert(rl < 0.001 && rr < 0.001);
     ps_audio_set_category_mute(1, 0);
     ps_audio_stop(vh);
+
+    // A 20 ms event fade lasts 960 output frames, even across loops, rate
+    // changes and a pause. Multiple stop requests must not prolong it.
+    lp.fade_in_ms = 20;
+    lp.pitch = 0.5f;
+    vh = ps_audio_play(bank, 0, &lp);
+    ps_audio_mix(out, 240);
+    rms_lr(out, 240, &rl, &rr);
+    assert(rl > 0.02 && rl < 0.15);
+    ps_audio_voice_set_paused(vh, 1);
+    ps_audio_mix(out, 1024);
+    ps_audio_voice_set_paused(vh, 0);
+    ps_audio_voice_set_pitch(vh, 2.0f);
+    ps_audio_mix(out, 720);
+    rms_lr(out + 480 * 2, 240, &rl, &rr);
+    assert(rl > 0.3);
+    ps_audio_fade_out(vh, 20);
+    ps_audio_mix(out, 480);
+    ps_audio_fade_out(vh, 20);
+    ps_audio_mix(out, 479);
+    assert(ps_audio_voice_is_playing(vh));
+    rms_lr(out + 239 * 2, 240, &rl, &rr);
+    assert(rl > 0.02 && rl < 0.15);
+    ps_audio_mix(out, 1);
+    assert(ps_audio_voice_is_finished(vh));
+
+    // Releasing midway through an attack must not jump to full volume.
+    vh = ps_audio_play(bank, 0, &lp);
+    ps_audio_mix(out, 120);
+    ps_audio_fade_out(vh, 10);
+    ps_audio_mix(out, 1024);
+    for (int i = 0; i < 480 * 2; ++i) assert(fabsf(out[i]) <= 0.126f);
+    for (int i = 480 * 2; i < 1024 * 2; ++i) assert(out[i] == 0.0f);
+    assert(ps_audio_voice_is_finished(vh));
+
+    lp.fade_in_ms = 0;
+    lp.volume = 0;
+    vh = ps_audio_play(bank, 0, &lp);
+    ps_audio_mix(out, 1024);
+    rms_lr(out, 1024, &rl, &rr);
+    assert(rl == 0.0 && rr == 0.0);
+    ps_audio_fade_out(vh, 20);
+    ps_audio_stop(vh);
+    assert(ps_audio_voice_is_finished(vh));
     fsb5_release(bank);
 
     // 3) 3D panning & distance rolloff.
@@ -169,12 +229,40 @@ static void test_mixer_core(void) {
     // Move source to the left (-X = -10.0) -> left dominates AND quieter than dist=2.
     double near_r = rr;
     const float far_left[3] = {-10.0f, 0.0f, 0.0f};
-    ps_audio_voice_set_3d(vh, far_left);
+    ps_audio_voice_set_position(vh, far_left, 1);
     ps_audio_mix(out, 512); // ramp
     ps_audio_mix(out, 512); // settled
     rms_lr(out, 512, &rl, &rr);
     assert(rl > rr * 5.0 && rl < near_r * 0.4);
 
+    ps_audio_stop(vh);
+
+    // A custom distance envelope replaces inverse rolloff. Compare identical
+    // PCM windows at 20% of the range, with a different destination shape.
+    p3d.min_dist = 0;
+    p3d.pos[0] = 10;
+    p3d.distance_curve = (PsAudioDistanceCurve){2, {{0, 1, 1}, {1, 0, 1}}};
+    vh = ps_audio_play(bank, 0, &p3d);
+    ps_audio_mix(out, 512);
+    rms_lr(out, 512, &rl, &rr);
+    assert(fabs(rr / near_r - 0.896) < 0.001);
+    const float beyond[3] = {51, 0, 0};
+    ps_audio_voice_set_position(vh, beyond, 1);
+    ps_audio_mix(out, 512);
+    ps_audio_mix(out, 512);
+    rms_lr(out, 512, &rl, &rr);
+    assert(rl == 0 && rr == 0);
+    ps_audio_stop(vh);
+    p3d.distance_curve.points[1].shape = 2;
+    vh = ps_audio_play(bank, 0, &p3d);
+    ps_audio_mix(out, 512);
+    rms_lr(out, 512, &rl, &rr);
+    assert(fabs(rr / near_r - 0.8) < 0.001);
+    // Same envelope on a 2D cue scales both channels without panning.
+    ps_audio_voice_set_position(vh, far_left, 0);
+    assert(fabsf(ps_audio_voice_gain_squared(vh) - 2 * 0.8f * 0.8f) < 0.0001f);
+    ps_audio_voice_set_position(vh, beyond, 0);
+    assert(ps_audio_voice_gain_squared(vh) == 0.0f);
     ps_audio_stop(vh);
     fsb5_release(bank);
 

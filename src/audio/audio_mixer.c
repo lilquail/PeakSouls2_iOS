@@ -64,6 +64,7 @@ typedef struct {
     int is_3d;
     float min_dist;
     float max_dist;
+    PsAudioDistanceCurve distance_curve;
     float pos[3];
     uint8_t category;
 
@@ -74,6 +75,8 @@ typedef struct {
     uint64_t played_frames;// monotonic consumer frame counter for position_ms
     float prev_gain_l;
     float prev_gain_r;
+    uint32_t fade_left;
+    float fade_step; // positive for attack, negative for release
     uint64_t start_seq;
     _Atomic int eof;
 } MixVoice;
@@ -84,6 +87,7 @@ static uint64_t g_start_seq = 1;
 
 static float g_master_vol = 1.0f;
 static float g_cat_vol[PS_AUDIO_CATS];
+static float g_cat_pitch[PS_AUDIO_CATS];
 static uint8_t g_cat_mute[PS_AUDIO_CATS];
 static uint8_t g_cat_pause[PS_AUDIO_CATS];
 
@@ -103,6 +107,10 @@ static int g_stream_count = 0;
 static atomic_int g_feeder_stop = 0;
 static int g_feeder_started = 0;
 
+static void init_categories(void) {
+    for (int i = 0; i < PS_AUDIO_CATS; ++i) g_cat_vol[i] = g_cat_pitch[i] = 1.0f;
+}
+
 #ifdef _WIN32
 static CRITICAL_SECTION g_mix_cs;
 static CRITICAL_SECTION g_feed_cs;
@@ -115,7 +123,7 @@ static BOOL CALLBACK win_init_cb(PINIT_ONCE o, PVOID p, PVOID *ctx) {
     InitializeCriticalSection(&g_mix_cs);
     InitializeCriticalSection(&g_feed_cs);
     g_feed_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
-    for (int i = 0; i < PS_AUDIO_CATS; ++i) g_cat_vol[i] = 1.0f;
+    init_categories();
     return TRUE;
 }
 static void mix_ensure_init(void) {
@@ -133,11 +141,8 @@ static pthread_cond_t g_feed_cv = PTHREAD_COND_INITIALIZER;
 static pthread_t g_feeder_thread;
 static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
 
-static void posix_init_cb(void) {
-    for (int i = 0; i < PS_AUDIO_CATS; ++i) g_cat_vol[i] = 1.0f;
-}
 static void mix_ensure_init(void) {
-    pthread_once(&g_init_once, posix_init_cb);
+    pthread_once(&g_init_once, init_categories);
 }
 static void mix_lock(void) { mix_ensure_init(); pthread_mutex_lock(&g_mix_mu); }
 static void mix_unlock(void) { pthread_mutex_unlock(&g_mix_mu); }
@@ -403,9 +408,29 @@ static float soft_limit(float x) {
     return x < 0.0f ? -y : y;
 }
 
+static float distance_gain(const PsAudioDistanceCurve *curve, float x) {
+    const PsAudioCurvePoint *a = curve->points;
+    if (x <= a->distance) return a->gain;
+    for (uint32_t i = 1; i < curve->count; ++i) {
+        const PsAudioCurvePoint *b = &curve->points[i];
+        if (x < b->distance) {
+            float t = (x - a->distance) / (b->distance - a->distance);
+            // FMOD Designer shape 1 uses smoothstep. Shape 2 is linear.
+            if (b->shape == 1) t = t * t * (3.0f - 2.0f * t);
+            return a->gain + (b->gain - a->gain) * t;
+        }
+        a = b;
+    }
+    return a->gain;
+}
+
+static int voice_paused(const MixVoice *v) {
+    return v->paused || g_cat_pause[0] || g_cat_pause[v->category];
+}
+
 static void compute_voice_gains(const MixVoice *v, float *out_l, float *out_r) {
     uint8_t cat = v->category < PS_AUDIO_CATS ? v->category : 0;
-    if (v->muted || v->paused || g_cat_mute[cat] || g_cat_pause[cat]) {
+    if (v->muted || g_cat_mute[0] || g_cat_mute[cat] || voice_paused(v)) {
         *out_l = 0.0f;
         *out_r = 0.0f;
         return;
@@ -417,7 +442,7 @@ static void compute_voice_gains(const MixVoice *v, float *out_l, float *out_r) {
         return;
     }
 
-    if (!v->is_3d) {
+    if (!v->is_3d && !v->distance_curve.count) {
         *out_l = gain;
         *out_r = gain;
         return;
@@ -428,10 +453,16 @@ static void compute_voice_gains(const MixVoice *v, float *out_l, float *out_r) {
     float dz = v->pos[2] - g_lis_pos[2];
     float dist = sqrtf(dx * dx + dy * dy + dz * dz);
 
-    float min_d = v->min_dist > 0.01f ? v->min_dist : 1.0f;
+    float min_d = v->min_dist;
     float max_d = v->max_dist > min_d ? v->max_dist : 10000.0f;
     float atten = 1.0f;
-    if (dist > min_d) {
+    if (v->distance_curve.count) {
+        atten = distance_gain(&v->distance_curve, (dist - min_d) / (max_d - min_d));
+        if (!v->is_3d) {
+            *out_l = *out_r = gain * atten;
+            return;
+        }
+    } else if (dist > min_d) {
         float clamped = dist < max_d ? dist : max_d;
         atten = min_d / clamped;
         if (dist > max_d) atten *= clampf(1.0f - (dist - max_d) / (max_d * 0.25f + 1.0f), 0.0f, 1.0f);
@@ -544,6 +575,16 @@ void ps_audio_shutdown(void) {
     feeder_stop_and_join();
 }
 
+static uint32_t fade_frames(uint32_t ms) {
+    uint64_t frames = (uint64_t)ms * PS_AUDIO_SAMPLE_RATE / 1000;
+    return frames > UINT32_MAX ? UINT32_MAX : (uint32_t)frames;
+}
+
+static float fade_gain(const MixVoice *v, uint32_t offset) {
+    float remaining = v->fade_step * (float)(v->fade_left - offset);
+    return v->fade_step < 0.0f ? -remaining : 1.0f - remaining;
+}
+
 uint32_t ps_audio_play(Fsb5Bank *bank, uint32_t sample_index, const PsAudioPlayParams *params) {
     if (!bank) return 0;
     mix_ensure_init();
@@ -637,11 +678,16 @@ uint32_t ps_audio_play(Fsb5Bank *bank, uint32_t sample_index, const PsAudioPlayP
         v->volume = params && params->volume >= 0.0f ? params->volume : 1.0f;
         v->pitch = params && params->pitch > 0.01f ? clampf(params->pitch, 0.125f, 4.0f) : 1.0f;
         v->is_3d = params ? params->is_3d : 0;
-        v->min_dist = (params && params->min_dist > 0.0f) ? params->min_dist : 1.0f;
+        if (params && params->distance_curve.count <= PS_AUDIO_MAX_CURVE_POINTS)
+            v->distance_curve = params->distance_curve;
+        v->min_dist = params && params->min_dist > 0.0f ? params->min_dist : 1.0f;
+        if (params && v->distance_curve.count && params->min_dist == 0.0f) v->min_dist = 0.0f;
         v->max_dist = (params && params->max_dist > 0.0f) ? params->max_dist : 10000.0f;
         if (params) memcpy(v->pos, params->pos, sizeof(v->pos));
         v->category = (params && params->category < PS_AUDIO_CATS) ? params->category : 0;
         v->start_seq = g_start_seq++;
+        v->fade_left = params ? fade_frames(params->fade_in_ms) : 0;
+        if (v->fade_left) v->fade_step = 1.0f / (float)v->fade_left;
         compute_voice_gains(v, &v->prev_gain_l, &v->prev_gain_r);
         atomic_store_explicit(&v->eof, 0, memory_order_relaxed);
         // Release-publish handle LAST so lock-free readers observe initialized eof == 0.
@@ -671,11 +717,26 @@ uint32_t ps_audio_play(Fsb5Bank *bank, uint32_t sample_index, const PsAudioPlayP
 }
 
 void ps_audio_stop(uint32_t handle) {
+    ps_audio_fade_out(handle, 0);
+}
+
+void ps_audio_fade_out(uint32_t handle, uint32_t ms) {
     if (!handle) return;
     MixStream *to_retire = NULL;
     mix_lock();
     MixVoice *v = find_voice_locked(handle);
     if (v) {
+        // A release can interrupt an attack. Repeated stop(false) calls must
+        // leave its original deadline intact, even for looping samples.
+        float current = fade_gain(v, 0);
+        if (ms && v->stream && !voice_paused(v) && current > 0.0f) {
+            if (v->fade_step >= 0.0f) {
+                v->fade_left = fade_frames(ms);
+                v->fade_step = -current / (float)v->fade_left;
+            }
+            mix_unlock();
+            return;
+        }
         to_retire = v->stream;
         atomic_store_explicit(&v->handle, 0, memory_order_release);
         memset(v, 0, sizeof(*v));
@@ -744,12 +805,12 @@ void ps_audio_voice_set_mute(uint32_t handle, int muted) {
     mix_unlock();
 }
 
-void ps_audio_voice_set_3d(uint32_t handle, const float pos[3]) {
+void ps_audio_voice_set_position(uint32_t handle, const float pos[3], int is_3d) {
     if (!pos) return;
     mix_lock();
     MixVoice *v = find_voice_locked(handle);
     if (v) {
-        v->is_3d = 1;
+        v->is_3d = is_3d;
         memcpy(v->pos, pos, 12);
     }
     mix_unlock();
@@ -775,6 +836,19 @@ int ps_audio_voice_is_playing(uint32_t handle) {
     return !ps_audio_voice_is_finished(handle);
 }
 
+float ps_audio_voice_gain_squared(uint32_t handle) {
+    float gain = 0.0f;
+    mix_lock();
+    MixVoice *v = find_voice_locked(handle);
+    if (v && v->stream) {
+        float left, right, fade = fade_gain(v, 0);
+        compute_voice_gains(v, &left, &right);
+        gain = (left * left + right * right) * fade * fade;
+    }
+    mix_unlock();
+    return gain;
+}
+
 void ps_audio_set_listener(const float pos[3], const float forward[3], const float up[3]) {
     mix_lock();
     if (pos) memcpy(g_lis_pos, pos, 12);
@@ -793,6 +867,13 @@ void ps_audio_set_category_volume(uint8_t category, float volume) {
     if (category >= PS_AUDIO_CATS) return;
     mix_lock();
     g_cat_vol[category] = clampf(volume, 0.0f, 4.0f);
+    mix_unlock();
+}
+
+void ps_audio_set_category_pitch(uint8_t category, float ratio) {
+    if (category >= PS_AUDIO_CATS || !(ratio > 0.0f)) return;
+    mix_lock();
+    g_cat_pitch[category] = ratio;
     mix_unlock();
 }
 
@@ -838,7 +919,7 @@ void ps_audio_mix(float *out_lr, uint32_t frames) {
         }
 
         uint8_t cat = v->category < PS_AUDIO_CATS ? v->category : 0;
-        if (v->paused || g_cat_pause[cat]) {
+        if (voice_paused(v)) {
             ++active;
             continue;
         }
@@ -850,12 +931,15 @@ void ps_audio_mix(float *out_lr, uint32_t frames) {
         float dgl = (tgt_l - gl) * inv_frames;
         float dgr = (tgt_r - gr) * inv_frames;
 
-        double step = ((double)v->src_rate * (double)v->pitch) / (double)PS_AUDIO_SAMPLE_RATE;
+        double pitch = (double)v->pitch * g_cat_pitch[0];
+        if (cat) pitch *= g_cat_pitch[cat];
+        double step = (double)v->src_rate * pitch / PS_AUDIO_SAMPLE_RATE;
         if (step < 0.01) step = 0.01;
         if (step > 8.0) step = 8.0;
 
         uint32_t ch = v->src_ch;
-        for (uint32_t f = 0; f < frames; ++f) {
+        uint32_t count = v->fade_step < 0.0f && v->fade_left < frames ? v->fade_left : frames;
+        for (uint32_t f = 0; f < count; ++f) {
             uint32_t idx = (uint32_t)v->src_pos;
             if (idx + 1 >= v->src_avail) {
                 voice_refill_src(v, realtime);
@@ -882,12 +966,22 @@ void ps_audio_mix(float *out_lr, uint32_t frames) {
                 sr = r0 + (r1 - r0) * frac;
             }
 
+            // Count output frames so pitch, source rate and loop points
+            // cannot change the event's fade duration.
+            if (f < v->fade_left) {
+                float gain = fade_gain(v, f);
+                sl *= gain;
+                sr *= gain;
+            }
             out_lr[f * 2]     += sl * gl;
             out_lr[f * 2 + 1] += sr * gr;
             gl += dgl;
             gr += dgr;
             v->src_pos += step;
         }
+        v->fade_left = v->fade_left > frames ? v->fade_left - frames : 0;
+        if (!v->fade_left && v->fade_step < 0.0f)
+            atomic_store_explicit(&v->eof, 1, memory_order_release);
         v->prev_gain_l = tgt_l;
         v->prev_gain_r = tgt_r;
 

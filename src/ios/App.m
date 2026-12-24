@@ -420,7 +420,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     }
     if (!(gameSamples++%5)) {
         [self logGameEvent:"sample"];
-        char perf[640] = {0};
+        char perf[1024] = {0};
         PSAOTPerfReport(perf, sizeof perf);
         lastStartupReport=[NSString stringWithFormat:
             @"PeakSouls " PS_DEVICE_TEST " · %@ | Scholar startup · iOS %@\nReached the compiled entry. Last sample at %u s.\nDisplayed %u frames, footprint %@, sampled peak %@.\n%@\n%@\n%s",
@@ -585,7 +585,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     PSAOTLogLine("ui", "stopActiveGame start");
     if (gameSurface && launching->renderer) {
         sampleFootprint(&gameMemory);
-        char perf[640] = {0};
+        char perf[1024] = {0};
         PSAOTPerfReport(perf, sizeof perf);
         lastStartupReport = [NSString stringWithFormat:
             @"PeakSouls " PS_DEVICE_TEST " · %@ | Scholar startup · iOS %@\nStopped by user at %u s.\nDisplayed %u frames, footprint %@, sampled peak %@.\n%@\n%@\n%s",
@@ -715,7 +715,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     // The guest may never get back to PeekMessage. Keep its objects alive,
     // and make the independent UI checkpoint available for copying.
     if (!gameSurface || attempt!=launching || !sceneActive || self.presentedViewController) return;
-    char perf[640] = {0};
+    char perf[1024] = {0};
     PSAOTPerfReport(perf,sizeof perf);
     NSString *details=[NSString stringWithFormat:
         @"%@\nStop still pending at %u frames\n%s",lastStartupReport ?: @"",attempt->renderer.displayedFrames,perf];

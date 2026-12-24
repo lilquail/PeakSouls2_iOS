@@ -33,3 +33,11 @@ PeakSouls runs *Dark Souls II: Scholar of the First Sin* (`DarkSoulsII.exe`, Win
 - `audio_decode.{c,h}`: FSB5 Vorbis (synthetic OggS framer + external `vgmstream` codebook table + `stb_vorbis`), MP3 (`minimp3`), PCM8/16/FLOAT, and IMA-ADPCM decoders.
 - `audio_mixer.{c,h}`: 64-voice 48 kHz float32 stereo software mixer with linear resampling, FSB5 loop points, smooth volume ramping, 3D panning/attenuation, category/master controls, and soft limiting.
 - `src/ios/AudioOut.{h,m}`: freestanding `AudioToolbox` `AudioQueue` + `AVFAudio` `AVAudioSession` output integrated into `App.m`'s launch, stop, and background/resume lifecycle.
+
+### Event playback
+
+FMOD Designer stores signed pitch offsets in FEV records. A raw offset of 0.25 equals one octave, 12 semitones or 6 tones. The host converts offsets to frequency ratios with `2^(4 × raw)`. Event, sound definition, category and master pitch combine multiplicatively. A live pitch change preserves the random offsets chosen when the event started.
+
+Position updates preserve the event's 2D or 3D mix. A 2D event keeps its stereo balance. Its volume follows distance only when the layer has a volume envelope driven by the `(distance)` parameter. That parameter's range can differ from the 3D rolloff limits. The destination EPRP point selects the interpolation. Shape 1 uses smoothstep and shape 2 uses linear interpolation.
+
+The mixer counts fade times in 48 kHz output frames so they stay independent of source rate and pitch. An immediate stop bypasses the fade, while a normal stop waits for all layers to finish before issuing the completion callback.

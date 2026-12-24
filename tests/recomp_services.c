@@ -458,13 +458,18 @@ static void check_finished(CPU *callback) {
     ++finished;
 }
 
+static void init_pcm_bank(uint8_t *bytes, unsigned frames) {
+    memcpy(bytes, "FSB5", 4);
+    wr32(PTR(bytes+4), 1); wr32(PTR(bytes+8), 1); wr32(PTR(bytes+12), 8);
+    wr32(PTR(bytes+20), frames * 2); wr32(PTR(bytes+24), FSB5_MODE_PCM16);
+    wr64(PTR(bytes+60), ((uint64_t)frames << 34) | 18);
+}
+
 static void test_bank_transition(void) {
     // Guest frees its old map buffer after unload. A retained stream can still
     // be finishing on the feeder thread when the new map reuses the address.
-    uint8_t bytes[72] = "FSB5";
-    wr32(PTR(bytes+4), 1); wr32(PTR(bytes+8), 1); wr32(PTR(bytes+12), 8);
-    wr32(PTR(bytes+20), 4); wr32(PTR(bytes+24), FSB5_MODE_PCM16);
-    wr64(PTR(bytes+60), (2ULL << 34) | 18);
+    uint8_t bytes[72] = {0};
+    init_pcm_bank(bytes, 2);
     uint32_t info[2] = { sizeof info, sizeof bytes };
     uint64_t stack[8] = {0}, sound = 0;
     CPU c = {0};
@@ -598,25 +603,39 @@ static void test_fev_lgcy(void) {
     bw_u32(&w, 8); bw_u32(&w, 1);                 // ev_type=8 (complex), name_idx=1 ("f000000001")
     size_t hdr_pos = w.pos;
     bw_zero(&w, 160);
-    float vol = 0.8f, pitch = 0.0f, mind = 2.0f, maxd = 40.0f;
+    float vol = 0.0f, pitch = -5.0f / 48, mind = 2.0f, maxd = 40.0f;
+    float pitch_rand = 2.0f / 48, vol_rand = 0.25f;
     uint32_t prio = 5, maxpb = 4;
-    uint16_t mode3d = 0x10;
+    uint32_t mode3d = 0x04000010, behavior = 2, fade_in = 150, fade_out = 750;
     memcpy(lgcy + hdr_pos + 16, &vol, 4);
     memcpy(lgcy + hdr_pos + 20, &pitch, 4);
+    memcpy(lgcy + hdr_pos + 24, &pitch_rand, 4);
+    memcpy(lgcy + hdr_pos + 28, &vol_rand, 4);
     memcpy(lgcy + hdr_pos + 32, &prio, 4);
     memcpy(lgcy + hdr_pos + 36, &maxpb, 4);
-    memcpy(lgcy + hdr_pos + 44, &mode3d, 2);
+    memcpy(lgcy + hdr_pos + 44, &mode3d, 4);
     memcpy(lgcy + hdr_pos + 48, &mind, 4);
     memcpy(lgcy + hdr_pos + 52, &maxd, 4);
+    memcpy(lgcy + hdr_pos + 112, &behavior, 4);
+    memcpy(lgcy + hdr_pos + 132, &fade_in, 4);
+    memcpy(lgcy + hdr_pos + 136, &fade_out, 4);
     // 1 layer with 1 sounddef instance (sdef_idx=0, loop_mode=1 oneshot)
     bw_u32(&w, 1);
-    bw_u16(&w, 0); bw_u16(&w, 0); bw_u16(&w, 0); bw_u16(&w, 1); bw_u16(&w, 0);
+    bw_u16(&w, 2); bw_u16(&w, 65535); bw_u16(&w, 0); bw_u16(&w, 1); bw_u16(&w, 1);
     size_t si_pos = w.pos;
     bw_zero(&w, 58);
     uint16_t sidx = 0; uint32_t lmode = 1;
     memcpy(lgcy + si_pos + 0, &sidx, 2);
     memcpy(lgcy + si_pos + 14, &lmode, 4);
-    bw_u32(&w, 0);                                // 0 params
+    // Primary volume envelope, referring to EPRP points in reverse storage order.
+    bw_u32(&w, ~0u); bw_lstr(&w, "");
+    bw_u32(&w, 0); bw_u32(&w, 12); bw_u32(&w, 0);
+    bw_u32(&w, 2); bw_u32(&w, 1); bw_u32(&w, 0);
+    bw_u32(&w, 0); bw_u32(&w, 0);
+    // The volume curve's distance range is independent of 3D min/max.
+    bw_u32(&w, 1);
+    bw_u32(&w, 2); bw_u32(&w, 0);
+    bw_f32(&w, 0.0f); bw_f32(&w, 20.0f); bw_zero(&w, 16);
     // 3 user properties: playDistance, stopDistance, returnType
     bw_u32(&w, 3);
     bw_lstr(&w, "playDistance"); bw_u32(&w, 1); bw_f32(&w, 25.0f);
@@ -651,14 +670,18 @@ static void test_fev_lgcy(void) {
     memcpy(fev_buf + f.pos, "PROJPROP", 8); f.pos += 8;
     bw_u32(&f, 4 + 9); bw_lstr(&f, "testproj");
     if (f.pos & 1) fev_buf[f.pos++] = 0;
-    // STRR: 2 strings ("grp", "f000000001")
+    // STRR group, event and primary parameter
     memcpy(fev_buf + f.pos, "STRR", 4); f.pos += 4;
-    const char strs[] = "grp\0f000000001";
-    uint32_t strr_sz = 4 + 8 + (uint32_t)sizeof strs;
+    const char strs[] = "grp\0f000000001\0(distance)";
+    uint32_t strr_sz = 4 + 12 + (uint32_t)sizeof strs;
     bw_u32(&f, strr_sz);
-    bw_u32(&f, 2); bw_u32(&f, 0); bw_u32(&f, 4);
+    bw_u32(&f, 3); bw_u32(&f, 0); bw_u32(&f, 4); bw_u32(&f, 15);
     memcpy(fev_buf + f.pos, strs, sizeof strs); f.pos += sizeof strs;
     if (f.pos & 1) fev_buf[f.pos++] = 0;
+    memcpy(fev_buf + f.pos, "EPRP", 4); f.pos += 4;
+    bw_u32(&f, 28); bw_u32(&f, 2);
+    bw_f32(&f, 1); bw_f32(&f, 0); bw_u32(&f, 2);
+    bw_f32(&f, 0); bw_f32(&f, 1); bw_u32(&f, 1);
     // LGCY chunk
     memcpy(fev_buf + f.pos, "LGCY", 4); f.pos += 4;
     bw_u32(&f, (uint32_t)lgcy_len);
@@ -676,6 +699,10 @@ static void test_fev_lgcy(void) {
     assert(graph.cat_count == 2 && !strcmp(graph.cats[1].name, "SE"));
     assert(graph.event_count == 1 && !strcmp(graph.events[0].name, "f000000001"));
     assert(graph.events[0].mode == 0x10 && graph.events[0].oneshot == 1);
+    assert(graph.curve_count == 1 && graph.events[0].curve_id[0] == 1);
+    assert(graph.events[0].curve_min == 0.0f && graph.events[0].curve_max == 20.0f);
+    assert(graph.curves[0].count == 2 && graph.curves[0].points[0].gain == 1.0f);
+    assert(graph.curves[0].points[1].gain == 0.0f && graph.curves[0].points[1].shape == 2);
     assert(graph.events[0].has_play_dist && graph.events[0].play_dist == 25.0f);
     assert(graph.events[0].has_stop_dist && graph.events[0].stop_dist == 30.0f);
     assert(graph.events[0].has_return_type && graph.events[0].return_type == 2);
@@ -719,6 +746,18 @@ static void test_fev_lgcy(void) {
 
     // Built-in properties by index (MODE, ONESHOT, MAX_PLAYBACKS, 3D distances)
     uint32_t uval = 0;
+    const float expected[] = {vol, vol_rand, pitch, -5.0f/12, -5, -2.5f, pitch_rand, 2.0f/12, 2, 1};
+    for (unsigned i = 0; i < sizeof expected / sizeof *expected; ++i) {
+        c.rdx = i + 1; c.r8 = PTR(&fval);
+        I_fmod_event64_dll__getPropertyByIndex_Event_FMOD__QEAA_AW4FMOD_RESULT__HPEAX_N_Z(&c);
+        assert(!c.rax && fabsf(fval - expected[i]) < 0.00001f);
+    }
+    const unsigned properties[][2] = {{13, behavior}, {16, 0x04000000}, {36, fade_in}, {37, fade_out}};
+    for (unsigned i = 0; i < sizeof properties / sizeof *properties; ++i) {
+        c.rdx = properties[i][0]; c.r8 = PTR(&uval);
+        I_fmod_event64_dll__getPropertyByIndex_Event_FMOD__QEAA_AW4FMOD_RESULT__HPEAX_N_Z(&c);
+        assert(!c.rax && uval == properties[i][1]);
+    }
     c.rdx = 14; c.r8 = PTR(&uval);
     I_fmod_event64_dll__getPropertyByIndex_Event_FMOD__QEAA_AW4FMOD_RESULT__HPEAX_N_Z(&c);
     assert(!c.rax && uval == 0x10);
@@ -758,7 +797,29 @@ static void test_fev_lgcy(void) {
     // voice still owes one callback but must no longer occupy a playback slot.
     FMVoice *first = (FMVoice *)(uintptr_t)voice, *second = (FMVoice *)(uintptr_t)gvoice;
     assert(first->key && first->key == second->key);
-    ((FMProject *)(uintptr_t)project)->graph.events[first->key->ev_idx].max_playbacks = 1;
+    assert(first->base_vol == 0.0f && fabsf(first->base_pitch - 0.7491535f) < 0.00001f);
+    assert(fabsf(pitch_units_to_mult(-0.1f, FM_PITCH_RAW) * 44100 - 33421.6f) < 0.1f);
+    const float offsets[] = {-0.25f, -1.0f, -12.0f, -6.0f};
+    c.rcx = voice;
+    for (unsigned units = 0; units < 4; ++units) {
+        c.xmm[1].f[0] = offsets[units]; c.r8 = units;
+        I_fmod_event64_dll__setPitch_Event_FMOD__QEAA_AW4FMOD_RESULT__MW4FMOD_EVENT_PITCHUNITS___Z(&c);
+        assert(!c.rax && first->pitch == 0.5f);
+    }
+    c.xmm[1].f[0] = 0; c.r8 = FM_PITCH_RAW;
+    I_fmod_event64_dll__setPitch_Event_FMOD__QEAA_AW4FMOD_RESULT__MW4FMOD_EVENT_PITCHUNITS___Z(&c);
+    assert(!c.rax && first->pitch == 1.0f);
+    c.rcx = PTR(&categories[first->category]);
+    c.xmm[1].f[0] = -6.0f; c.r8 = FM_PITCH_SEMITONES;
+    cat_set_pitch(&c);
+    c.rdx = PTR(&fval); c.r8 = FM_PITCH_OCTAVES;
+    cat_get_pitch(&c);
+    assert(!c.rax && fval == -0.5f);
+    c.xmm[1].f[0] = 0;
+    cat_set_pitch(&c);
+    PSFevEvent *event = &((FMProject *)(uintptr_t)project)->graph.events[first->key->ev_idx];
+    event->max_playbacks = 1;
+    event->max_behavior = FM_STEAL_OLDEST;
     expected_voice = voice;
     first->callback = PSRecompHostFn(check_finished, "finished");
     first->userdata = 0x123456789ULL;
@@ -772,6 +833,97 @@ static void test_fev_lgcy(void) {
     for (unsigned i=0; i<2; ++i)
         I_fmod_event64_dll__update_EventSystem_FMOD__QEAA_AW4FMOD_RESULT__XZ(&c);
     assert(finished == before + 1 && !first->remaining && second->remaining);
+
+    // Reject playback when at the limit, including pre-acquired handles.
+    event->max_behavior = FM_REJECT_NEW;
+    uint64_t rejected = 1;
+    c.rcx = grp; c.rdx = PTR("f000000001"); c.r8 = 0; c.r9 = PTR(&rejected);
+    event_by_name(&c);
+    assert(c.rax == 83 && !rejected);
+    c.r8 = FM_INFOONLY;
+    event_by_name(&c);
+    assert(!c.rax && rejected == PTR(first->key));
+    c.rcx = voice;
+    I_fmod_event64_dll__start_Event_FMOD__QEAA_AW4FMOD_RESULT__XZ(&c);
+    assert(c.rax == 83 && !first->remaining && !second->stolen);
+
+    // With two live instances, make the older one louder. Choosing the
+    // quietest must account for the actual mixer output, including fades.
+    event->max_playbacks = 2;
+    I_fmod_event64_dll__start_Event_FMOD__QEAA_AW4FMOD_RESULT__XZ(&c);
+    assert(!c.rax && first->remaining && first->start_seq > second->start_seq);
+    uint8_t pcm[68 + 2048] = {0};
+    init_pcm_bank(pcm, 1024);
+    Fsb5Bank *bank = fsb5_open_memory(pcm, sizeof pcm, 1);
+    PsAudioPlayParams params = { .volume = 1, .pitch = 1, .looping = 1 };
+    second->mix_handles[0] = ps_audio_play(bank, 0, &params);
+    params.volume = 0.25f;
+    first->mix_handles[0] = ps_audio_play(bank, 0, &params);
+    assert(first->mix_handles[0] && second->mix_handles[0]);
+    first->has_audio = second->has_audio = first->mix_count = second->mix_count = 1;
+    event->max_behavior = FM_STEAL_OLDEST;
+    assert(limited_instance_locked(first->key, event, NULL) == second);
+    event->max_behavior = FM_STEAL_NEWEST;
+    assert(limited_instance_locked(first->key, event, NULL) == first);
+    event->max_behavior = FM_STEAL_QUIETEST;
+    assert(limited_instance_locked(first->key, event, NULL) == first);
+    ps_audio_voice_set_mute(second->mix_handles[0], 1);
+    assert(limited_instance_locked(first->key, event, NULL) == second);
+    ps_audio_voice_set_mute(second->mix_handles[0], 0);
+
+    // A normal stop finishes once after the release. Immediate stop
+    // interrupts the release and the next update must not finish it twice.
+    float out[960] = {0};
+    ps_audio_mix(out, 480);
+    event->fade_out_ms = 20;
+    c.rcx = gvoice; c.rdx = 0;
+    I_fmod_event64_dll__stop_Event_FMOD__QEAA_AW4FMOD_RESULT___N_Z(&c);
+    ps_audio_mix(out, 480);
+    I_fmod_event64_dll__update_EventSystem_FMOD__QEAA_AW4FMOD_RESULT__XZ(&c);
+    assert(second->remaining);
+    ps_audio_mix(out, 480);
+    I_fmod_event64_dll__update_EventSystem_FMOD__QEAA_AW4FMOD_RESULT__XZ(&c);
+    assert(!second->remaining && first->remaining);
+    c.rcx = voice; c.rdx = 0;
+    I_fmod_event64_dll__stop_Event_FMOD__QEAA_AW4FMOD_RESULT___N_Z(&c);
+    assert(first->remaining);
+    c.rdx = 1;
+    I_fmod_event64_dll__stop_Event_FMOD__QEAA_AW4FMOD_RESULT___N_Z(&c);
+    I_fmod_event64_dll__update_EventSystem_FMOD__QEAA_AW4FMOD_RESULT__XZ(&c);
+    assert(!first->remaining && finished == before + 2);
+
+    // Position updates can arrive both before and after a menu effect starts.
+    // Only spatial events should lose volume as the camera moves away.
+    for (unsigned mode = 8; mode <= 16; mode *= 2) {
+        event->mode = (uint16_t)mode;
+        uint64_t handle = 0;
+        c.rcx = grp; c.rdx = PTR("f000000001"); c.r8 = 0; c.r9 = PTR(&handle);
+        event_by_name(&c);
+        assert(!c.rax && handle);
+        FMVoice *effect = (FMVoice *)(uintptr_t)handle;
+        float point[3] = {0, 0, 0};
+        c.rcx = handle; c.rdx = PTR(point);
+        I_fmod_event64_dll__set3DAttributes_Event_FMOD__QEAA_AW4FMOD_RESULT__PEBUFMOD_VECTOR__00_Z(&c);
+        assert(!c.rax && effect->is_3d == (mode == 16));
+        I_fmod_event64_dll__start_Event_FMOD__QEAA_AW4FMOD_RESULT__XZ(&c);
+        assert(!c.rax && effect->remaining);
+        params.is_3d = effect->is_3d;
+        effect->mix_handles[0] = ps_audio_play(bank, 0, &params);
+        effect->mix_count = 1;
+        float near_gain = event_gain_squared(effect);
+        point[2] = 10.0f;
+        I_fmod_event64_dll__set3DAttributes_Event_FMOD__QEAA_AW4FMOD_RESULT__PEBUFMOD_VECTOR__00_Z(&c);
+        float far_gain = event_gain_squared(effect);
+        assert(!c.rax && near_gain > 0);
+        if (mode == 8) assert(far_gain == near_gain);
+        else assert(far_gain < near_gain * 0.02f);
+        c.rdx = 1;
+        I_fmod_event64_dll__stop_Event_FMOD__QEAA_AW4FMOD_RESULT___N_Z(&c);
+    }
+    char report[640];
+    PSRecompFmodReport(report, sizeof report);
+    assert(strstr(report, "f000000001/2D* f000000001/3D*"));
+    fsb5_release(bank);
 
     // Clean release
     CPU nested = c;

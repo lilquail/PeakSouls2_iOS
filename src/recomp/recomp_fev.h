@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include "../audio/audio_mixer.h"
 
 typedef struct {
     char name[256];
@@ -55,15 +56,18 @@ typedef struct {
     float vol_rand;
     float min_dist;
     float max_dist;
+    float curve_min, curve_max; // range of the primary (distance) parameter
     float play_dist;
     float stop_dist;
     uint32_t priority;
     uint32_t max_playbacks;
+    uint32_t max_behavior, rolloff;
+    uint32_t fade_in_ms, fade_out_ms;
     int32_t return_type;
     int32_t no_hdr;
     uint16_t mode; // 0x08 = FMOD_2D, 0x10 = FMOD_3D
     uint16_t sdef_idx[PS_FEV_MAX_LAYERS];
-    float layer_vol[PS_FEV_MAX_LAYERS];
+    uint32_t curve_id[PS_FEV_MAX_LAYERS]; // one-based, 0 = no volume envelope
     uint8_t sdef_loop[PS_FEV_MAX_LAYERS]; // 0 = loop, 1 = oneshot, 2 = loop to end
     uint8_t layer_count;
     uint8_t oneshot;
@@ -82,6 +86,8 @@ typedef struct {
     uint32_t cat_count, cat_cap;
     PSFevEvent *events;
     uint32_t event_count, event_cap;
+    PsAudioDistanceCurve *curves;
+    uint32_t curve_count, curve_cap;
     PSFevSdef *sdefs;
     uint32_t sdef_count;
     PSFevSdefEntry *entries;
@@ -241,6 +247,7 @@ static void fev_graph_free(PSFevGraph *g) {
     free(g->wb_types);
     free(g->cats);
     free(g->events);
+    free(g->curves);
     free(g->sdefs);
     free(g->entries);
     memset(g, 0, sizeof *g);
@@ -341,6 +348,33 @@ static int fev_read_sdef_inst(FevReader *r, PSFevEvent *ev) {
     return 1;
 }
 
+static int fev_add_volume_curve(PSFevGraph *g, const PSFev *fev, const uint8_t *indices,
+                                uint32_t npts, uint32_t *id) {
+    if (!fev->eprp || fev->eprp_size < 4 || !npts || npts > PS_AUDIO_MAX_CURVE_POINTS) return 1;
+    uint32_t count = fev_u32(fev->eprp);
+    if (count > (fev->eprp_size - 4) / 12u) return 1;
+    PsAudioDistanceCurve curve = { .count = npts };
+    for (uint32_t i = 0; i < npts; ++i) {
+        uint32_t index = fev_u32(indices + 4u * i);
+        if (index >= count) return 1;
+        const uint8_t *p = fev->eprp + 4u + index * 12u;
+        float x = fev_f32(p), y = fev_f32(p + 4);
+        if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1) ||
+            (i && x < curve.points[i - 1].distance)) return 1;
+        curve.points[i] = (PsAudioCurvePoint){x, y, fev_u32(p + 8)};
+    }
+    if (g->curve_count == g->curve_cap) {
+        uint32_t cap = g->curve_cap ? g->curve_cap * 2u : 64u;
+        PsAudioDistanceCurve *curves = realloc(g->curves, (size_t)cap * sizeof(*curves));
+        if (!curves) return 0;
+        g->curves = curves;
+        g->curve_cap = cap;
+    }
+    g->curves[g->curve_count++] = curve;
+    *id = g->curve_count;
+    return 1;
+}
+
 static int fev_read_event(FevReader *r, const PSFev *fev, PSFevGraph *g) {
     uint32_t ev_type = 0, name_idx = 0;
     if (!fevr_u32(r, &ev_type) || !fevr_u32(r, &name_idx)) return 0;
@@ -364,13 +398,13 @@ static int fev_read_event(FevReader *r, const PSFev *fev, PSFevGraph *g) {
     ev.priority      = fev_u32(hdr + 32);
     ev.max_playbacks = fev_u32(hdr + 36);
     ev.mode          = fev_u16(hdr + 44); // 0x08 = 2D, 0x10 = 3D
+    ev.rolloff       = fev_u32(hdr + 44) & 0x04700000u;
     ev.min_dist      = fev_f32(hdr + 48);
     ev.max_dist      = fev_f32(hdr + 52);
-    for (int k = 0; k < PS_FEV_MAX_LAYERS; ++k) ev.layer_vol[k] = 1.0f;
+    ev.max_behavior  = fev_u32(hdr + 112);
+    ev.fade_in_ms    = fev_u32(hdr + 132);
+    ev.fade_out_ms   = fev_u32(hdr + 136);
     r->p += 160;
-
-    uint32_t eprp_cnt = (fev->eprp && fev->eprp_size >= 4) ? fev_u32(fev->eprp) : 0;
-    if (fev->eprp && eprp_cnt > (fev->eprp_size - 4) / 12u) eprp_cnt = (fev->eprp_size - 4) / 12u;
 
     if (ev_type == 8) {
         uint32_t nlayers = 0;
@@ -384,7 +418,7 @@ static int fev_read_event(FevReader *r, const PSFev *fev, PSFevGraph *g) {
             for (uint16_t si = 0; si < nsdefs; ++si) {
                 if (!fev_read_sdef_inst(r, &ev)) return 0;
             }
-            float lvol = 1.0f;
+            uint32_t curve_id = 0;
             for (uint16_t ei = 0; ei < nenv; ++ei) {
                 uint32_t parent = 0, u1 = 0, u2 = 0, u3 = 0, npts = 0;
                 char dsp_name[32];
@@ -392,24 +426,27 @@ static int fev_read_event(FevReader *r, const PSFev *fev, PSFevGraph *g) {
                     !fevr_u32(r, &u1) || !fevr_u32(r, &u2) || !fevr_u32(r, &u3) ||
                     !fevr_u32(r, &npts))
                     return 0;
-                uint32_t pt0 = ~0u;
-                if (npts > 0) {
-                    if (!fevr_u32(r, &pt0)) return 0;
-                    if (!fevr_skip(r, (size_t)(npts - 1u) * 4u)) return 0;
-                }
+                const uint8_t *indices = r->b + r->p;
+                if (!fevr_skip(r, (size_t)npts * 4u)) return 0;
                 uint32_t t1 = 0, t2 = 0;
                 if (!fevr_u32(r, &t1) || !fevr_u32(r, &t2)) return 0;
-                // Unnamed volume envelope (u2 == 12) on primary parameter (t1 == 0):
-                // pt0's y value is the layer's gain at x=0 (closest distance).
-                if (dsp_name[0] == '\0' && u2 == 12u && t1 == 0u && pt0 < eprp_cnt) {
-                    float y = fev_f32(fev->eprp + 4u + (size_t)pt0 * 12u + 4u);
-                    if (y >= 0.0f && y <= 1.0f) lvol *= y;
-                }
+                // Only the primary, unnamed volume envelope drives distance.
+                if (!dsp_name[0] && u2 == 12u && t1 == 0u && first_slot < ev.layer_count &&
+                    !fev_add_volume_curve(g, fev, indices, npts, &curve_id)) return 0;
             }
-            for (uint8_t k = first_slot; k < ev.layer_count; ++k) ev.layer_vol[k] = lvol;
+            for (uint8_t k = first_slot; k < ev.layer_count; ++k) ev.curve_id[k] = curve_id;
         }
         uint32_t nparams = 0;
-        if (!fevr_u32(r, &nparams) || !fevr_skip(r, (size_t)nparams * 32u)) return 0;
+        if (!fevr_u32(r, &nparams)) return 0;
+        const uint8_t *params = r->b + r->p;
+        if (!fevr_skip(r, (size_t)nparams * 32u)) return 0;
+        if (nparams) {
+            const char *name = fev_strr(fev, fev_u32(params));
+            if (name && !strcmp(name, "(distance)")) {
+                ev.curve_min = fev_f32(params + 8);
+                ev.curve_max = fev_f32(params + 12);
+            }
+        }
         if (!fev_read_uprops(r, &ev)) return 0;
     } else if (ev_type == 16) {
         uint32_t nsdefs = 0;
@@ -511,7 +548,7 @@ static int fev_parse_lgcy(PSFevGraph *g, const PSFev *fev) {
             float vr = fev_f32(sp + 32);
             float pi = fev_f32(sp + 36);
             float pr = fev_f32(sp + 52);
-            sprops[i].vol        = (v > 0.0f && v <= 4.0f) ? v : 1.0f;
+            sprops[i].vol        = (v >= 0.0f && v <= 4.0f) ? v : 1.0f;
             sprops[i].vol_rand   = (vr > 0.0f && vr <= 1.0f) ? vr : 1.0f;
             sprops[i].pitch      = (pi >= -4.0f && pi <= 4.0f) ? pi : 0.0f;
             sprops[i].pitch_rand = (pr >= 0.0f && pr <= 4.0f) ? pr : 0.0f;
