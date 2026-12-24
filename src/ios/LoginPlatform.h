@@ -28,15 +28,7 @@
 + (instancetype)dataWithBytes:(const void *)p length:(NSUInteger)n;
 - (NSData *)base64EncodedDataWithOptions:(NSUInteger)options;
 @end
-@interface NSDictionary : NSObject
-+ (instancetype)dictionaryWithObjects:(const id [])objects forKeys:(const id [])keys count:(NSUInteger)n;
-- (id)objectForKeyedSubscript:(id)key;
-@end
 extern void arc4random_buf(void *,unsigned long);
-@interface NSArray (LoginList)
-@property(readonly) NSUInteger count;
-- (id)objectAtIndexedSubscript:(NSUInteger)i;
-@end
 @interface NSJSONSerialization : NSObject
 + (id)JSONObjectWithData:(NSData *)data options:(NSUInteger)options error:(NSError **)error;
 @end

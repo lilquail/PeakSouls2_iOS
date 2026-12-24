@@ -1,6 +1,7 @@
 #import "StartupReport.h"
 #import "LoginPlatform.h"
 #import "UITheme.h"
+#import "DS2UI.h"
 
 NSString *const PSStartupReportKey = @"PSLastScholarStartup";
 
@@ -19,21 +20,27 @@ BOOL PSWriteReportToPasteboard(NSString *text) {
     return board.changeCount != before && [text isEqualToString:board.string];
 }
 
-@implementation PSStartupReport
-- (UILabel *)caption:(NSString *)text size:(double)size color:(unsigned)color {
+@implementation PSStartupReport {
+    PSDS2Panel *logFrame;
+    PSDS2GlyphView *logIcon;
+    UILabel *logHeader;
+    PSDS2Button *dsCopy, *dsShare;
+}
+- (UILabel *)caption:(NSString *)text size:(double)size bold:(BOOL)bold color:(unsigned)color {
     UILabel *label = [UILabel new];
     label.text = text;
     label.textColor = PSInk(color);
-    label.font = [UIFont systemFontOfSize:size weight:size > 18 ? 0.6 : 0.3];
+    label.font = bold ? PSFontBodyBold(size) : PSFontBody(size);
     label.adjustsFontSizeToFitWidth = 1;
     label.minimumScaleFactor = 0.75;
+    PSApplyTextShadow(label, 0.85);
     [self.view addSubview:label];
     return label;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = PSInk(PS_COLOR_PAPER);
-    self.navigationItem.title = @"Scholar Startup";
+    self.navigationItem.title = @"SCHOLAR STARTUP";
     self.navigationItem.leftBarButtonItem =
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:0 target:self action:@selector(finishReport)];
     self.navigationItem.leftBarButtonItem.tintColor = PSInk(PS_COLOR_GOLD);
@@ -44,29 +51,46 @@ BOOL PSWriteReportToPasteboard(NSString *text) {
         initWithImage:[UIImage systemImageNamed:@"doc.on.doc"] style:0 target:self action:@selector(copyDetails)];
     self.navigationItem.rightBarButtonItems = @[shareItem, copyItem];
 
-    outcome = [self caption:summary ?: @"Last completed startup report" size:15 color:PS_COLOR_BRIGHT];
+    outcome = [self caption:summary ?: @"Last completed startup report" size:16.5 bold:1 color:PS_COLOR_BRIGHT];
     outcome.numberOfLines = 3;
 
+    logFrame = [PSDS2Panel panelWithFillAlpha:0.94 headerHeight:34.0];
+    [self.view addSubview:logFrame];
+    logIcon = [PSDS2GlyphView glyph:PSDS2IconScroll color:PS_COLOR_IRON_HI];
+    [logFrame addSubview:logIcon];
+    logHeader = [UILabel new];
+    logHeader.text = @"Startup Log";
+    logHeader.font = PSFontBodyBold(15.0);
+    logHeader.textColor = PSInk(PS_COLOR_BRIGHT);
+    PSApplyTextShadow(logHeader, 0.85);
+    [logFrame addSubview:logHeader];
+
     body = [UITextView new];
-    body.backgroundColor = PSInk(PS_COLOR_CARD);
+    body.backgroundColor = [UIColor clearColor];
     body.textColor = PSInk(PS_COLOR_BRIGHT);
-    body.font = [UIFont monospacedSystemFontOfSize:12.5 weight:0.1];
+    body.font = [UIFont monospacedSystemFontOfSize:12.0 weight:0.1];
     body.editable = 0;
     body.selectable = 1;
     body.text = details;
-    PSSetRoundedCorners(body, 16.0);
-    [self.view addSubview:body];
+    [logFrame addSubview:body];
 
-    feedback = [self caption:@"Reopen from Options → Last Startup Report." size:13 color:PS_COLOR_QUIET];
+    feedback = [self caption:@"Reopen from Options → Last Startup Report." size:14.0 bold:0 color:PS_COLOR_QUIET];
     feedback.numberOfLines = 2;
 
-    UIColor *pillBg = PSHasLiquidGlass() ? nil : PSInk(PS_COLOR_CARD);
-    copyButton = PSMakeGlassButton(@"Copy Details", @"doc.on.doc", 1, 0,
-                                   PSInk(PS_COLOR_GOLD), PSInk(PS_COLOR_PAPER), self, @selector(copyDetails));
-    share = PSMakeGlassButton(@"Share", @"square.and.arrow.up", 0, 0,
-                              pillBg, PSInk(PS_COLOR_BRIGHT), self, @selector(shareReport));
-    [self.view addSubview:copyButton];
-    [self.view addSubview:share];
+    dsCopy = [PSDS2Button buttonWithStyle:PSDS2ButtonPrimary title:@"COPY DETAILS" icon:PSDS2IconCopy
+                                   target:self action:@selector(copyDetails)];
+    dsCopy.titleSize = 14.0;
+    [dsCopy setTitle:@"COPY DETAILS" icon:PSDS2IconCopy style:PSDS2ButtonPrimary
+           accentRGB:PS_COLOR_CRIMSON titleRGB:0xf6f0e2];
+
+    dsShare = [PSDS2Button buttonWithStyle:PSDS2ButtonSecondary title:@"Share" icon:PSDS2IconShare
+                                    target:self action:@selector(shareReport)];
+    dsShare.titleSize = 15.0;
+    [dsShare setTitle:@"Share" icon:PSDS2IconShare style:PSDS2ButtonSecondary
+            accentRGB:PS_COLOR_IRON titleRGB:PS_COLOR_BRIGHT];
+
+    [self.view addSubview:dsCopy];
+    [self.view addSubview:dsShare];
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
@@ -78,10 +102,14 @@ BOOL PSWriteReportToPasteboard(NSString *text) {
     double h = summary.length ? 54 : 28;
     outcome.frame = PSBox(x, y, w, h);
     double top = y + h + 8;
-    body.frame = PSBox(x, top, w, footer - top - 40);
+    double frameH = footer - top - 40;
+    logFrame.frame = PSBox(x, top, w, frameH);
+    logIcon.frame = PSBox(12, 9, 16, 16);
+    logHeader.frame = PSBox(34, 6, w - 46, 22);
+    body.frame = PSBox(8, 38, w - 16, frameH > 46 ? frameH - 46 : 0);
     feedback.frame = PSBox(x + 4, footer - 36, w - 8, 32);
-    copyButton.frame = PSBox(x, footer, half, 48);
-    share.frame = PSBox(x + half + 10, footer, half, 48);
+    dsCopy.frame = PSBox(x, footer, half, 48);
+    dsShare.frame = PSBox(x + half + 10, footer, half, 48);
 }
 - (void)copyDetails {
     BOOL copied = PSWriteReportToPasteboard(details);

@@ -1,17 +1,35 @@
 #pragma once
 
-// Original vector backdrop. It is drawn only when the size changes. Nothing
-// from the game needs to be opened or decoded to display the first screen.
+// Atmospheric Dark Souls II: Scholar of the First Sin mist & ash backdrop.
+// Captures the muted olive-ash fog, deep pitch-black shadows, faint distant
+// torchlight ember, and drifting ash particles without external textures.
 static void vistaFill(CGContextRef c, unsigned rgb, double alpha) {
-    CGContextSetRGBFillColor(c,(rgb>>16)/255.,((rgb>>8)&255)/255.,(rgb&255)/255.,alpha);
+    CGContextSetRGBFillColor(c, ((rgb >> 16) & 255) / 255.0,
+                             ((rgb >> 8) & 255) / 255.0, (rgb & 255) / 255.0, alpha);
 }
 
-static void vistaGradient(CGContextRef c, double y, double h, const CGFloat *rgba,
-                          const CGFloat *positions, unsigned count) {
-    CGColorSpaceRef space=CGColorSpaceCreateDeviceRGB();
-    CGGradientRef gradient=CGGradientCreateWithColorComponents(space,rgba,positions,count);
+static void vistaStroke(CGContextRef c, unsigned rgb, double alpha) {
+    CGContextSetRGBStrokeColor(c, ((rgb >> 16) & 255) / 255.0,
+                               ((rgb >> 8) & 255) / 255.0, (rgb & 255) / 255.0, alpha);
+}
+
+static void vistaLinear(CGContextRef c, CGPoint a, CGPoint b,
+                        const CGFloat *rgba, const CGFloat *positions, unsigned count) {
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGGradientRef gradient = CGGradientCreateWithColorComponents(space, rgba, positions, count);
     if (gradient) {
-        CGContextDrawLinearGradient(c,gradient,(CGPoint){0,y},(CGPoint){0,y+h},0);
+        CGContextDrawLinearGradient(c, gradient, a, b, 0);
+        CGGradientRelease(gradient);
+    }
+    CGColorSpaceRelease(space);
+}
+
+static void vistaRadial(CGContextRef c, CGPoint center, double r0, double r1,
+                        const CGFloat *rgba, const CGFloat *positions, unsigned count) {
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGGradientRef gradient = CGGradientCreateWithColorComponents(space, rgba, positions, count);
+    if (gradient) {
+        CGContextDrawRadialGradient(c, gradient, center, r0, center, r1, 0);
         CGGradientRelease(gradient);
     }
     CGColorSpaceRelease(space);
@@ -22,132 +40,120 @@ static unsigned vistaRand(unsigned *state) {
     return *state >> 16;
 }
 
-static void vistaPine(CGContextRef c, double x, double y, double height) {
-    for (int i=0;i<5;i++) {
-        double base=y-height*(.65-.16*i), radius=height*(.046+.023*i);
-        CGContextMoveToPoint(c,x-radius,base);
-        CGContextAddLineToPoint(c,x,base-.35*height);
-        CGContextAddLineToPoint(c,x+radius,base);
-        CGContextFillPath(c);
-    }
-}
-
 static void drawVista(CGContextRef c, double w, double h) {
-    int wide=w>h;
-    // On compact portrait screens keep the bright lake above the tallest
-    // setup panel and its title. Keep this position stable between steps.
-    double horizon=wide ? h*.57 : __builtin_fmin(h*.49,h*.78-225);
-    if (horizon<h*.37) horizon=h*.37;
-    double sun=w*(wide ? .41 : .67);
-    double unit=wide ? h : w, radius=unit*.093;
-    double sy=horizon-unit*(wide ? .24 : .34);
-    const CGFloat sky[]={.035,.069,.136,1,  .118,.202,.325,1,  .447,.460,.597,1,
-                         .965,.578,.414,1,  1,.814,.545,1};
-    const CGFloat stops[]={0,.33,.60,.84,1};
-    vistaGradient(c,0,horizon+1,sky,stops,5);
-    unsigned seed=412;
-    for (int i=0;i<78;i++) {
-        double x=w*vistaRand(&seed)/65536.,y=horizon*.62*vistaRand(&seed)/65536.;
-        double r=.35+(vistaRand(&seed)%9)*.082;
-        vistaFill(c,0xffefd7,.12+(vistaRand(&seed)%35)*.01);
-        CGContextFillEllipseInRect(c,(CGRect){{x,y},{r,r}});
-    }
-    // A soft halo over the ridge line and a pale, sharply edged solar disk.
-    const CGFloat glow[]={1,.74,.43,.48, 1,.68,.39,.14, 1,.62,.34,0};
-    CGColorSpaceRef space=CGColorSpaceCreateDeviceRGB();
-    CGGradientRef halo=CGGradientCreateWithColorComponents(space,glow,0,3);
-    if (halo) {
-        CGPoint center={sun,sy};
-        CGContextDrawRadialGradient(c,halo,center,0,center,radius*4.4,0);
-        CGGradientRelease(halo);
-    }
-    CGColorSpaceRelease(space);
-    vistaFill(c,0xffedbe,1);
-    CGContextFillEllipseInRect(c,(CGRect){{sun-radius,sy-radius},{2*radius,2*radius}});
-    for (int i=0;i<24;i++) {
-        double x=w*vistaRand(&seed)/65536., y=sy+unit*((vistaRand(&seed)%210)-85.)/1000.;
-        double len=unit*(.03+(vistaRand(&seed)%200)*.001);
-        vistaFill(c,0xffc19b,.16);
-        CGContextFillEllipseInRect(c,(CGRect){{x-len,y},{len,unit*.006}});
-    }
+    int wide = w > h;
+    double unit = wide ? h : w;
 
-    // Ridge profiles in hundredths of the shorter dimension. A little
-    // deterministic contour detail keeps their silhouettes crisp at 3x.
-    static const int ridge[][13]={
-        {34,29,25,30,20,19,25,17,12,17,23,20,32},
-        {23,17,20,15,12,15,10,7,9,14,12,18,23},
-        {15,12,8,10,7,6,3,4,6,7,10,12,16}
+    // 1. Deep SotFS obsidian-charcoal base fading into dark fog.
+    const CGFloat base[] = {
+        0.105, 0.102, 0.088, 1.0,
+        0.070, 0.068, 0.059, 1.0,
+        0.042, 0.040, 0.036, 1.0,
+        0.025, 0.024, 0.022, 1.0,
     };
-    static const unsigned stone[]={0x956e7a,0x645875,0x413f5b};
-    for (int j=0;j<3;j++) {
-        vistaFill(c,stone[j],1);
-        CGContextMoveToPoint(c,0,horizon+1);
-        for (int k=0;k<=600;k++) {
-            int u=wide ? 600-k : k, i=u==600 ? 11 : u/50;
-            double m=ridge[j][i]+(ridge[j][i+1]-ridge[j][i])*(u-i*50)/50.;
-            double noise=((vistaRand(&seed)%11)-5.)*.095+((k/9*31)%7-3)*.22;
-            CGContextAddLineToPoint(c,k*w/600.,horizon-unit*(m+noise)*.01);
-        }
-        CGContextAddLineToPoint(c,w,horizon+1);
-        CGContextFillPath(c);
-        const CGFloat mist[]={1,.64,.38,0, 1,.64,.38,.27};
-        vistaGradient(c,horizon-unit*.12,unit*.12,mist,0,2);
-    }
-    const CGFloat lake[]={.79,.477,.392,1, .225,.248,.352,1, .058,.10,.18,1, .025,.047,.093,1};
-    const CGFloat waterStops[]={0,.16,.53,1};
-    vistaGradient(c,horizon,h-horizon,lake,waterStops,4);
-    for (unsigned i=0;i<185;i++) {
-        double d=unit*.21*vistaRand(&seed)/65536.;
-        double x=sun+((vistaRand(&seed)%201)-100.)*(.00085*unit+d*.004);
-        double len=unit*(.003+(vistaRand(&seed)%36)*.001);
-        vistaFill(c,0xffcd86,.03+.72*(1-d/(.21*unit))*(1-d/(.21*unit)));
-        CGContextFillRect(c,(CGRect){{x-len*.5,horizon+d},{len,.38+len*.05}});
+    const CGFloat baseStops[] = {0.0, 0.34, 0.72, 1.0};
+    vistaLinear(c, (CGPoint){0, 0}, (CGPoint){0, h}, base, baseStops, 4);
+
+    // 2. Layered Scholar of the First Sin muted olive-gray / warm-ash fog plumes.
+    double fogX = wide ? w * 0.30 : w * 0.46;
+    double fogY = wide ? h * 0.38 : h * 0.29;
+    const CGFloat mainFog[] = {
+        0.37, 0.36, 0.30, 0.52,
+        0.24, 0.23, 0.19, 0.32,
+        0.11, 0.10, 0.09, 0.10,
+        0.03, 0.03, 0.03, 0.0,
+    };
+    const CGFloat fogStops[] = {0.0, 0.34, 0.68, 1.0};
+    vistaRadial(c, (CGPoint){fogX, fogY}, 0.0, unit * (wide ? 1.15 : 0.98), mainFog, fogStops, 4);
+
+    // Secondary drifting smoke wisps for painterly SotFS cover atmosphere.
+    unsigned seed = 201404;
+    for (int i = 0; i < 9; ++i) {
+        double px = w * (0.12 + 0.76 * (vistaRand(&seed) / 65536.0));
+        double py = h * (0.08 + 0.62 * (vistaRand(&seed) / 65536.0));
+        double rad = unit * (0.28 + 0.34 * (vistaRand(&seed) / 65536.0));
+        double a = 0.06 + (vistaRand(&seed) % 10) * 0.011;
+        const CGFloat puff[] = {
+            0.34, 0.33, 0.27, a,
+            0.20, 0.19, 0.16, a * 0.40,
+            0.05, 0.05, 0.04, 0.0,
+        };
+        const CGFloat pStops[] = {0.0, 0.48, 1.0};
+        vistaRadial(c, (CGPoint){px, py}, 0.0, rad, puff, pStops, 3);
     }
 
-    // A ruined watchtower and beacon on a wooded headland.
-    double keep=w*(wide ? .24 : .297), foot=horizon-unit*.081;
-    vistaFill(c,0x242943,1);
-    for (int i=-2;i<=2;i++) {
-        double dx=keep+unit*.035*i;
-        double height=unit*(i==0 ? .145 : i==-1 ? .098 : i==2 ? .079 : .064);
-        CGContextFillRect(c,(CGRect){{dx,foot-height},{.036*unit,height+.07*unit}});
-        CGContextFillRect(c,(CGRect){{dx-.003*unit,foot-height},{.042*unit,.011*unit}});
-        for (int k=0;k<3;k++)
-            CGContextFillRect(c,(CGRect){{dx+unit*(.015*k-.003),foot-height-.008*unit},{.01*unit,.01*unit}});
+    // 3. Faint weathered Drangleic architectural / gothic vault arches in the distant mist.
+    CGContextSetShouldAntialias(c, 1);
+    double archCx = wide ? w * 0.28 : w * 0.50;
+    double archBase = h * (wide ? 0.88 : 0.72);
+    double archSpan = unit * (wide ? 0.52 : 0.44);
+    for (int k = 0; k < 3; ++k) {
+        double scale = 1.0 + k * 0.28;
+        double span = archSpan * scale;
+        double topY = fogY - unit * (0.04 + k * 0.07);
+        vistaStroke(c, 0x9e9784, 0.075 - k * 0.018);
+        CGContextSetLineWidth(c, 1.2 - k * 0.25);
+        // Pointed gothic stone arch silhouette
+        CGContextMoveToPoint(c, archCx - span, archBase);
+        CGContextAddQuadCurveToPoint(c, archCx - span * 0.96, topY + span * 0.35, archCx, topY);
+        CGContextAddQuadCurveToPoint(c, archCx + span * 0.96, topY + span * 0.35, archCx + span, archBase);
+        CGContextStrokePath(c);
     }
-    vistaFill(c,0xffc476,1);
-    CGContextFillRect(c,(CGRect){{keep+.019*unit,foot-.115*unit},{.006*unit,.016*unit}});
-    CGContextFillRect(c,(CGRect){{keep-.014*unit,foot-.070*unit},{.004*unit,.010*unit}});
-    for (int side=0;side<2;side++) {
-        double end=side ? .18*w : keep+.24*unit;
-        vistaFill(c,side ? 0x191f35 : 0x242943,1);
-        CGContextMoveToPoint(c,side ? w : 0,h);
-        for (int i=0;i<=120;i++) {
-            double u=i/120., x=side ? w-u*end : u*end;
-            double y=horizon+unit*(.035-.16*(1-u))+.003*unit*(vistaRand(&seed)%4);
-            if (!side) {
-                double d=__builtin_fabs(x-keep)/unit;
-                if (d<.21) y-=unit*(.21-d)*.45;
-            } else y+=unit*.055;
-            CGContextAddLineToPoint(c,x,y);
-        }
-        for (int i=19;i>=0;i--) {
-            double u=i/20.;
-            double x=side ? w-u*end : u*end;
-            double y=(side ? .093 : .037)+(1-u)*(side ? .086 : .062);
-            CGContextAddLineToPoint(c,x,horizon+unit*(y+.004*(vistaRand(&seed)%4)));
-        }
-        CGContextFillPath(c);
-        for (int i=0;i<83;i++) {
-            double u=(vistaRand(&seed)%980)/1000.;
-            double x=side ? w-u*end : u*end;
-            double y=horizon+unit*(.05-.16*(1-u)+(side ? .055 : 0));
-            double size=unit*(.018+(1-u)*(1-u)*(.07+.002*(vistaRand(&seed)%85)));
-            vistaPine(c,x,y,size);
-        }
+
+    // 4. Subtle distant torchlight / ember warmth peeking through the ash fog.
+    double embX = wide ? w * 0.27 : w * 0.50;
+    double embY = wide ? h * 0.44 : h * 0.32;
+    const CGFloat ember[] = {
+        0.86, 0.52, 0.22, 0.22,
+        0.60, 0.32, 0.13, 0.10,
+        0.24, 0.12, 0.06, 0.03,
+        0.04, 0.03, 0.03, 0.0,
+    };
+    const CGFloat embStops[] = {0.0, 0.34, 0.68, 1.0};
+    vistaRadial(c, (CGPoint){embX, embY}, 0.0, unit * 0.54, ember, embStops, 4);
+
+    // Subtle delicate eclipse ring quietly nestled in the fog.
+    double ringR = unit * (wide ? 0.18 : 0.16);
+    vistaStroke(c, 0xd9a15a, 0.20);
+    CGContextSetLineWidth(c, 1.0);
+    CGContextAddArc(c, embX, embY, ringR, 0, 6.2831853, 0);
+    CGContextStrokePath(c);
+    vistaStroke(c, 0x8f8a7c, 0.11);
+    CGContextSetLineWidth(c, 0.75);
+    CGContextAddArc(c, embX, embY, ringR * 1.38, 0, 6.2831853, 0);
+    CGContextStrokePath(c);
+
+    // 5. Fine drifting ash & ember motes.
+    for (int i = 0; i < 68; ++i) {
+        double px = w * vistaRand(&seed) / 65536.0;
+        double py = h * vistaRand(&seed) / 65536.0;
+        double dx = (px - embX) / (unit * 0.70);
+        double dy = (py - embY) / (unit * 0.70);
+        double d2 = dx * dx + dy * dy;
+        double prox = d2 < 1.3 ? (1.3 - d2) / 1.3 : 0.0;
+        double r = 0.45 + (vistaRand(&seed) % 12) * 0.10;
+        unsigned col = (i % 5 == 0) ? 0xf2c57c : (i % 3 == 0) ? 0xcf7c3c : 0xa39f90;
+        double a = 0.06 + prox * 0.28 + (vistaRand(&seed) % 16) * 0.007;
+        vistaFill(c, col, a);
+        CGContextFillEllipseInRect(c, (CGRect){{px - r, py - r}, {2.0 * r, 2.0 * r}});
     }
-    const CGFloat shade[]={.025,.046,.09,0, .025,.046,.09,.75, .035,.063,.12,.98};
-    const CGFloat shadeStops[]={0,!wide && h<720 ? .32 : .57,1};
-    double start=horizon+unit*.018;
-    vistaGradient(c,start,h-start,shade,shadeStops,3);
+
+    // 6. Deep pitch-black vignette framing the edges & grounding the bottom menu plate.
+    const CGFloat lowShadow[] = {
+        0.025, 0.025, 0.023, 0.0,
+        0.025, 0.025, 0.023, 0.70,
+        0.018, 0.018, 0.017, 0.96,
+    };
+    const CGFloat lowStops[] = {0.0, 0.50, 1.0};
+    double lowY = h * (wide ? 0.54 : 0.46);
+    vistaLinear(c, (CGPoint){0, lowY}, (CGPoint){0, h}, lowShadow, lowStops, 3);
+
+    // Heavy left/right dark vignette like the SotFS cover art.
+    const CGFloat sideShade[] = {
+        0.018, 0.018, 0.016, 0.62,
+        0.018, 0.018, 0.016, 0.0,
+        0.018, 0.018, 0.016, 0.68,
+    };
+    const CGFloat sideStops[] = {0.0, 0.5, 1.0};
+    vistaLinear(c, (CGPoint){0, 0}, (CGPoint){w, 0}, sideShade, sideStops, 3);
 }

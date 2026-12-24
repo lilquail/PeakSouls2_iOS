@@ -1,5 +1,6 @@
 #import "Launch.h"
 #import "SteamLogin.h"
+#import "SteamInstall.h"
 #import "LoginPlatform.h"
 #import "SettingsSheet.h"
 #ifdef PS_AOT
@@ -13,12 +14,6 @@
 @property NSUInteger stackSize;
 - (void)start;
 @end
-@interface NSFileManager : NSObject
-+ (instancetype)defaultManager;
-- (NSURL *)URLForDirectory:(NSUInteger)directory inDomain:(NSUInteger)domain
-         appropriateForURL:(NSURL *)url create:(BOOL)create error:(NSError **)error;
-@end
-enum { NSApplicationSupportDirectory=14, NSUserDomainMask=1 };
 extern int open(const char *, int, ...);
 extern long read(int, void *, unsigned long);
 extern long long lseek(int, long long, int);
@@ -67,10 +62,13 @@ static NSString *mib(unsigned long long bytes) {
 
 #import "StartupReport.h"
 #import "UITheme.h"
+#import "DS2UI.h"
 
-@interface PSController : UIViewController <UIDocumentPickerDelegate, PSSteamObserver, PSSettingsSheetDelegate> {
+@interface PSController : UIViewController <UIDocumentPickerDelegate, PSSteamObserver, PSSettingsSheetDelegate, PSInstallObserver> {
     PSLaunchView *launcher;
     PSSteamLogin *login;
+    PSSteamInstall *installer;
+    BOOL previousIdleTimer;
     PSGameFolder *folder;
     PSGameFolder *launching;
     double launchBegan, firstSubmit;
@@ -287,10 +285,14 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     if (prefs) [scene requestGeometryUpdateWithPreferences:prefs errorHandler:^(NSError *err) { (void)err; }];
 }
 - (void)steamDidChange {
+    if (installer) {
+        if (!login.canDownload) [installer pause];
+        return;
+    }
     if (!diagnostics && !launching) [launcher home:login folder:folder reading:reading];
 }
 - (void)toggleDiagnostics {
-    if (login.busy || reading || picking) return;
+    if (installer || login.busy || reading || picking) return;
     diagnostics=!diagnostics;
     if (!diagnostics) { [self steamDidChange]; return; }
     if ((!folder || !folder->diagnostic) && [PSGameFolder hasBookmark]) {
@@ -545,15 +547,16 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     [self layoutPages];
 }
 #endif
-- (void)runDirectLaunch:(NSURL *)selection {
+- (void)runDirectLaunch:(id)unused {
+    (void)unused;
     @autoreleasepool {
         PSGameFolder *attempt=launching;
-        [attempt launchDirect:selection notify:self];
+        [attempt launchDirect:self];
         [self performSelectorOnMainThread:@selector(folderReady:) withObject:attempt waitUntilDone:0];
     }
 }
-- (void)beginDirectLaunch:(NSURL *)selection {
-    if (reading || picking || diagnostics || !sceneActive || !PSOfferLaunch(login,folder) || !login.hasTicket)
+- (void)beginDirectLaunch {
+    if (installer || reading || picking || diagnostics || !sceneActive || !PSOfferLaunch(login,folder) || !login.hasTicket)
         return;
 #ifdef PS_AOT
     if (compiledSession) { [self showStartupReport:@"Reopen PeakSouls before another game session."]; return; }
@@ -567,11 +570,11 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     [launcher launchStage:PSLaunchFiles];
     [self tickLaunch:attempt];
 #ifdef PS_AOT
-    NSThread *thread=[[NSThread alloc] initWithTarget:self selector:@selector(runDirectLaunch:) object:selection];
+    NSThread *thread=[[NSThread alloc] initWithTarget:self selector:@selector(runDirectLaunch:) object:nil];
     thread.stackSize=16u<<20;
     [thread start];
 #else
-    [self performSelectorInBackground:@selector(runDirectLaunch:) withObject:selection];
+    [self performSelectorInBackground:@selector(runDirectLaunch:) withObject:nil];
 #endif
 }
 - (void)stopActiveGame {
@@ -599,8 +602,61 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
 #endif
     if (!launcher.hidden) [launcher launchStage:PSLaunchStopping];
 }
+- (void)installNotice:(NSString *)message {
+    if (!sceneActive || self.presentedViewController) return;
+    UIAlertController *a=[UIAlertController alertControllerWithTitle:@"PeakSouls Setup" message:message preferredStyle:1];
+    [a addAction:[UIAlertAction actionWithTitle:@"OK" style:0 handler:nil]];
+    [self presentViewController:a animated:1 completion:nil];
+}
+- (void)installProgress:(NSString *)status detail:(NSString *)detail fraction:(double)fraction {
+    if (installer) [launcher installProgress:status detail:detail fraction:fraction];
+}
+- (void)installFinished:(NSString *)error game:(BOOL)game {
+    if (!installer) return;
+    installer=nil;
+    [UIApplication sharedApplication].idleTimerDisabled=previousIdleTimer;
+    if (!error && game) {
+        [self beginRead:nil source:@"Steam download"];
+        return;
+    }
+    [self steamDidChange];
+    if (error.length) [self installNotice:error];
+}
+- (void)beginInstall:(BOOL)game {
+    if (installer || reading || picking || launching || !sceneActive || !login.canDownload) {
+        [self steamDidChange];
+        return;
+    }
+    installer=[PSSteamInstall new];
+    previousIdleTimer=[UIApplication sharedApplication].idleTimerDisabled;
+    [UIApplication sharedApplication].idleTimerDisabled=1;
+    [self installProgress:@"Preparing" detail:@"Checking the install location in Files." fraction:-1];
+    [installer start:login game:game observer:self];
+}
+- (void)setupFiles:(BOOL)game {
+    if (self.presentedViewController || installer) return;
+    BOOL partial=game && [PSSteamInstall hasPartialGame];
+    NSString *message=game ?
+        @"Install Scholar and Steam files in On My iPhone → PeakSouls. Allow 20 GB free and keep PeakSouls open on Wi-Fi. New folders are linked automatically. Your originals stay in place." :
+        @"Download the Windows update package from Valve over Wi-Fi (about 73 MB). PeakSouls keeps only steamclient64.dll in its Steam folder in Files.";
+    UIAlertController *a=[UIAlertController alertControllerWithTitle:game ? @"Install Scholar" : @"Set Up Steam Files"
+        message:message preferredStyle:1];
+    [a addAction:[UIAlertAction actionWithTitle:partial ? @"Resume Download" : @"Download from Steam"
+        style:0 handler:^(UIAlertAction *action){
+            (void)action;
+            [self beginInstall:game];
+        }]];
+    [a addAction:[UIAlertAction actionWithTitle:game ? @"Choose Game Folder" : @"Choose Steam Folder"
+        style:0 handler:^(UIAlertAction *action){
+            (void)action;
+            [self openFolderPicker:!game];
+        }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:1 handler:nil]];
+    [self presentViewController:a animated:1 completion:nil];
+}
 - (void)steamLogin:(UIButton *)sender {
     (void)sender;
+    if (installer) { [installer pause]; return; }
     if (launching) {
         [self stopActiveGame];
         return;
@@ -609,7 +665,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     switch (PSCurrentHomeStep(login,folder,reading)) {
     case PSHomeReading: return;
     case PSHomeSigningIn: [login cancel]; return;
-    case PSHomeGameFolder: [self openFolderPicker:0]; return;
+    case PSHomeGameFolder: [self setupFiles:1]; return;
     case PSHomeSignIn:
         if (login.saved) [login connectSaved];
         else [login show];
@@ -619,8 +675,8 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
         if (login.inLibrary) [login checkOwnership];
         else [login show];
         return;
-    case PSHomeSteamFolder: [self openFolderPicker:1]; return;
-    case PSHomePlay: [self beginDirectLaunch:nil]; return;
+    case PSHomeSteamFolder: [self setupFiles:0]; return;
+    case PSHomePlay: [self beginDirectLaunch]; return;
     }
 }
 - (void)copyBoot {
@@ -643,6 +699,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
 }
 - (void)presentSheet:(UIViewController *)vc detents:(NSArray *)detents {
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    PSStyleDS2NavigationBar(nav);
     UISheetPresentationController *sheet = nav.sheetPresentationController;
     if (sheet) {
         if (detents) sheet.detents = detents;
@@ -783,12 +840,15 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     else [self pickFolder];
 }
 - (void)pickFolder {
-    if (login.busy || reading || picking || self.presentedViewController) return;
+    if (installer || login.busy || reading || picking || self.presentedViewController) return;
     if (diagnostics) { [self openFolderPicker:0]; return; }
     if (!lastStartupReport) lastStartupReport=[[NSUserDefaults standardUserDefaults] stringForKey:PSStartupReportKey];
     PSSettingsSheet *sheet = [PSSettingsSheet new];
     sheet->delegate = self;
     sheet->canPickSteam = PSOfferLaunch(login, folder);
+    sheet->canDownload = login.canDownload &&
+        (![PSGameFolder usingInstalledFolder:0] || ![PSGameFolder usingInstalledFolder:1]);
+    sheet->partialGame = [PSSteamInstall hasPartialGame];
     sheet->hasReport = lastStartupReport.length > 0;
     [self presentSheet:sheet detents:@[
         [UISheetPresentationControllerDetent mediumDetent],
@@ -799,6 +859,23 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
 - (void)settingsOpenReport      { [self showStartupReport:nil]; }
 - (void)settingsPickGameFolder  { [self openFolderPicker:0]; }
 - (void)settingsPickSteamFolder { [self openFolderPicker:1]; }
+- (void)settingsDownload {
+    if (!login.canDownload) { [self steamDidChange]; return; }
+    [self setupFiles:![PSGameFolder usingInstalledFolder:0]];
+}
+- (void)settingsDiscardDownload {
+    if (installer || self.presentedViewController) return;
+    UIAlertController *a=[UIAlertController alertControllerWithTitle:@"Discard partial download?"
+        message:@"This frees the space used by unfinished game files. Installed folders and saves stay in place." preferredStyle:1];
+    [a addAction:[UIAlertAction actionWithTitle:@"Discard" style:2 handler:^(UIAlertAction *action){
+        (void)action;
+        if (self->installer) return;
+        if (![PSSteamInstall discardPartialGame]) [self installNotice:@"Couldn’t remove the partial download."];
+        [self steamDidChange];
+    }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:1 handler:nil]];
+    [self presentViewController:a animated:1 completion:nil];
+}
 - (void)settingsDidChangePreferences {
     [launcher updateDisplayChoice];
 #ifdef PS_AOT
@@ -816,7 +893,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     [self openFolderPicker:1];
 }
 - (void)openFolderPicker:(BOOL)client {
-    if (reading || picking || !sceneActive) return;
+    if (installer || reading || picking || !sceneActive) return;
     if (client && diagnostics && !folder) return;
     UTType *type=[UTType typeWithIdentifier:@"public.folder"];
     UIDocumentPickerViewController *picker=type ? [[UIDocumentPickerViewController alloc]
@@ -845,9 +922,10 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     pickingClient=0;
     if (!urls.firstObject) return;
     if (!client) { [self beginRead:urls.firstObject source:@"picker"]; return; }
-    if (!diagnostics) { [self beginDirectLaunch:urls.firstObject]; return; }
-    [PSGameFolder saveSteamFolder:urls.firstObject];
-    [launcher display:folder progress:nil step:0];
+    if (![PSGameFolder saveSteamFolder:urls.firstObject])
+        [self installNotice:@"Select a local folder that contains steamclient64.dll."];
+    if (diagnostics) [launcher display:folder progress:nil step:0];
+    else [self steamDidChange];
 }
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
     (void)controller;
@@ -855,7 +933,9 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     pickingClient=0;
 }
 - (void)sceneBackgrounded {
+    [installer pause];
 #ifdef PS_AOT
+    [gamepad resetTouchInputs];
     if (gameSurface && launching) {
         [self logGameEvent:"background"];
         [launching->renderer setPaused:1];
@@ -866,6 +946,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
 #endif
 }
 - (void)disconnectClient {
+    [installer pause];
 #ifdef PS_AOT
     [self logGameEvent:"disconnect"];
 #endif
@@ -881,6 +962,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
 - (void)setSceneActive:(BOOL)isActive {
     sceneActive=isActive;
 #ifdef PS_AOT
+    if (!isActive) [gamepad resetTouchInputs];
     if (gameSurface && launching) {
         [self logGameEvent:isActive ? "resuming" : "pausing"];
         if (isActive) {

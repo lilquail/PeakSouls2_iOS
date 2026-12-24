@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#101419">
-  <title>PeakSouls · Device lab</title>
+  <meta name="theme-color" content="#090908">
+  <title>PeakSouls · Device Lab</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="phone.css">
   <script defer src="phone.js"></script>
@@ -12,89 +12,134 @@
 <body>
 <main>
   <header>
-    <svg viewBox="0 0 36 28" aria-hidden="true"><circle cx="27" cy="6" r="5" fill="#ffbe66"/>
-      <path d="M0 26 14 2 28 26Z" fill="#f3f0e9"/><path d="M14 2V26H28Z" fill="#9caebd"/>
-      <path d="M19 26 27 13 35 26Z" fill="#72e0af"/></svg>
+    <svg class="brand-crest" viewBox="0 0 28 28" aria-hidden="true">
+      <path d="M14 2.5 Q22 12 19.2 21.5 H8.8 Q6 12 14 2.5 Z" fill="#d69b54" opacity=".26"/>
+      <path d="M15.8 3 Q12.2 12 14.8 16.5 L12.8 22" fill="none" stroke="#f4d8a2" stroke-width="1.65" stroke-linecap="round"/>
+      <path d="M10.4 8.2 L19.2 9.6" stroke="#f4d8a2" stroke-width="1.5" stroke-linecap="round"/>
+      <path d="M6.5 23.5 H21.5" stroke="#d69b54" stroke-width="1.5" stroke-linecap="round"/>
+    </svg>
     <strong>PEAKSOULS</strong>
     <span id="connection" role="status">Connecting</span>
   </header>
-  <section id="build" aria-label="Build on Windows">
+
+  <section id="build" class="ds2-panel" aria-label="Build on Windows">
+    <div class="ds2-panel-head">
+      <span id="phase" class="mono">WINDOWS BUILD</span>
+      <span class="head-tag">DRANGLEIC LAB</span>
+    </div>
     <div class="landscape">
-      <svg viewBox="0 0 400 150" preserveAspectRatio="xMaxYMid slice" aria-hidden="true">
+      <svg viewBox="0 0 420 156" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
         <defs>
-          <linearGradient id="sky" x2="0" y2="1">
-            <stop stop-color="#213653"/><stop offset="0.5" stop-color="#bb8691"/>
-            <stop offset="0.85" stop-color="#ffbf70"/></linearGradient>
-          <linearGradient id="shade"><stop stop-color="#18222e"/><stop offset=".38" stop-color="#18222e" stop-opacity=".94"/>
-            <stop offset=".75" stop-color="#18222e" stop-opacity="0"/></linearGradient>
+          <linearGradient id="ashBase" x2="0" y2="1">
+            <stop offset="0" stop-color="#191815"/>
+            <stop offset=".55" stop-color="#11100e"/>
+            <stop offset="1" stop-color="#090908"/>
+          </linearGradient>
+          <radialGradient id="oliveFog" cx="68%" cy="44%" r="62%">
+            <stop offset="0" stop-color="#5d5a4b" stop-opacity=".46"/>
+            <stop offset=".45" stop-color="#36342c" stop-opacity=".22"/>
+            <stop offset="1" stop-color="#090908" stop-opacity="0"/>
+          </radialGradient>
+          <radialGradient id="emberBloom" cx="76%" cy="50%" r="36%">
+            <stop offset="0" stop-color="#db8238" stop-opacity=".34"/>
+            <stop offset=".48" stop-color="#8c441c" stop-opacity=".14"/>
+            <stop offset="1" stop-color="#090908" stop-opacity="0"/>
+          </radialGradient>
+          <linearGradient id="titleLineGrad" x1="0" x2="1" y1="0" y2="0">
+            <stop offset="0" stop-color="#f2ede0" stop-opacity="0"/>
+            <stop offset=".2" stop-color="#f2ede0" stop-opacity=".55"/>
+            <stop offset=".55" stop-color="#f4d8a2" stop-opacity=".75"/>
+            <stop offset="1" stop-color="#f2ede0" stop-opacity="0"/>
+          </linearGradient>
+          <linearGradient id="leftVeil" x1="0" x2="1" y1="0" y2="0">
+            <stop offset="0" stop-color="#0c0b0a" stop-opacity=".86"/>
+            <stop offset=".52" stop-color="#0c0b0a" stop-opacity=".32"/>
+            <stop offset="1" stop-color="#0c0b0a" stop-opacity=".15"/>
+          </linearGradient>
         </defs>
-        <rect width="400" height="150" fill="url(#sky)"/>
-        <circle cx="311" cy="63" r="39" fill="#ffbe66" opacity=".14"/>
-        <circle cx="311" cy="63" r="30" fill="#ffca78"/>
-        <path d="M180 63H340M236 58H296M308 72H400M337 43H387" stroke="#ffe0a2" stroke-width="1" opacity=".6"/>
-        <path d="M100 89 179 52 212 76 241 55 260 65 270 61 305 88 346 63 382 86 400 75V150H100" fill="#81687a"/>
-        <path d="M169 115 207 89 224 87 259 46 278 71 306 88 321 102 361 68 373 71 400 42V150H169" fill="#46516b"/>
-        <path d="M259 46 252 71 259 66 256 79 265 71 306 88 278 71Z M361 68 357 79 342 91 366 80 373 71Z" fill="#f4ab87"/>
-        <path d="M363 86 384 66 400 61V150H183L241 112 277 100 310 113 340 97Z" fill="#303f56"/>
-        <path d="M147 66 221 95 234 110 275 120 316 147 378 114 400 92V150H147" fill="#213143"/>
-        <path d="M400 111 370 113 351 127 323 131 304 150H400Z" fill="#15222e"/>
-        <path d="M375 119 380 103 377 105 382 90 387 105 384 103 390 118Z M357 126 365 102 372 122Z M385 119 395 81 405 119Z" fill="#15222e"/>
-        <path d="M337 28l5 3 6-4m-28-7 4 2 4-3" stroke="#253448" stroke-width="1.5" fill="none"/>
-        <rect width="400" height="150" fill="url(#shade)"/>
+        <rect width="420" height="156" fill="url(#ashBase)"/>
+        <rect width="420" height="156" fill="url(#oliveFog)"/>
+        <rect width="420" height="156" fill="url(#emberBloom)"/>
+        <g fill="none" stroke="#9e9784" stroke-width="1" opacity=".14">
+          <path d="M242 156 Q246 72 318 22 Q390 72 394 156"/>
+          <path d="M214 156 Q220 56 318 -2 Q416 56 422 156"/>
+        </g>
+        <circle cx="318" cy="78" r="34" fill="none" stroke="#d69b54" stroke-width="1.1" opacity=".36"/>
+        <circle cx="318" cy="78" r="46" fill="none" stroke="#8f8a7c" stroke-width=".75" opacity=".2"/>
+        <circle cx="318" cy="78" r="32.5" fill="#0b0a09" opacity=".7"/>
+        <path d="M322 50 Q313 74 321 88 L316 106" fill="none" stroke="#d69b54" stroke-width="1.4" stroke-linecap="round" opacity=".5"/>
+        <path d="M308 65 L331 69" stroke="#f4d8a2" stroke-width="1.2" stroke-linecap="round" opacity=".52"/>
+        <g fill="#f2c57c" opacity=".42">
+          <circle cx="272" cy="46" r="1.1"/><circle cx="352" cy="34" r="1.4"/>
+          <circle cx="290" cy="118" r="1"/><circle cx="368" cy="108" r="1.2"/>
+          <circle cx="248" cy="88" r=".9"/><circle cx="390" cy="64" r="1"/>
+          <circle cx="335" cy="24" r=".8"/><circle cx="305" cy="134" r="1.1"/>
+        </g>
+        <rect width="420" height="156" fill="url(#leftVeil)"/>
+        <rect x="0" y="75" width="380" height="1" fill="url(#titleLineGrad)"/>
       </svg>
       <div class="caption">
-        <div id="phase" class="mono">WINDOWS BUILD</div>
         <h1 id="title">Connecting…</h1>
         <div id="version"></div>
       </div>
     </div>
-    <div id="prepared" hidden>
-      <p class="mono" id="verified" role="status"></p>
-      <a class="button primary" id="saveIpa" download>
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3V15M7 10 12 15 17 10M4 15V20H20V15"/></svg>
-        Save IPA
-      </a>
-      <p>Save to <b>On My iPhone</b> before switching VPNs. Then choose the IPA in <b>AltStore Classic → My Apps → +</b>.</p>
+
+    <div class="panel-body">
+      <div id="prepared" hidden>
+        <p class="mono" id="verified" role="status"></p>
+        <a class="button primary" id="saveIpa" download>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3V15M7 10 12 15 17 10M4 15V20H20V15"/></svg>
+          Save IPA
+        </a>
+        <p>Save to <b>On My iPhone</b> before switching VPNs. Then choose the IPA in <b>AltStore Classic → My Apps → +</b>.</p>
+      </div>
+      <p id="transferError" role="alert" hidden></p>
+      <div id="actions" hidden>
+        <button class="button primary" id="prepare">Prepare download</button>
+        <a class="button secondary" id="install">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 22 12 12 22 2 12ZM12 8 16 12 12 16 8 12Z"/></svg>
+          Open in AltStore Classic
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M6 6H18V18"/></svg>
+        </a>
+        <a id="download" download>Download IPA directly</a>
+      </div>
+      <p id="buildNote">Checking the Windows session…</p>
     </div>
-    <p id="transferError" role="alert" hidden></p>
-    <div id="actions" hidden>
-      <button class="button primary" id="prepare">Prepare download</button>
-      <a class="button secondary" id="install">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 22 12 12 22 2 12ZM12 8 16 12 12 16 8 12Z"/></svg>
-        Open in AltStore Classic
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M6 6H18V18"/></svg>
-      </a>
-      <a id="download" download>Download IPA directly</a>
-    </div>
-    <p id="buildNote">Checking the Windows session…</p>
   </section>
-  <section aria-labelledby="feedback">
-    <h2 id="feedback">Send to Windows</h2>
-    <div class="switch" role="group" aria-label="Report type">
-      <button id="resultsTab" aria-pressed="true" aria-controls="results">Test results</button>
-      <button id="crashTab" aria-pressed="false" aria-controls="crash">Crash report</button>
+
+  <section class="ds2-panel feedback-panel" aria-labelledby="feedback">
+    <div class="ds2-panel-head">
+      <h2 id="feedback">Send to Windows</h2>
+      <span class="head-tag">CHRONICLE</span>
     </div>
-    <div id="results">
-      <p>Tap <b>Copy details</b> after Scholar startup or <b>Copy results</b> in Diagnostics, then paste below.</p>
-      <textarea id="paste" maxlength="4096" aria-label="Copied PeakSouls test results" placeholder="Paste test results here" spellcheck="false" autocorrect="off" autocapitalize="off"></textarea>
+    <div class="panel-body">
+      <div class="switch" role="group" aria-label="Report type">
+        <button id="resultsTab" aria-pressed="true" aria-controls="results">Test results</button>
+        <button id="crashTab" aria-pressed="false" aria-controls="crash">Crash report</button>
+      </div>
+      <div id="results">
+        <p>Tap <b>Copy Details</b> after Scholar startup or <b>Copy</b> in Diagnostics, then paste below.</p>
+        <textarea id="paste" maxlength="4096" aria-label="Copied PeakSouls test results" placeholder="Paste test results here" spellcheck="false" autocorrect="off" autocapitalize="off"></textarea>
+      </div>
+      <div id="crash" hidden>
+        <p>Save the latest <b>PeakSoulsProbe</b> entry from Analytics Data to Files after each crash. Only a short summary leaves your phone.</p>
+        <label class="picker">
+          <input type="file" id="file" aria-label="Choose a PeakSoulsProbe crash report">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3H14L19 8V21H5ZM14 3V8H19M9 13H15M9 17H13"/></svg>
+          <span id="pickText">Choose .ips file</span>
+        </label>
+        <details>
+          <summary>Where do I find it?</summary>
+          <p>Settings → Privacy &amp; Security → Analytics &amp; Improvements → Analytics Data. Open the latest PeakSoulsProbe entry and use Share → Save to Files.</p>
+        </details>
+        <p id="mismatch" role="alert" hidden></p>
+        <pre id="preview" hidden></pre>
+      </div>
+      <button class="button send" id="send" disabled>Send results</button>
+      <p id="message" role="status"></p>
     </div>
-    <div id="crash" hidden>
-      <p>Save the latest <b>PeakSoulsProbe</b> entry from Analytics Data to Files after each crash. Only a short summary leaves your phone.</p>
-      <label class="picker">
-        <input type="file" id="file" aria-label="Choose a PeakSoulsProbe crash report">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3H14L19 8V21H5ZM14 3V8H19M9 13H15M9 17H13"/></svg>
-        <span id="pickText">Choose .ips file</span>
-      </label>
-      <details>
-        <summary>Where do I find it?</summary>
-        <p>Settings → Privacy &amp; Security → Analytics &amp; Improvements → Analytics Data. Open the latest PeakSoulsProbe entry and use Share → Save to Files.</p>
-      </details>
-      <p id="mismatch" role="alert" hidden></p>
-      <pre id="preview" hidden></pre>
-    </div>
-    <button class="button send" id="send" disabled>Send results</button>
-    <p id="message" role="status"></p>
   </section>
+
   <footer><span>Private network</span><span id="expiry"></span></footer>
 </main>
 </body>

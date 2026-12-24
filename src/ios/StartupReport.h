@@ -12,12 +12,8 @@ BOOL PSWriteReportToPasteboard(NSString *text);
     NSString *details;
     NSString *summary;
 @private
-    UILabel *title;
     UILabel *outcome;
     UILabel *feedback;
     UITextView *body;
-    UIButton *done;
-    UIButton *copyButton;
-    UIButton *share;
 }
 @end

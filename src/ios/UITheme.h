@@ -2,16 +2,25 @@
 #import "Platform.h"
 #include "render_size.h"
 
-// Shared UI theme colors, geometry helpers, iOS 26+ Liquid Glass runtime helpers,
-// and user preferences for native iOS screens.
+// Shared Dark Souls II: Scholar of the First Sin palette (hammered pewter/iron
+// frames, steel-blue menu header sheen, smoked obsidian stone, SotFS ember glow,
+// HP crimson & Stamina moss accents), typography, and preferences.
 enum {
-    PS_COLOR_PAPER  = 0x101419,
-    PS_COLOR_CARD   = 0x1a2029,
-    PS_COLOR_BRIGHT = 0xf5f2ea,
-    PS_COLOR_QUIET  = 0xadb7c1,
-    PS_COLOR_GOLD   = 0xffbe66,
-    PS_COLOR_GOOD   = 0x72e0af,
-    PS_COLOR_BAD    = 0xff9078,
+    PS_COLOR_PAPER     = 0x090908, // pitch charcoal obsidian
+    PS_COLOR_CARD      = 0x141311, // smoked dark stone plate
+    PS_COLOR_STEEL     = 0x2b3d4e, // DS2 menu header steel-blue sheen
+    PS_COLOR_IRON      = 0x7b786f, // hammered aged iron / pewter border
+    PS_COLOR_IRON_HI   = 0xb7b2a4, // burnished silver-iron corner highlight
+    PS_COLOR_IRON_LO   = 0x3b3934, // recessed iron inner line
+    PS_COLOR_BRIGHT    = 0xece6d8, // warm parchment white
+    PS_COLOR_QUIET     = 0x9f9b8f, // weathered stone gray
+    PS_COLOR_GOLD      = 0xd69b54, // SotFS ember / torchlight gold
+    PS_COLOR_GOLD_HI   = 0xf4d8a2, // candlelit highlight
+    PS_COLOR_BRONZE    = 0x7b786f, // alias to hammered iron for frame consistency
+    PS_COLOR_BRONZE_LO = 0x3b3934,
+    PS_COLOR_CRIMSON   = 0x9a3d34, // DS2 HP bar & active medallion crimson
+    PS_COLOR_GOOD      = 0x629660, // DS2 stamina bar moss-emerald
+    PS_COLOR_BAD       = 0xc25042, // DS2 crimson warning/error
 };
 
 enum {
@@ -68,6 +77,75 @@ static inline CGRect PSBox(double x, double y, double w, double h) {
     return (CGRect){{x, y}, {w, h}};
 }
 
+static inline BOOL PSPointInRect(CGPoint p, CGRect r) {
+    return p.x >= r.origin.x && p.x <= r.origin.x + r.size.width &&
+           p.y >= r.origin.y && p.y <= r.origin.y + r.size.height;
+}
+
+// DS2-style serif typography backed by bundled Cinzel & EB Garamond (SIL OFL),
+// falling back gracefully to iOS Baskerville / system fonts if ever absent.
+static inline UIFont *PSResolveFont(NSString *const *names, unsigned count, double size, double fallbackWeight) {
+    for (unsigned i = 0; i < count; ++i) {
+        UIFont *f = [UIFont fontWithName:names[i] size:size];
+        if (f) return f;
+    }
+    return [UIFont systemFontOfSize:size weight:fallbackWeight];
+}
+
+static inline UIFont *PSFontTitle(double size) {
+    NSString *names[] = {@"CinzelRoman-Bold", @"Cinzel-Regular", @"Baskerville-SemiBold"};
+    return PSResolveFont(names, 3, size, 0.56);
+}
+
+static inline UIFont *PSFontTitleRegular(double size) {
+    NSString *names[] = {@"Cinzel-Regular", @"CinzelRoman-Regular", @"Baskerville"};
+    return PSResolveFont(names, 3, size, 0.32);
+}
+
+static inline UIFont *PSFontBody(double size) {
+    NSString *names[] = {@"EBGaramond-Regular", @"Baskerville"};
+    return PSResolveFont(names, 2, size, 0.0);
+}
+
+static inline UIFont *PSFontBodyMedium(double size) {
+    NSString *names[] = {@"EBGaramond-Medium", @"EBGaramond-Regular", @"Baskerville"};
+    return PSResolveFont(names, 3, size, 0.25);
+}
+
+static inline UIFont *PSFontBodyBold(double size) {
+    NSString *names[] = {@"EBGaramond-SemiBold", @"EBGaramond-Bold", @"Baskerville-SemiBold"};
+    return PSResolveFont(names, 3, size, 0.45);
+}
+
+static inline void PSSetTrackedText(UILabel *label, NSString *text, UIFont *font,
+                                    unsigned rgb, double kern) {
+    if (!label) return;
+    if (!text.length) {
+        label.attributedText = nil;
+        label.text = nil;
+        return;
+    }
+    UIFont *useFont = font ?: PSFontBody(16);
+    UIColor *color = PSInk(rgb);
+    if (kern != 0.0) {
+        id keys[3] = {NSFontAttributeName, NSForegroundColorAttributeName, NSKernAttributeName};
+        id vals[3] = {useFont, color, [NSNumber numberWithDouble:kern]};
+        NSDictionary *attrs = [NSDictionary dictionaryWithObjects:vals forKeys:keys count:3];
+        label.attributedText = [[NSAttributedString alloc] initWithString:text attributes:attrs];
+    } else {
+        label.attributedText = nil;
+        label.font = useFont;
+        label.textColor = color;
+        label.text = text;
+    }
+}
+
+static inline void PSApplyTextShadow(UILabel *label, double alpha) {
+    if (!label) return;
+    label.shadowColor = PSInkAlpha(0x000000, alpha);
+    label.shadowOffset = (CGSize){0.0, 1.0};
+}
+
 static inline BOOL PSHasLiquidGlass(void) {
     return NSClassFromString(@"UIGlassEffect") != nil;
 }
@@ -118,7 +196,6 @@ static inline UIVisualEffectView *PSMakeGlassView(NSInteger style, BOOL interact
     return [[UIVisualEffectView alloc] initWithEffect:PSMakeGlassEffect(style, interactive, tint)];
 }
 
-// Coalesces child UIGlassEffect views into a single compositing pass on iOS 26+.
 static inline UIVisualEffectView *PSMakeGlassContainer(double spacing) {
     Class ctrCls = NSClassFromString(@"UIGlassContainerEffect");
     UIVisualEffect *effect = nil;
@@ -201,6 +278,10 @@ static inline BOOL PSPrefHaptics(void)       { return PSPrefBool(@"PSPrefHaptics
 
 static inline void PSHapticImpact(NSInteger style) {
     if (!PSPrefHaptics()) return;
-    UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:style];
+    static UIImpactFeedbackGenerator *lightGen, *medGen;
+    UIImpactFeedbackGenerator *gen = (style == PSImpactMedium)
+        ? (medGen ?: (medGen = [[UIImpactFeedbackGenerator alloc] initWithStyle:PSImpactMedium]))
+        : (lightGen ?: (lightGen = [[UIImpactFeedbackGenerator alloc] initWithStyle:PSImpactLight]));
     [gen impactOccurred];
+    [gen prepare];
 }

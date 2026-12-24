@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools import build_movie, config, recomp_ui, winmodule
+from tools import build_movie, config, depot_codec, recomp_ui, winmodule
 
 BUILD = config.BUILD
 CACHE_DIR = config.CACHE_DIR
@@ -55,7 +55,7 @@ LIBS = {
         "/usr/lib/libSystem.B.dylib",
         "___memcpy_chk ___stderrp ___strcpy_chk ___tolower _abort _calloc _CC_SHA256_Final "
         "_CC_SHA256_Init _CC_SHA256_Update _closedir _dirfd _fclose _fflush _fileno _fopen _fread "
-        "_free _fseek _fseeko _fstatat _ftello _ftruncate _fwrite _ldexp _longjmp _lstat _malloc "
+        "_CCCrypt _CC_SHA1 _pwrite _free _fseek _fseeko _fstatat _ftello _ftruncate _fwrite _ldexp _longjmp _lstat _malloc "
         "_mkdir _mmap _mprotect _munmap _opendir _pthread_attr_destroy _pthread_attr_init "
         "_pthread_attr_setdetachstate _pthread_attr_setstacksize _pthread_cond_broadcast _pthread_cond_init "
         "_pthread_cond_destroy _pthread_cond_signal "
@@ -84,7 +84,7 @@ LIBS = {
         "__objc_empty_cache _objc_alloc _objc_autoreleasePoolPop _objc_autoreleasePoolPush "
         "_objc_autoreleaseReturnValue _objc_msgSend _objc_msgSendSuper2 _objc_release "
         "_objc_autorelease _objc_copyWeak _objc_destroyWeak _objc_initWeak _objc_loadWeakRetained _objc_storeWeak "
-        "_objc_retain _objc_retainAutoreleasedReturnValue _objc_storeStrong _objc_sync_enter _objc_sync_exit "
+        "_objc_retain _objc_retainBlock _objc_retainAutoreleasedReturnValue _objc_storeStrong _objc_sync_enter _objc_sync_exit "
         "___objc_personality_v0 _OBJC_METACLASS_$_NSObject _OBJC_CLASS_$_NSObject",
     ),
     "Security": (
@@ -114,7 +114,8 @@ LIBS = {
         "_OBJC_CLASS_$_NSJSONSerialization _OBJC_CLASS_$_NSOperationQueue _OBJC_CLASS_$_NSURLSession "
         "_OBJC_CLASS_$_NSOperation _OBJC_METACLASS_$_NSOperation _OBJC_CLASS_$_NSProcessInfo "
         "_OBJC_CLASS_$_NSURLSessionConfiguration _OBJC_CLASS_$_NSURLSessionWebSocketMessage "
-        "_OBJC_CLASS_$_NSArray _OBJC_CLASS_$_NSURL _OBJC_CLASS_$_NSFileCoordinator _OBJC_CLASS_$_NSUserDefaults",
+        "_OBJC_CLASS_$_NSArray _OBJC_CLASS_$_NSURL _OBJC_CLASS_$_NSFileCoordinator _OBJC_CLASS_$_NSUserDefaults "
+        "_OBJC_CLASS_$_NSNumber _OBJC_CLASS_$_NSAttributedString _NSURLIsExcludedFromBackupKey _NSURLVolumeAvailableCapacityForImportantUsageKey",
     ),
     "UniformTypeIdentifiers": (None, "_OBJC_CLASS_$_UTType"),
     "GameController": (
@@ -144,21 +145,24 @@ LIBS = {
         "_CGContextSaveGState _CGContextRestoreGState _CGContextScaleCTM _CGContextSetShouldAntialias "
         "_CGColorSpaceCreateDeviceRGB _CGColorSpaceRelease _CGGradientCreateWithColorComponents _CGGradientRelease "
         "_CGContextDrawLinearGradient _CGContextDrawRadialGradient _CGContextSetRGBFillColor "
-        "_CGContextFillRect _CGContextFillEllipseInRect "
-        "_CGContextMoveToPoint _CGContextAddLineToPoint _CGContextFillPath",
+        "_CGContextSetRGBStrokeColor _CGContextSetLineWidth _CGContextSetLineCap _CGContextSetLineJoin "
+        "_CGContextFillRect _CGContextStrokeRect _CGContextFillEllipseInRect _CGContextClipToRect "
+        "_CGContextMoveToPoint _CGContextAddLineToPoint _CGContextAddCurveToPoint _CGContextAddQuadCurveToPoint "
+        "_CGContextAddArc _CGContextClosePath _CGContextFillPath _CGContextStrokePath",
     ),
     "UIKit": (
         None,
         "_UIApplicationMain _UIApplicationUserDidTakeScreenshotNotification _UIApplicationDidReceiveMemoryWarningNotification "
         "_UIGraphicsGetCurrentContext _UIAccessibilityIsReduceMotionEnabled _UIRectFill "
-        "_OBJC_METACLASS_$_UIView _OBJC_METACLASS_$_UIResponder _OBJC_METACLASS_$_UIViewController "
+        "_NSFontAttributeName _NSForegroundColorAttributeName _NSKernAttributeName "
+        "_OBJC_METACLASS_$_UIView _OBJC_METACLASS_$_UIControl _OBJC_METACLASS_$_UIResponder _OBJC_METACLASS_$_UIViewController "
         + " ".join(
             "_OBJC_CLASS_$_UI" + cls
             for cls in (
-                "ActivityIndicatorView", "ActivityViewController", "AlertAction", "AlertController", "BarButtonItem",
-                "BlurEffect", "Button", "ButtonConfiguration", "Color", "Device",
+                "ActivityIndicatorView", "ActivityViewController", "AlertAction", "AlertController", "Application", "BarButtonItem",
+                "BlurEffect", "Button", "ButtonConfiguration", "Color", "Control", "Device",
                 "DocumentPickerViewController", "Font", "Image", "ImageView",
-                "ImpactFeedbackGenerator", "Label", "NavigationController", "Pasteboard",
+                "ImpactFeedbackGenerator", "Label", "NavigationBarAppearance", "NavigationController", "Pasteboard",
                 "Responder", "ScrollView", "SegmentedControl",
                 "SheetPresentationControllerDetent", "Switch", "TextView", "View",
                 "ViewController", "VisualEffectView", "Window",
@@ -206,6 +210,8 @@ def manifest(revision: str) -> bytes:
             "UIDeviceFamily": [1],
             "UIRequiredDeviceCapabilities": ["arm64", "metal"],
             "LSRequiresIPhoneOS": True,
+            "UIFileSharingEnabled": True,
+            "LSSupportsOpeningDocumentsInPlace": True,
             "UILaunchScreen": {},
             "UISupportedInterfaceOrientations": [
                 "UIInterfaceOrientationPortrait",
@@ -215,6 +221,7 @@ def manifest(revision: str) -> bytes:
             "LSApplicationCategoryType": "public.app-category.games",
             "LSSupportsGameMode": True,
             "UIUserInterfaceStyle": "Dark",
+            "UIAppFonts": ["Cinzel.ttf", "EBGaramond.ttf"],
             "PSBuild": revision,
             "CFBundleIcons": {"CFBundlePrimaryIcon": {"CFBundleIconFiles": ["Peak60"]}},
             "UIApplicationSceneManifest": {
@@ -389,6 +396,7 @@ def main() -> int:
             Path(__file__),
             Path(config.__file__),
             *drm_srcs,
+            DRM / "steam_vzip.c", *depot_codec.sources(),
             *sorted(DRM.glob("*.h")),
             *ios_srcs,
             *sorted(IOS.glob("*.h")),
@@ -443,11 +451,18 @@ def main() -> int:
             "PeakSouls-LICENSE.txt": ROOT / "LICENSE",
             "Third-party-notices.txt": ROOT / "THIRD_PARTY.md",
             "Recomp-Framework-LICENSE.txt": fw / "LICENSE",
+            "Cinzel-OFL.txt": config.FONTS_DIR / "Cinzel-OFL.txt",
+            "EBGaramond-OFL.txt": config.FONTS_DIR / "EBGaramond-OFL.txt",
+        }
+        fonts = {
+            "Cinzel.ttf": config.FONTS_DIR / "Cinzel.ttf",
+            "EBGaramond.ttf": config.FONTS_DIR / "EBGaramond.ttf",
         }
         if aot:
             notices["FFmpeg-COPYING.LGPLv2.1.txt"] = build_movie.SRC / "COPYING.LGPLv2.1"
             notices["vgmstream-COPYING.txt"] = ROOT / "third_party/audio/coding/COPYING"
         inputs.extend(notices.values())
+        inputs.extend(fonts.values())
         stamp = f"{DEVICE_TEST}/{BUNDLE_VERSION}/{int(aot)}/".encode("ascii")
         revision = hashlib.sha256(stamp + b"".join(f.read_bytes() for f in inputs)).hexdigest()[:8].upper()
 
@@ -473,6 +488,17 @@ def main() -> int:
 
         jobs: list[tuple[str, list[str]]] = []
         objs: list[str] = []
+
+        # Only the standalone decoder needs these C library declarations.
+        shim = out / "lzma-headers"
+        shim.mkdir()
+        (shim / "errno.h").write_text("/* Only unused 7zTypes macros reference errno. */\n")
+        (shim / "string.h").write_text("#include <stddef.h>\nvoid *memcpy(void *,const void *,size_t);\n")
+        for src in (DRM / "steam_vzip.c", depot_codec.DIR / "LzmaDec.c"):
+            obj = f"{src.stem}.o"
+            jobs.append((obj, [*base_flags, "-O3", f"-I{depot_codec.DIR}", f"-I{shim}",
+                               "-c", str(src), "-o", obj]))
+            objs.append(obj)
 
         for src in drm_srcs:
             obj = f"{src.stem}.o"
@@ -607,6 +633,9 @@ def main() -> int:
             "_PSKernelImage",
             "_PSGuardExercise",
             "_PSCMLogon",
+            "_OBJC_CLASS_$_PSSteamInstall",
+            "_PSDepotMatches",
+            "_PSDepotVZip",
         )
         for sym in required_syms:
             if not executable.has_symbol(sym):
@@ -645,6 +674,7 @@ def main() -> int:
             "Info.plist": manifest(revision),
             "Peak60@2x.png": icon(120),
             "Peak60@3x.png": icon(180),
+            **{name: path.read_bytes() for name, path in fonts.items()},
             **{name: path.read_bytes() for name, path in notices.items()},
         }
         ipa_tmp = out / f"{NAME}.ipa"
@@ -660,10 +690,13 @@ def main() -> int:
             if (
                 z.testzip()
                 or info["PSBuild"] != revision
+                or not info.get("UIFileSharingEnabled")
+                or not info.get("LSSupportsOpeningDocumentsInPlace")
                 or z.read(PREFIX + info["CFBundleExecutable"]) != exe_bytes
                 or sorted(z.namelist()) != sorted(PREFIX + n for n in contents)
                 or any(
-                    n.lower().endswith((".bnd", ".texbnd", ".bdt", ".bhd", ".flv", ".dds", ".tpf"))
+                    n.lower().endswith((".bnd", ".texbnd", ".bdt", ".bhd", ".flv", ".dds", ".tpf",
+                                        ".dll", ".exe", ".manifest", ".fsb", ".zip"))
                     for n in z.namelist()
                 )
             ):

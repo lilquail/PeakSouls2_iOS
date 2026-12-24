@@ -31,6 +31,7 @@ __attribute__((objc_root_class))
 + (instancetype)new;
 + (BOOL)respondsToSelector:(SEL)sel;
 - (BOOL)respondsToSelector:(SEL)sel;
+- (instancetype)copy;
 + (void)cancelPreviousPerformRequestsWithTarget:(id)target selector:(SEL)action object:(id)obj;
 - (void)performSelector:(SEL)action withObject:(id)obj afterDelay:(double)seconds;
 - (void)performSelectorInBackground:(SEL)action withObject:(id)obj;
@@ -64,9 +65,26 @@ extern Class NSClassFromString(NSString *aClassName);
 @property(readonly) NSString *localizedDescription;
 @end
 @interface NSData : NSObject @end
+@interface NSNumber : NSObject
++ (instancetype)numberWithDouble:(double)value;
++ (instancetype)numberWithBool:(BOOL)value;
+@property(readonly) long long longLongValue;
+@end
+@interface NSDictionary : NSObject
++ (instancetype)dictionaryWithObjects:(const id [])objects forKeys:(const id [])keys count:(NSUInteger)n;
+- (id)objectForKeyedSubscript:(id)key;
+@end
+@interface NSAttributedString : NSObject
+- (instancetype)initWithString:(NSString *)str attributes:(NSDictionary *)attrs;
+@end
+extern NSString *const NSFontAttributeName;
+extern NSString *const NSForegroundColorAttributeName;
+extern NSString *const NSKernAttributeName;
 @interface NSArray : NSObject
 + (instancetype)arrayWithObjects:(const id [])objects count:(NSUInteger)count;
+@property(readonly) NSUInteger count;
 @property(readonly) id firstObject;
+- (id)objectAtIndexedSubscript:(NSUInteger)i;
 - (NSString *)componentsJoinedByString:(NSString *)separator;
 @end
 @interface NSException : NSObject
@@ -98,6 +116,26 @@ enum { NSURLBookmarkCreationMinimalBookmark=1<<9, NSURLBookmarkResolutionWithout
                        relativeToURL:(NSURL *)url error:(NSError **)error;
 + (NSURL *)URLByResolvingBookmarkData:(NSData *)data options:(NSUInteger)options relativeToURL:(NSURL *)url
                   bookmarkDataIsStale:(BOOL *)stale error:(NSError **)error;
+@end
+@interface NSFileManager : NSObject
++ (instancetype)defaultManager;
+- (NSURL *)URLForDirectory:(NSUInteger)directory inDomain:(NSUInteger)domain
+         appropriateForURL:(NSURL *)url create:(BOOL)create error:(NSError **)error;
+- (BOOL)fileExistsAtPath:(NSString *)path;
+- (BOOL)createDirectoryAtURL:(NSURL *)url withIntermediateDirectories:(BOOL)parents
+                  attributes:(id)attributes error:(NSError **)error;
+- (BOOL)moveItemAtURL:(NSURL *)source toURL:(NSURL *)destination error:(NSError **)error;
+- (BOOL)removeItemAtURL:(NSURL *)url error:(NSError **)error;
+@end
+enum { NSDocumentDirectory=9, NSApplicationSupportDirectory=14, NSUserDomainMask=1 };
+@interface NSURL (PSInstallURL)
+@property(readonly) NSString *path;
+@property(readonly) NSURL *URLByDeletingLastPathComponent;
+@property(readonly) NSURL *URLByResolvingSymlinksInPath;
+@end
+@interface UIApplication : NSObject
++ (instancetype)sharedApplication;
+@property(getter=isIdleTimerDisabled) BOOL idleTimerDisabled;
 @end
 @interface NSFileCoordinator : NSObject
 - (void)coordinateReadingItemAtURL:(NSURL *)url options:(NSUInteger)options error:(NSError **)error
@@ -141,11 +179,22 @@ extern void CGGradientRelease(CGGradientRef);
 extern void CGContextDrawLinearGradient(CGContextRef,CGGradientRef,CGPoint,CGPoint,unsigned);
 extern void CGContextDrawRadialGradient(CGContextRef,CGGradientRef,CGPoint,CGFloat,CGPoint,CGFloat,unsigned);
 extern void CGContextSetRGBFillColor(CGContextRef,CGFloat,CGFloat,CGFloat,CGFloat);
+extern void CGContextSetRGBStrokeColor(CGContextRef,CGFloat,CGFloat,CGFloat,CGFloat);
+extern void CGContextSetLineWidth(CGContextRef,CGFloat);
+extern void CGContextSetLineCap(CGContextRef,int);
+extern void CGContextSetLineJoin(CGContextRef,int);
 extern void CGContextFillRect(CGContextRef,CGRect);
+extern void CGContextStrokeRect(CGContextRef,CGRect);
 extern void CGContextFillEllipseInRect(CGContextRef,CGRect);
+extern void CGContextClipToRect(CGContextRef,CGRect);
 extern void CGContextMoveToPoint(CGContextRef,CGFloat,CGFloat);
 extern void CGContextAddLineToPoint(CGContextRef,CGFloat,CGFloat);
+extern void CGContextAddCurveToPoint(CGContextRef,CGFloat,CGFloat,CGFloat,CGFloat,CGFloat,CGFloat);
+extern void CGContextAddQuadCurveToPoint(CGContextRef,CGFloat,CGFloat,CGFloat,CGFloat);
+extern void CGContextAddArc(CGContextRef,CGFloat,CGFloat,CGFloat,CGFloat,CGFloat,int);
+extern void CGContextClosePath(CGContextRef);
 extern void CGContextFillPath(CGContextRef);
+extern void CGContextStrokePath(CGContextRef);
 extern void CGContextScaleCTM(CGContextRef,CGFloat,CGFloat);
 extern void CGContextSetShouldAntialias(CGContextRef,_Bool);
 @interface UIColor : NSObject
@@ -162,6 +211,7 @@ extern void CGContextSetShouldAntialias(CGContextRef,_Bool);
 @interface UIFont : NSObject
 + (instancetype)systemFontOfSize:(CGFloat)size weight:(CGFloat)weight;
 + (instancetype)monospacedSystemFontOfSize:(CGFloat)size weight:(CGFloat)weight;
++ (instancetype)fontWithName:(NSString *)fontName size:(CGFloat)fontSize;
 @end
 @interface UIImage : NSObject
 + (instancetype)systemImageNamed:(NSString *)name;
@@ -193,6 +243,7 @@ extern void CGContextSetShouldAntialias(CGContextRef,_Bool);
 @property(strong) UIColor *tintColor;
 @property CGFloat alpha;
 @property BOOL clipsToBounds;
+@property(nonatomic, getter=isOpaque) BOOL opaque;
 @property(nonatomic, getter=isHidden) BOOL hidden;
 @property(nonatomic, getter=isMultipleTouchEnabled) BOOL multipleTouchEnabled;
 @property(nonatomic, getter=isUserInteractionEnabled) BOOL userInteractionEnabled;
@@ -201,6 +252,8 @@ extern void CGContextSetShouldAntialias(CGContextRef,_Bool);
 - (void)insertSubview:(UIView *)view atIndex:(NSInteger)index;
 - (void)removeFromSuperview;
 - (void)setNeedsDisplay;
+- (void)setNeedsLayout;
+- (void)layoutSubviews;
 - (void)drawRect:(CGRect)rect;
 - (UIView *)hitTest:(CGPoint)point withEvent:(id)event;
 @end
@@ -238,16 +291,29 @@ extern void CGContextSetShouldAntialias(CGContextRef,_Bool);
 @end
 @interface UILabel : UIView
 @property(copy) NSString *text;
+@property(copy) NSAttributedString *attributedText;
 @property(strong) UIFont *font;
 @property(strong) UIColor *textColor;
+@property(strong) UIColor *shadowColor;
+@property CGSize shadowOffset;
 @property NSInteger numberOfLines;
 @property NSInteger textAlignment;
 @property BOOL adjustsFontSizeToFitWidth;
 @property CGFloat minimumScaleFactor;
 @end
+@interface UITouch : NSObject
+- (CGPoint)locationInView:(UIView *)view;
+@end
 @interface UIControl : UIView
 - (void)addTarget:(id)target action:(SEL)action forControlEvents:(NSUInteger)events;
+- (void)sendActionsForControlEvents:(NSUInteger)controlEvents;
+- (BOOL)beginTrackingWithTouch:(UITouch *)touch withEvent:(id)event;
+- (BOOL)continueTrackingWithTouch:(UITouch *)touch withEvent:(id)event;
+- (void)endTrackingWithTouch:(UITouch *)touch withEvent:(id)event;
+- (void)cancelTrackingWithEvent:(id)event;
 @property(nonatomic, getter=isEnabled) BOOL enabled;
+@property(nonatomic, getter=isHighlighted) BOOL highlighted;
+@property(nonatomic, getter=isSelected) BOOL selected;
 @end
 @interface UIButtonConfiguration : NSObject
 + (instancetype)plainButtonConfiguration;
@@ -330,8 +396,20 @@ extern void CGContextSetShouldAntialias(CGContextRef,_Bool);
 - (BOOL)prefersHomeIndicatorAutoHidden;
 - (NSUInteger)preferredScreenEdgesDeferringSystemGestures;
 @end
+@interface UINavigationBarAppearance : NSObject
+- (void)configureWithOpaqueBackground;
+@property(copy) UIColor *backgroundColor;
+@property(copy) UIColor *shadowColor;
+@property(copy) NSDictionary *titleTextAttributes;
+@end
+@interface UINavigationBar : UIView
+@property(copy) UINavigationBarAppearance *standardAppearance;
+@property(copy) UINavigationBarAppearance *scrollEdgeAppearance;
+@property(copy) UINavigationBarAppearance *compactAppearance;
+@end
 @interface UINavigationController : UIViewController
 - (instancetype)initWithRootViewController:(UIViewController *)rootViewController;
+@property(readonly) UINavigationBar *navigationBar;
 @end
 @interface UIActivityViewController : UIViewController
 - (instancetype)initWithActivityItems:(NSArray *)items applicationActivities:(NSArray *)activities;

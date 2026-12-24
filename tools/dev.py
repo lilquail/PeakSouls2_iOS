@@ -310,6 +310,8 @@ class Session(ThreadingHTTPServer):
             "": ((WEB/"index.html").read_bytes(), "text/html; charset=utf-8"),
             "phone.css": ((WEB/"phone.css").read_bytes(), "text/css; charset=utf-8"),
             "phone.js": ((WEB/"phone.js").read_bytes(), "text/javascript; charset=utf-8"),
+            "Cinzel.ttf": ((config.FONTS_DIR/"Cinzel.ttf").read_bytes(), "font/ttf"),
+            "EBGaramond.ttf": ((config.FONTS_DIR/"EBGaramond.ttf").read_bytes(), "font/ttf"),
         }
         super().__init__((str(lan.ip), 0), Handler)
         self.host = f"{lan.ip}:{self.server_port}"
