@@ -10,9 +10,9 @@ static inline PSHomeStep PSHomeNext(int reading, int signingIn, int gameReady,
                                     int online, int ticket, int steamFolder) {
     if (reading) return PSHomeReading;
     if (signingIn) return PSHomeSigningIn;
-    if (!gameReady) return PSHomeGameFolder;
     if (!online) return PSHomeSignIn;
     if (!ticket) return PSHomeOwnership;
+    if (!gameReady) return PSHomeGameFolder;
     return steamFolder ? PSHomePlay : PSHomeSteamFolder;
 }
 

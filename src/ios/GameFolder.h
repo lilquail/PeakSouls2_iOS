@@ -34,14 +34,18 @@
     NSString *message;
 @private
     NSData *archiveBookmark;
+    BOOL installedGame;
 }
++ (NSURL *)installedFolder:(BOOL)client;
++ (BOOL)usingInstalledFolder:(BOOL)client;
++ (void)useInstalledFolder:(BOOL)client;
 + (BOOL)hasBookmark;
 + (BOOL)hasSteamFolder;
-+ (void)saveSteamFolder:(NSURL *)root;
++ (BOOL)saveSteamFolder:(NSURL *)root;
 + (void)forgetSteam;
 + (void)forget;
 - (void)inspect:(NSURL *)selection diagnostics:(BOOL)full notify:(NSObject *)target;
-- (void)launchDirect:(NSURL *)selection notify:(NSObject *)target;
+- (void)launchDirect:(NSObject *)target;
 - (void)cancelLaunch;
 - (NSString *)launchNote;
 - (NSString *)launchDetails:(NSString *)revision;

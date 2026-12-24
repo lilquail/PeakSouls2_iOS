@@ -2577,17 +2577,32 @@ static PSMutex g_pad_lock;
 static int g_pad_lock_ready;
 static PSRecompGamepadState g_gamepad;
 static uint32_t g_gamepad_packet;
+static uint16_t g_gamepad_prev_buttons;
+static uint16_t g_gamepad_latched_buttons;
+static uint16_t g_gamepad_last_reported;
+static uint8_t  g_gamepad_latched_lt;
+static uint8_t  g_gamepad_latched_rt;
 
 void PSRecompSetGamepad(const PSRecompGamepadState *state) {
     if (!g_pad_lock_ready) return;
     ps_mutex_lock(&g_pad_lock);
-    if (state) {
-        if (memcmp(&g_gamepad, state, sizeof g_gamepad) != 0) {
+    if (state && state->connected) {
+        uint16_t rising = state->buttons & (uint16_t)~g_gamepad_prev_buttons;
+        g_gamepad_latched_buttons |= rising;
+        if (state->left_trigger > g_gamepad_latched_lt) g_gamepad_latched_lt = state->left_trigger;
+        if (state->right_trigger > g_gamepad_latched_rt) g_gamepad_latched_rt = state->right_trigger;
+        g_gamepad_prev_buttons = state->buttons;
+        if (memcmp(&g_gamepad, state, sizeof g_gamepad) != 0 || rising) {
             g_gamepad = *state;
             g_gamepad_packet++;
         }
     } else {
         memset(&g_gamepad, 0, sizeof g_gamepad);
+        g_gamepad_prev_buttons = 0;
+        g_gamepad_latched_buttons = 0;
+        g_gamepad_last_reported = 0;
+        g_gamepad_latched_lt = 0;
+        g_gamepad_latched_rt = 0;
         g_gamepad_packet++;
     }
     ps_mutex_unlock(&g_pad_lock);
@@ -2600,6 +2615,21 @@ void I_xinput1_3_dll__2(CPU *c) { // XInputGetState(dwUserIndex, pState)
     ps_mutex_lock(&g_pad_lock);
     PSRecompGamepadState pad = g_gamepad;
     uint32_t pkt = g_gamepad_packet;
+    if (pad.connected) {
+        // Consume rising edges that weren't already reported high on the previous poll.
+        // If a button went 1 -> 0 -> 1 between two polls, emit one 0 frame now and
+        // deliver the second rising edge on the following poll so DS2 sees both taps.
+        uint16_t retrigger = g_gamepad_latched_buttons & g_gamepad_last_reported;
+        uint16_t deliver = g_gamepad_latched_buttons & (uint16_t)~retrigger;
+        uint16_t reported = (uint16_t)((pad.buttons | deliver) & (uint16_t)~retrigger);
+        g_gamepad_latched_buttons = retrigger;
+        if (g_gamepad_latched_lt > pad.left_trigger) pad.left_trigger = g_gamepad_latched_lt;
+        if (g_gamepad_latched_rt > pad.right_trigger) pad.right_trigger = g_gamepad_latched_rt;
+        g_gamepad_latched_lt = 0;
+        g_gamepad_latched_rt = 0;
+        g_gamepad_last_reported = reported;
+        pad.buttons = reported;
+    }
     ps_mutex_unlock(&g_pad_lock);
     if (!pad.connected) { c->rax = 1167; return; } // ERROR_DEVICE_NOT_CONNECTED
     wr32(out + 0, pkt);

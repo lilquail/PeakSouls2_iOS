@@ -269,7 +269,68 @@ static void native_session(void) {
     assert(!cm.user && !cm.session && !cm.library && !PSCMCommand(&out,&cm,PS_CM_LOOKUP,7));
 }
 
+static void depot_jobs(void) {
+    PSCM cm={.user=42,.session=73,.library=PS_LIBRARY_LISTED};
+    PSFrame packet;
+    PSDepotAccess grant={0};
+    assert(!PSCMContentRequest(&packet,&cm,PS_DEPOT_KEY,5));
+    cm.ticketState=PS_TICKET_RECEIVED;
+    cm.ticketLength=50;
+    cm.library=PS_LIBRARY_SHARED;
+    assert(!PSCMCanDownload(&cm));
+    cm.library=PS_LIBRARY_LISTED;
+    cm.session=0;
+    assert(!PSCMCanDownload(&cm));
+    cm.session=73;
+    assert(!PSCMContentRequest(&packet,&cm,PS_DEPOT_KEY,0));
+    assert(PSCMContentRequest(&packet,&cm,PS_DEPOT_KEY,5));
+    assert(packet.data[0]==62 && packet.data[1]==21);
+    Input in={packet.data+28,packet.n-28};
+    Field f;
+    assert(field(&in,&f) && f.key==1 && f.value==335301);
+    assert(field(&in,&f) && f.key==2 && f.value==335300 && !in.n);
+    uint8_t key[59]={63,21,0,128,11,0,0,0,89,5,0,0,0,0,0,0,0,16,73,8,1,16,197,187,20,26,32,123};
+    PSBytes reply={key,sizeof key};
+    assert(PSCMContentReply(&cm,reply,PS_DEPOT_KEY,6,&grant)==PS_FRAME_IGNORE);
+    key[18]=74;
+    assert(PSCMContentReply(&cm,reply,PS_DEPOT_KEY,5,&grant)==PS_FRAME_BAD);
+    key[18]=73;
+    key[20]=15;
+    assert(PSCMContentReply(&cm,reply,PS_DEPOT_KEY,5,&grant)==PS_FRAME_BAD);
+    key[20]=1;
+    key[22]=196;
+    assert(PSCMContentReply(&cm,reply,PS_DEPOT_KEY,5,&grant)==PS_FRAME_BAD);
+    key[22]=197;
+    for (unsigned i=0;i<sizeof key;i++)
+        assert(PSCMContentReply(&cm,(PSBytes){key,i},PS_DEPOT_KEY,5,&grant)!=PS_FRAME_REPLY);
+    assert(grant.key[0]==0);
+    assert(PSCMContentReply(&cm,reply,PS_DEPOT_KEY,5,&grant)==PS_FRAME_REPLY && grant.key[0]==123);
+    assert(PSCMContentRequest(&packet,&cm,PS_MANIFEST_CODE,6));
+    assert(packet.data[0]==151);
+    unsigned skip=8+packet.data[4];
+    in=(Input){packet.data+skip,packet.n-skip};
+    assert(field(&in,&f) && f.key==1 && f.value==335300);
+    assert(field(&in,&f) && f.key==2 && f.value==335301);
+    assert(field(&in,&f) && f.key==3 && f.value==2962083928887153929ULL && !in.n);
+    uint8_t code[]={147,0,0,128,11,0,0,0,89,6,0,0,0,0,0,0,0,104,1,8,0};
+    reply=(PSBytes){code,sizeof code};
+    assert(PSCMContentReply(&cm,reply,PS_MANIFEST_CODE,6,&grant)==PS_FRAME_BAD);
+    code[20]=11;
+    code[18]=15;
+    assert(PSCMContentReply(&cm,reply,PS_MANIFEST_CODE,6,&grant)==PS_FRAME_BAD && !grant.code);
+    code[18]=1;
+    assert(PSCMContentReply(&cm,reply,PS_MANIFEST_CODE,6,&grant)==PS_FRAME_REPLY && grant.code==11);
+    assert(!PSCMTokenRequest(&packet,&cm,BYTES("cache.steamcontent.com/other"),7));
+    assert(PSCMTokenRequest(&packet,&cm,BYTES("cache1-sto2.steamcontent.com"),7));
+    uint8_t token[]={147,0,0,128,11,0,0,0,89,7,0,0,0,0,0,0,0,104,1,10,3,'a','=','b',16,33};
+    reply=(PSBytes){token,sizeof token};
+    assert(PSCMContentReply(&cm,reply,PS_CDN_TOKEN,7,&grant)==PS_FRAME_REPLY && !strcmp(grant.token,"a=b"));
+    token[23]='\n';
+    assert(PSCMContentReply(&cm,reply,PS_CDN_TOKEN,7,&grant)==PS_FRAME_BAD);
+}
+
 int main(void) {
+    depot_jobs();
     routing();
     approval();
     interrupted_poll();

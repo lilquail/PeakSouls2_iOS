@@ -166,6 +166,10 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     uint32_t cachedTicketLen;
     uint8_t cachedTicket[1024];
     uint64_t nextBeat,liveUntil,queryDeadline;
+    uint64_t depotJob,depotDeadline;
+    unsigned depotAction;
+    PSDepotAccess depot;
+    void (^depotCompletion)(const PSDepotAccess *);
     NSString *notice;
 }
 @end
@@ -178,8 +182,48 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
 - (BOOL)busy { return (session && (!cm.session || closing)) || autoConnectPending; }
 - (BOOL)online { return (cm.session && !closing) || (cachedTicketLen>=50 && autoConnectPending); }
 - (BOOL)saved { return hasSaved; }
+- (BOOL)canDownload { return socket && !closing && PSCMCanDownload(&cm); }
+- (void)finishDepot:(BOOL)success {
+    void (^completion)(const PSDepotAccess *)=depotCompletion;
+    depotCompletion=nil;
+    depotJob=depotDeadline=0;
+    if (completion) completion(success ? &depot : 0);
+    clearBytes(&depot,sizeof depot);
+}
+- (void)cancelDepot { [self finishDepot:0]; }
+- (void)sendDepot:(unsigned)action server:(NSString *)server {
+    depotAction=action;
+    arc4random_buf(&depotJob,sizeof depotJob);
+    depotJob=(depotJob>>1)|1;
+    depotDeadline=nowMS()+25000;
+    PSFrame packet;
+    BOOL valid=action==PS_CDN_TOKEN ? PSCMTokenRequest(&packet,&cm,view([server dataUsingEncoding:4]),depotJob) :
+        PSCMContentRequest(&packet,&cm,action,depotJob);
+    if (!self.canDownload || !valid) {
+        [self cancelDepot];
+        return;
+    }
+    NSData *data=[NSData dataWithBytes:packet.data length:packet.n];
+    NSURLSessionWebSocketTask *task=socket;
+    uint64_t current=depotJob;
+    [task sendMessage:[[NSURLSessionWebSocketMessage alloc] initWithData:data] completionHandler:^(NSError *err){
+        if (err && task==self->socket && current==self->depotJob) [self cancelDepot];
+    }];
+}
+- (void)requestDepot:(void (^)(const PSDepotAccess *))completion {
+    if (depotJob || !self.canDownload) { completion(0); return; }
+    depotCompletion=completion;
+    [self sendDepot:PS_DEPOT_KEY server:nil];
+}
+- (void)requestTokenFor:(NSString *)server completion:(void (^)(NSString *))completion {
+    if (depotJob || !self.canDownload) { completion(nil); return; }
+    depotCompletion=^(const PSDepotAccess *grant){
+        completion(grant ? [NSString stringWithUTF8String:grant->token] : nil);
+    };
+    [self sendDepot:PS_CDN_TOKEN server:server];
+}
 - (BOOL)inLibrary {
-    if (cm.session && !closing && cm.library==PS_LIBRARY_LISTED) return 1;
+    if (cm.session && !closing) return cm.library==PS_LIBRARY_LISTED;
     return cachedTicketLen>=50;
 }
 - (BOOL)checkingOwnership {
@@ -242,6 +286,7 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     return @"Offline";
 }
 - (void)dropTransport {
+    [self cancelDepot];
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     [session invalidateAndCancel];
     session=nil;
@@ -702,6 +747,7 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     [self command:PS_CM_OWNERSHIP];
 }
 - (void)serviceClient:(uint64_t)now {
+    if (depotJob && now>=depotDeadline) [self cancelDepot];
     if (!cm.session) {
         if (now>=timeout) {
             if (hasSaved && !userDisconnected && reconnectAttempts<5) {
@@ -736,8 +782,11 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
         __block PSCM next=self->cm;
         __block unsigned reason=0;
         __block BOOL ended=0,connected=0,updated=0,alive=0;
+        __block int content=PS_FRAME_IGNORE;
         int valid=visitMessages(view(msg.data),0,^int(PSBytes packet) {
             if (ended) return 1;
+            if (self->depotJob && content==PS_FRAME_IGNORE)
+                content=PSCMContentReply(&next,packet,self->depotAction,self->depotJob,&self->depot);
             unsigned code=0;
             int result=PSCMRead(&next,packet,&code);
             if (result==PS_CM_BAD) return 0;
@@ -765,6 +814,12 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
             return;
         }
         self->cm=next;
+        if (content==PS_FRAME_BAD) [self cancelDepot];
+        if (content==PS_FRAME_REPLY) {
+            alive=1;
+            if (self->depotAction==PS_DEPOT_KEY) [self sendDepot:PS_MANIFEST_CODE server:nil];
+            else [self finishDepot:self.canDownload];
+        }
         uint64_t now=nowMS();
         if (alive) self->liveUntil=now+4000*(next.heartbeat ? next.heartbeat : 15)+30000;
         if (connected) {

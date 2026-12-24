@@ -875,6 +875,57 @@ static void test_steam_keyboard(void) {
     assert(q.rax == 0);
 }
 
+static void test_gamepad_latching(void) {
+    CPU c = {0};
+    uint8_t xstate[16] = {0};
+    PSRecompGamepadState pad = { .connected = 1 };
+
+    // 1) Fast tap (0 -> 1 -> 0) between two XInputGetState polls is latched for 1 poll.
+    PSRecompSetGamepad(&pad);
+    pad.buttons = 0x2000; // B (dodge)
+    pad.right_trigger = 255;
+    PSRecompSetGamepad(&pad);
+    pad.buttons = 0;
+    pad.right_trigger = 0;
+    PSRecompSetGamepad(&pad);
+
+    c.rcx = 0; c.rdx = PTR(xstate);
+    I_xinput1_3_dll__2(&c);
+    assert(c.rax == 0 && rd16(PTR(xstate + 4)) == 0x2000 && xstate[7] == 255);
+    // Next poll sees the release cleanly (no stuck hold).
+    I_xinput1_3_dll__2(&c);
+    assert(c.rax == 0 && rd16(PTR(xstate + 4)) == 0 && xstate[7] == 0);
+
+    // 2) Normal hold stays high while held and drops immediately on release.
+    pad.buttons = 0x1000; // A
+    PSRecompSetGamepad(&pad);
+    I_xinput1_3_dll__2(&c);
+    assert(c.rax == 0 && rd16(PTR(xstate + 4)) == 0x1000);
+    I_xinput1_3_dll__2(&c);
+    assert(c.rax == 0 && rd16(PTR(xstate + 4)) == 0x1000);
+
+    // 3) Ultra-fast double-tap (1 -> 0 -> 1 -> 0 between polls) emits a 0 gap then the 2nd press.
+    pad.buttons = 0;
+    PSRecompSetGamepad(&pad);
+    pad.buttons = 0x1000;
+    PSRecompSetGamepad(&pad);
+    pad.buttons = 0;
+    PSRecompSetGamepad(&pad);
+    I_xinput1_3_dll__2(&c);
+    assert(c.rax == 0 && rd16(PTR(xstate + 4)) == 0);
+    I_xinput1_3_dll__2(&c);
+    assert(c.rax == 0 && rd16(PTR(xstate + 4)) == 0x1000);
+    I_xinput1_3_dll__2(&c);
+    assert(c.rax == 0 && rd16(PTR(xstate + 4)) == 0);
+
+    // 4) Disconnect clears latched state and returns ERROR_DEVICE_NOT_CONNECTED.
+    pad.buttons = 0x4000;
+    PSRecompSetGamepad(&pad);
+    PSRecompSetGamepad(NULL);
+    I_xinput1_3_dll__2(&c);
+    assert(c.rax == 1167);
+}
+
 int main(void) {
     CPU c={0};
     PSRecompThreadState state={0};
@@ -889,6 +940,7 @@ int main(void) {
     test_bank_transition();
     test_fev_lgcy();
     test_steam_keyboard();
+    test_gamepad_latching();
     assert(!ps_mkdir("Game"));
     assert(PSRecompSetSaveRoot("Saves"));
     test_pulse(0);

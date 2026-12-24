@@ -34,3 +34,11 @@ int PSCMCommand(PSFrame *,PSCM *,unsigned action,uint64_t job);
 int PSCMExpireQuery(PSCM *);
 int PSCMRead(PSCM *,PSBytes frame,unsigned *status);
 int PSCMSaved(PSBytes record,PSBytes *account,PSBytes *renewal);
+
+// Content jobs use the live CM session only. Never persist their responses.
+enum { PS_DEPOT_KEY, PS_MANIFEST_CODE, PS_CDN_TOKEN };
+typedef struct { uint8_t key[32]; uint64_t code; char token[2049]; } PSDepotAccess;
+int PSCMCanDownload(const PSCM *);
+int PSCMContentRequest(PSFrame *,const PSCM *,unsigned action,uint64_t job);
+int PSCMTokenRequest(PSFrame *,const PSCM *,PSBytes host,uint64_t job);
+int PSCMContentReply(const PSCM *,PSBytes,unsigned action,uint64_t job,PSDepotAccess *);

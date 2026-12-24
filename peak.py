@@ -11,6 +11,7 @@ import sys
 import tempfile
 
 from tools.config import BUILD, FW as FRAMEWORK, ROOT, find_clang
+from tools import depot_codec
 
 ENV = ROOT / ".venv"
 PY = ENV / "Scripts" / "python.exe"
@@ -80,6 +81,7 @@ def setup():
             dest.rename(FRAMEWORK)
     check_framework()
     setup_codebooks()
+    depot_codec.sources(install=True)
     if not PY.exists():
         run(sys.executable, "-m", "venv", ENV)
     run(
@@ -150,7 +152,7 @@ def run_unittests():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    commands.add_parser("setup", help="Fetch pinned framework, audio table and Python dependencies.")
+    commands.add_parser("setup", help="Fetch pinned framework, audio table, SteamPipe decoder and Python dependencies.")
     commands.add_parser("doctor", help="Check LLVM toolchain, Python .venv, and pinned framework.")
     commands.add_parser("test", help="Run all unit tests and verify iOS link without writing an IPA.")
 
@@ -247,6 +249,7 @@ def main():
     check_codebooks()
     clang = toolchain()
     if args.action in ("doctor", "setup"):
+        depot_codec.sources()
         print(f"Ready  |  {output(PY, '--version')}  |  Recomp-Framework {REV[:8]}")
         return
 

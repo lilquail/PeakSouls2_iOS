@@ -7,6 +7,7 @@
 - (void)layoutForBounds:(CGRect)bounds safe:(UIEdgeInsets)safe;
 - (void)startPolling;
 - (void)stopPolling;
+- (void)resetTouchInputs;
 - (void)toggleTouchControls;
 - (void)refreshVisibility;
 @property(readonly) BOOL touchControlsVisible;

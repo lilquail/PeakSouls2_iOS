@@ -1,5 +1,6 @@
 #include "steam_auth.h"
 #include "steam_wire.h"
+#include "steam_depot.h"
 #include "gamefiles.h"
 
 // Client authentication only. Method names cannot come from the network,
@@ -211,16 +212,107 @@ int PSAuthRead(PSBytes data,uint64_t job,PSBytes *body,unsigned *result) {
 
 // Connection Manager messages use the same protobuf envelope as sign-in.
 // Only the client logon packet can contain an approved renewal.
-static int cmHeader(PSFrame *f,uint32_t type,uint64_t user,uint32_t session,uint64_t job) {
+static int cmHeader(PSFrame *f,uint32_t type,uint64_t user,uint32_t session,uint64_t job,const char *method) {
     f->n=8;
     if (!fixed(f,1,user) || !integer(f,2,(uint64_t)(int64_t)(int32_t)session)) return 0;
     if (job && !fixed(f,10,job)) return 0;
-    if (type==151 && (!text(f,12,"Player.GetOwnedGames#1") || !integer(f,32,1))) return 0;
+    if (method && (!text(f,12,method) || !integer(f,32,1))) return 0;
     type|=0x80000000u;
     uint32_t n=f->n-8;
     __builtin_memcpy(f->data,&type,4);
     __builtin_memcpy(f->data+4,&n,4);
     return 1;
+}
+
+int PSCMCanDownload(const PSCM *cm) {
+    return cm->user && cm->session && cm->library==PS_LIBRARY_LISTED &&
+        cm->ticketState==PS_TICKET_RECEIVED && cm->ticketLength>=50 &&
+        cm->ticketLength<=sizeof cm->ticket && !cm->query && !cm->ticketJob;
+}
+
+int PSCMContentRequest(PSFrame *f,const PSCM *cm,unsigned action,uint64_t job) {
+    f->n=0;
+    if (!PSCMCanDownload(cm) || !job || job==UINT64_MAX) return 0;
+    if (action==PS_DEPOT_KEY)
+        return cmHeader(f,5438,cm->user,cm->session,job,0) &&
+            integer(f,1,PS_SCHOLAR_DEPOT) && integer(f,2,PS_SCHOLAR_APP_ID);
+    return action==PS_MANIFEST_CODE &&
+        cmHeader(f,151,cm->user,cm->session,job,"ContentServerDirectory.GetManifestRequestCode#1") &&
+        integer(f,1,PS_SCHOLAR_APP_ID) && integer(f,2,PS_SCHOLAR_DEPOT) &&
+        integer(f,3,PS_SCHOLAR_MANIFEST);
+}
+
+int PSCMTokenRequest(PSFrame *f,const PSCM *cm,PSBytes host,uint64_t job) {
+    f->n=0;
+    return PSCMCanDownload(cm) && job && job!=UINT64_MAX && PSDepotHost(host) &&
+        cmHeader(f,151,cm->user,cm->session,job,"ContentServerDirectory.GetCDNAuthToken#1") &&
+        integer(f,1,PS_SCHOLAR_DEPOT) && bytes(f,2,host.p,host.n) && integer(f,3,PS_SCHOLAR_APP_ID);
+}
+
+int PSCMContentReply(const PSCM *cm,PSBytes packet,unsigned action,uint64_t job,PSDepotAccess *out) {
+    if (!PSCMCanDownload(cm) || !job || action>PS_CDN_TOKEN) return PS_FRAME_BAD;
+    if (!packet.p || packet.n<8) return PS_FRAME_IGNORE;
+    uint32_t type,n;
+    __builtin_memcpy(&type,packet.p,4);
+    if (type!=(0x80000000u|(action==PS_DEPOT_KEY ? 5439u : 147u))) return PS_FRAME_IGNORE;
+    __builtin_memcpy(&n,packet.p+4,4);
+    if (n>packet.n-8) return PS_FRAME_BAD;
+    Input header={packet.p+8,n},body={packet.p+8+n,packet.n-8-n};
+    uint64_t target=0,user=0;
+    unsigned seen=0,status=0;
+    uint32_t session=0;
+    while (header.n) {
+        Field f;
+        if (!field(&header,&f)) return PS_FRAME_BAD;
+        if (f.key!=1 && f.key!=2 && f.key!=11 && f.key!=13) continue;
+        if (seen&(1u<<f.key)) return PS_FRAME_BAD;
+        seen|=1u<<f.key;
+        if (f.key==1 || f.key==11) {
+            if (f.wire!=1) return PS_FRAME_BAD;
+            __builtin_memcpy(f.key==1 ? &user : &target,f.bytes.p,8);
+        } else {
+            if (f.wire) return PS_FRAME_BAD;
+            if (f.key==2) session=(uint32_t)f.value;
+            else status=f.value==1;
+        }
+    }
+    if (target!=job) return PS_FRAME_IGNORE;
+    if ((user && user!=cm->user) || (session && session!=cm->session) ||
+        (action!=PS_DEPOT_KEY && !status)) return PS_FRAME_BAD;
+    seen=0;
+    const uint8_t *key=0;
+    Input token={0};
+    uint64_t value=0;
+    while (body.n) {
+        Field f;
+        if (!field(&body,&f)) return PS_FRAME_BAD;
+        if (f.key>(action==PS_DEPOT_KEY ? 3u : 1u)) continue;
+        if (seen&(1u<<f.key)) return PS_FRAME_BAD;
+        seen|=1u<<f.key;
+        if (action==PS_CDN_TOKEN) {
+            if (f.wire!=2 || !f.bytes.n || f.bytes.n>=sizeof out->token) return PS_FRAME_BAD;
+            token=f.bytes;
+            for (unsigned i=0;i<token.n;i++)
+                if (token.p[i]<33 || token.p[i]>126 || token.p[i]=='#') return PS_FRAME_BAD;
+        } else if (f.key==3) {
+            if (f.wire!=2 || f.bytes.n!=32) return PS_FRAME_BAD;
+            key=f.bytes.p;
+        } else if (f.wire) return PS_FRAME_BAD;
+        else if (f.key==1) value=f.value;
+        else if (f.value!=PS_SCHOLAR_DEPOT) return PS_FRAME_BAD;
+    }
+    if (action==PS_DEPOT_KEY) {
+        if (seen!=14 || value!=1 || !key) return PS_FRAME_BAD;
+        __builtin_memcpy(out->key,key,32);
+    } else if (action==PS_CDN_TOKEN) {
+        if (!token.n) return PS_FRAME_BAD;
+        __builtin_memcpy(out->token,token.p,token.n);
+        out->token[token.n]=0;
+    } else {
+        if (!value) return PS_FRAME_BAD;
+        out->code=value;
+    }
+    return PS_FRAME_REPLY;
 }
 
 int PSCMSaved(PSBytes record,PSBytes *name,PSBytes *renewal) {
@@ -240,7 +332,7 @@ int PSCMLogon(PSFrame *f,PSBytes name,PSBytes renewal,uint32_t instance,int reme
     // a hardware identifier, a private IP, a password or a Steam Guard code.
     uint8_t addr[]={13,0,0,0,0};
     __builtin_memcpy(addr+1,&instance,4);
-    return cmHeader(f,5514,0x0110000100000000ULL,0,0) &&
+    return cmHeader(f,5514,0x0110000100000000ULL,0,0,0) &&
         integer(f,1,65581) && integer(f,2,instance) && integer(f,5,1771) &&
         text(f,6,"english") && integer(f,7,(uint32_t)-600) && integer(f,8,!!remember) &&
         bytes(f,11,addr,sizeof addr) && bytes(f,50,name.p,name.n) &&
@@ -251,7 +343,7 @@ int PSCMCommand(PSFrame *f,PSCM *cm,unsigned action,uint64_t job) {
     f->n=0;
     if (!cm->user || !cm->session) return 0;
     if (action==PS_CM_LOOKUP) {
-        if (!job || job==UINT64_MAX || cm->query || !cmHeader(f,151,cm->user,cm->session,job) ||
+        if (!job || job==UINT64_MAX || cm->query || !cmHeader(f,151,cm->user,cm->session,job,"Player.GetOwnedGames#1") ||
             !integer(f,1,cm->user) || !integer(f,4,PS_SCHOLAR_APP_ID) || !integer(f,9,0)) return 0;
         cm->query=job;
         cm->library=PS_LIBRARY_PENDING;
@@ -261,14 +353,14 @@ int PSCMCommand(PSFrame *f,PSCM *cm,unsigned action,uint64_t job) {
     }
     if (action==PS_CM_OWNERSHIP) {
         if (!job || job==UINT64_MAX || cm->ticketJob || cm->query || cm->library!=PS_LIBRARY_LISTED ||
-            !cmHeader(f,857,cm->user,cm->session,job) || !integer(f,1,PS_SCHOLAR_APP_ID)) return 0;
+            !cmHeader(f,857,cm->user,cm->session,job,0) || !integer(f,1,PS_SCHOLAR_APP_ID)) return 0;
         cm->ticketJob=job;
         cm->ticketState=PS_TICKET_PENDING;
         cm->ticketResult=0;
         return 1;
     }
-    if (action==PS_CM_HEARTBEAT) return cmHeader(f,703,cm->user,cm->session,0) && integer(f,1,1);
-    return action==PS_CM_DISCONNECT && cmHeader(f,706,cm->user,cm->session,0);
+    if (action==PS_CM_HEARTBEAT) return cmHeader(f,703,cm->user,cm->session,0,0) && integer(f,1,1);
+    return action==PS_CM_DISCONNECT && cmHeader(f,706,cm->user,cm->session,0,0);
 }
 
 int PSCMExpireQuery(PSCM *cm) {

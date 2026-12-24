@@ -11,6 +11,12 @@
 #include "recomp_ios.h"
 #endif
 
+#if !__has_include(<Metal/Metal.h>)
+@protocol PSCAMetalLayerLatency
+- (void)setMaximumDrawableCount:(NSUInteger)count;
+@end
+#endif
+
 // Supplemental freestanding Metal declarations not in Platform.h (avoids touching Platform.h).
 #if __has_include(<Metal/Metal.h>)
 #define MTLDevicePSD3D11 MTLDevice
@@ -2165,6 +2171,11 @@ static unsigned samplePeakRGB(id<MTLTexture> tex) {
     pd.fragmentFunction=[movieLib newFunctionWithName:@"moviePS"];
     if (pd.fragmentFunction) _movieScreen=[_device newRenderPipelineStateWithDescriptor:pd error:&error];
     if (!output) { setFailure(self, @"Metal drawable layer unavailable."); return 0; }
+    // Bound CoreAnimation's drawable queue to 2 (double-buffered) so the CPU cannot
+    // race 3 frames ahead of the screen and amplify Dark Souls II's action buffer.
+    if ([(id)output respondsToSelector:@selector(setMaximumDrawableCount:)]) {
+        [(id)output setMaximumDrawableCount:2];
+    }
     _output=output;
     return 1;
 }

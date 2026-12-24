@@ -31,17 +31,10 @@ static uint64_t sampleClock(unsigned wall) {
     return 116444736000000000ULL+(uint64_t)t.tv_sec*10000000ULL+t.tv_nsec/100;
 }
 
-#if defined(PS_AOT) && !__has_include(<UIKit/UIKit.h>)
-@interface NSFileManager : NSObject
-+ (instancetype)defaultManager;
-- (NSURL *)URLForDirectory:(NSUInteger)directory inDomain:(NSUInteger)domain
-         appropriateForURL:(NSURL *)url create:(BOOL)create error:(NSError **)error;
-@end
-enum { NSApplicationSupportDirectory=14, NSUserDomainMask=1 };
-#endif
-
 static NSString *const bookmarkKey=@"PSGameFolder21";
 static NSString *const steamFolderKey=@"PSHeadlessSteamFolder88";
+static NSString *const internalGame=@"PSInstalledGame";
+static NSString *const internalSteam=@"PSInstalledSteam";
 
 static int readAt(int fd, uint64_t position, void *output, unsigned length) {
     if (lseek(fd,(long long)position,SEEK_SET)!=(long long)position) return 0;
@@ -189,23 +182,61 @@ static int gameProgress(void *opaque,uint64_t steps) {
 }
 
 @implementation PSGameFolder
++ (NSURL *)installedFolder:(BOOL)client {
+    NSURL *documents=[[NSFileManager defaultManager] URLForDirectory:NSDocumentDirectory
+        inDomain:NSUserDomainMask appropriateForURL:nil create:1 error:0];
+    return [documents URLByAppendingPathComponent:client ? @"Steam" : @"Game" isDirectory:1];
+}
++ (void)useInstalledFolder:(BOOL)client {
+    // Rebuild local URLs on each launch. iOS can relocate the app container.
+    NSUserDefaults *defaults=[NSUserDefaults standardUserDefaults];
+    [defaults setBool:1 forKey:client ? internalSteam : internalGame];
+    [defaults removeObjectForKey:client ? steamFolderKey : bookmarkKey];
+}
++ (BOOL)usingInstalledFolder:(BOOL)client {
+    if (![[NSUserDefaults standardUserDefaults] boolForKey:client ? internalSteam : internalGame]) return 0;
+    NSURL *file=[[self installedFolder:client] URLByAppendingPathComponent:
+        client ? @"steamclient64.dll" : @"DarkSoulsII.exe" isDirectory:0];
+    return file && [[NSFileManager defaultManager] fileExistsAtPath:file.path];
+}
 + (BOOL)hasBookmark {
-    return [[NSUserDefaults standardUserDefaults] dataForKey:bookmarkKey]!=nil;
+    return [self usingInstalledFolder:0] || [[NSUserDefaults standardUserDefaults] dataForKey:bookmarkKey]!=nil;
 }
 + (BOOL)hasSteamFolder {
-    return [[NSUserDefaults standardUserDefaults] dataForKey:steamFolderKey]!=nil;
+    return [self usingInstalledFolder:1] || [[NSUserDefaults standardUserDefaults] dataForKey:steamFolderKey]!=nil;
 }
-+ (void)saveSteamFolder:(NSURL *)root {
-    if (!root.isFileURL || ![root startAccessingSecurityScopedResource]) return;
-    NSData *bm=[root bookmarkDataWithOptions:NSURLBookmarkCreationMinimalBookmark
-        includingResourceValuesForKeys:nil relativeToURL:nil error:0];
-    if (bm) [[NSUserDefaults standardUserDefaults] setObject:bm forKey:steamFolderKey];
++ (BOOL)isInstalledLocation:(NSURL *)root client:(BOOL)client {
+    // Files can return our own Documents folder without a security scope.
+    NSURL *local=[self installedFolder:client].URLByResolvingSymlinksInPath;
+    NSURL *selected=root.URLByResolvingSymlinksInPath;
+    return selected.fileSystemRepresentation && local.fileSystemRepresentation &&
+        !__builtin_strcmp(selected.fileSystemRepresentation,local.fileSystemRepresentation);
+}
++ (BOOL)saveSteamFolder:(NSURL *)root {
+    if (!root.isFileURL) return 0;
+    BOOL local=[self isInstalledLocation:root client:1];
+    if (!local && ![root startAccessingSecurityScopedResource]) return 0;
+    NSURL *file=[root URLByAppendingPathComponent:@"steamclient64.dll" isDirectory:0];
+    BOOL valid=file && [[NSFileManager defaultManager] fileExistsAtPath:file.path];
+    if (local) {
+        if (valid) [self useInstalledFolder:1];
+        return valid;
+    }
+    NSData *bm=valid ? [root bookmarkDataWithOptions:NSURLBookmarkCreationMinimalBookmark
+        includingResourceValuesForKeys:nil relativeToURL:nil error:0] : nil;
+    if (bm) {
+        [[NSUserDefaults standardUserDefaults] removeObjectForKey:internalSteam];
+        [[NSUserDefaults standardUserDefaults] setObject:bm forKey:steamFolderKey];
+    }
     [root stopAccessingSecurityScopedResource];
+    return bm!=nil;
 }
 + (void)forgetSteam {
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:internalSteam];
     [[NSUserDefaults standardUserDefaults] removeObjectForKey:steamFolderKey];
 }
 + (void)forget {
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:internalGame];
     [[NSUserDefaults standardUserDefaults] removeObjectForKey:bookmarkKey];
 }
 - (void)inspect:(NSURL *)selection diagnostics:(BOOL)full notify:(NSObject *)target {
@@ -214,6 +245,8 @@ static int gameProgress(void *opaque,uint64_t steps) {
     NSUserDefaults *defaults=[NSUserDefaults standardUserDefaults];
     NSURL *root=selection;
     BOOL stale=0;
+    installedGame=root ? [PSGameFolder isInstalledLocation:root client:0] : [PSGameFolder usingInstalledFolder:0];
+    if (installedGame) root=[PSGameFolder installedFolder:0];
     if (!root) {
         NSData *bookmark=[defaults dataForKey:bookmarkKey];
         if (bookmark)
@@ -221,7 +254,7 @@ static int gameProgress(void *opaque,uint64_t steps) {
                      relativeToURL:nil bookmarkDataIsStale:&stale error:0];
         restored=1;
     }
-    if (!root.isFileURL || ![root startAccessingSecurityScopedResource]) {
+    if (!root.isFileURL || (!installedGame && ![root startAccessingSecurityScopedResource])) {
         message=@"Pick folder again";
         return;
     }
@@ -235,11 +268,13 @@ static int gameProgress(void *opaque,uint64_t steps) {
     milliseconds=(CACurrentMediaTime()-start)*1000;
     if (imageOK && pages==3 && passed) {
         stage=7;
-        saved=restored && !stale;
+        if (installedGame && selection) [PSGameFolder useInstalledFolder:0];
+        saved=installedGame || (restored && !stale);
         if (!saved) {
             NSData *bookmark=[root bookmarkDataWithOptions:NSURLBookmarkCreationMinimalBookmark
                         includingResourceValuesForKeys:nil relativeToURL:nil error:0];
             if (bookmark) {
+                [defaults removeObjectForKey:internalGame];
                 [defaults setObject:bookmark forKey:bookmarkKey];
                 saved=1;
             }
@@ -247,7 +282,7 @@ static int gameProgress(void *opaque,uint64_t steps) {
         if (saved) archiveBookmark=[defaults dataForKey:bookmarkKey];
         message=!saved ? @"Read once" : restored ? @"Reopened" : @"Linked";
     }
-    [root stopAccessingSecurityScopedResource];
+    if (!installedGame) [root stopAccessingSecurityScopedResource];
 }
 - (void)cancelLaunch {
     __atomic_store_n(&cancelled,1,__ATOMIC_RELAXED);
@@ -257,7 +292,7 @@ static int gameProgress(void *opaque,uint64_t steps) {
     [renderer suspendOutput];
 #endif
 }
-- (void)launchDirect:(NSURL *)selection notify:(NSObject *)target {
+- (void)launchDirect:(NSObject *)target {
     attempting=1;
     nativeDirect=1;
     clientOK=0;
@@ -275,25 +310,21 @@ static int gameProgress(void *opaque,uint64_t steps) {
     [self inspect:nil diagnostics:0 notify:nil];
     if (passed && saved && imageOK && !__atomic_load_n(&cancelled,__ATOMIC_RELAXED)) {
         NSUserDefaults *defaults=[NSUserDefaults standardUserDefaults];
-        NSURL *root=selection;
-        BOOL stale=0,reopened=0;
-        if (!root) {
+        BOOL local=[PSGameFolder usingInstalledFolder:1];
+        NSURL *root=local ? [PSGameFolder installedFolder:1] : nil;
+        if (!local) {
+            BOOL stale=0;
             NSData *link=[defaults dataForKey:steamFolderKey];
             if (link) root=[NSURL URLByResolvingBookmarkData:link options:NSURLBookmarkResolutionWithoutUI
                         relativeToURL:nil bookmarkDataIsStale:&stale error:0];
-            if (stale || !root.isFileURL) [PSGameFolder forgetSteam];
-            else reopened=1;
+            if (stale) root=nil;
         }
         BOOL haveClient=0;
-        if (root.isFileURL && [root startAccessingSecurityScopedResource]) {
+        if (root.isFileURL && (local || [root startAccessingSecurityScopedResource])) {
             haveClient=readSteamClientFile(root,staged);
-            if (haveClient && !reopened) {
-                NSData *bm=[root bookmarkDataWithOptions:NSURLBookmarkCreationMinimalBookmark
-                    includingResourceValuesForKeys:nil relativeToURL:nil error:0];
-                if (bm) [defaults setObject:bm forKey:steamFolderKey];
-            }
-            [root stopAccessingSecurityScopedResource];
+            if (!local) [root stopAccessingSecurityScopedResource];
         }
+        if (!haveClient) [PSGameFolder forgetSteam];
         if (haveClient && !__atomic_load_n(&cancelled,__ATOMIC_RELAXED)) {
             [observer performSelectorOnMainThread:@selector(launchWillVerify:) withObject:self waitUntilDone:0];
             staged->cpu.sample=sampleClock;
@@ -322,9 +353,10 @@ static int gameProgress(void *opaque,uint64_t steps) {
     [observer performSelectorOnMainThread:@selector(launchWillPrepare:) withObject:self waitUntilDone:0];
     message=@"Could not reopen the Game folder.";
     BOOL stale=0;
-    NSURL *game=[NSURL URLByResolvingBookmarkData:archiveBookmark options:NSURLBookmarkResolutionWithoutUI
+    NSURL *game=installedGame ? [PSGameFolder installedFolder:0] :
+        [NSURL URLByResolvingBookmarkData:archiveBookmark options:NSURLBookmarkResolutionWithoutUI
                     relativeToURL:nil bookmarkDataIsStale:&stale error:0];
-    if (stale || !game.isFileURL || ![game startAccessingSecurityScopedResource]) return;
+    if (stale || !game.isFileURL || (!installedGame && ![game startAccessingSecurityScopedResource])) return;
     NSURL *support=[[NSFileManager defaultManager] URLForDirectory:NSApplicationSupportDirectory
         inDomain:NSUserDomainMask appropriateForURL:nil create:1 error:0];
     NSURL *saves=[support URLByAppendingPathComponent:@"PeakSouls" isDirectory:1];
@@ -372,7 +404,7 @@ static int gameProgress(void *opaque,uint64_t steps) {
     }
     PSAOTLogLine("boot", "runCompiledGame done");
     PSAOTLogFlush();
-    [game stopAccessingSecurityScopedResource];
+    if (!installedGame) [game stopAccessingSecurityScopedResource];
 }
 #endif
 - (NSString *)launchNote {

@@ -2,6 +2,7 @@
 #import "Platform.h"
 #include "entry.h"
 #include "steam_guard.h"
+#include "steam_auth.h"
 
 @protocol PSSteamObserver
 - (void)steamDidChange;
@@ -20,6 +21,11 @@
 - (BOOL)inLibrary;
 - (BOOL)hasTicket;
 - (BOOL)checkingOwnership;
+- (BOOL)canDownload;
+// Borrowed only for the duration of the callback, NULL on refusal or disconnect.
+- (void)requestDepot:(void (^)(const PSDepotAccess *))completion;
+- (void)requestTokenFor:(NSString *)server completion:(void (^)(NSString *))completion;
+- (void)cancelDepot;
 - (BOOL)fillNativeSession:(PSNativeSteamSession *)out;
 - (unsigned)library;
 - (void)checkOwnership;

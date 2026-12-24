@@ -6,6 +6,8 @@
 - (void)settingsOpenReport;
 - (void)settingsPickGameFolder;
 - (void)settingsPickSteamFolder;
+- (void)settingsDownload;
+- (void)settingsDiscardDownload;
 - (void)settingsDidChangePreferences;
 @end
 
@@ -15,6 +17,8 @@
 @public
     __weak id<PSSettingsSheetDelegate> delegate;
     BOOL canPickSteam;
+    BOOL canDownload;
+    BOOL partialGame;
     BOOL hasReport;
 }
 @end

@@ -6,13 +6,15 @@
 #endif
 
 #if !__has_include(<UIKit/UIKit.h>)
+@interface NSArray (PSGamepad)
+@property(readonly) NSUInteger count;
+- (id)objectAtIndex:(NSUInteger)index;
+@end
+
 @interface NSSet : NSObject
 - (id)anyObject;
 - (BOOL)containsObject:(id)anObject;
-@end
-
-@interface UITouch : NSObject
-- (CGPoint)locationInView:(UIView *)view;
+- (NSArray *)allObjects;
 @end
 #endif
 
@@ -21,6 +23,8 @@
 #else
 extern NSString *const GCControllerDidConnectNotification;
 extern NSString *const GCControllerDidDisconnectNotification;
+@class GCExtendedGamepad;
+typedef void (^GCExtendedGamepadValueChangedHandler)(GCExtendedGamepad *gamepad, id element);
 @interface GCControllerButtonInput : NSObject
 @property(readonly) float value;
 @property(readonly, getter=isPressed) BOOL pressed;
@@ -34,6 +38,7 @@ extern NSString *const GCControllerDidDisconnectNotification;
 @property(readonly) GCControllerButtonInput *yAxis;
 @end
 @interface GCExtendedGamepad : NSObject
+@property(copy) GCExtendedGamepadValueChangedHandler valueChangedHandler;
 @property(readonly) GCControllerDirectionPad *dpad;
 @property(readonly) GCControllerDirectionPad *leftThumbstick;
 @property(readonly) GCControllerDirectionPad *rightThumbstick;
@@ -74,14 +79,7 @@ enum {
     PS_PAD_Y      = 0x8000,
 };
 
-enum {
-    PS_TOUCH_DOWN    = 1 << 0,
-    PS_TOUCH_UP_IN   = 1 << 6,
-    PS_TOUCH_UP_OUT  = 1 << 7,
-    PS_TOUCH_CANCEL  = 1 << 8,
-};
-
-enum { PS_BTN_COUNT = 16 };
+enum { PS_BTN_COUNT = 16, PS_MAX_TOUCHES = 10 };
 
 static const struct {
     const char *label;
@@ -107,6 +105,11 @@ static const struct {
     { "R3",    0,               PS_PAD_R3,    0 },
 };
 
+static BOOL pointInRectPad(CGPoint p, CGRect r, double pad) {
+    return p.x >= r.origin.x - pad && p.x <= r.origin.x + r.size.width + pad &&
+           p.y >= r.origin.y - pad && p.y <= r.origin.y + r.size.height + pad;
+}
+
 #ifdef PS_AOT
 static int16_t axisToS16(float v) {
     if (v >= 1.0f) return 32767;
@@ -120,10 +123,18 @@ static uint8_t trigToU8(float v) {
     return (uint8_t)(v * 255.0f);
 }
 
-static float pickAxis(float touchVal, float hwVal) {
-    float at = touchVal < 0.0f ? -touchVal : touchVal;
-    float ah = hwVal < 0.0f ? -hwVal : hwVal;
-    return ah > at ? hwVal : touchVal;
+// Pick the 2D stick vector with larger magnitude so slight hardware drift on one
+// axis never mixes with the virtual touch thumbstick's other axis.
+static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *oy) {
+    float t2 = tx * tx + ty * ty;
+    float h2 = hx * hx + hy * hy;
+    if (h2 > t2) {
+        *ox = hx;
+        *oy = hy;
+    } else {
+        *ox = tx;
+        *oy = ty;
+    }
 }
 #endif
 
@@ -225,12 +236,13 @@ static float pickAxis(float touchVal, float hwVal) {
 }
 
 - (void)resetStick {
+    BOOL wasActive = (_activeTouch != nil || _axisX != 0.0f || _axisY != 0.0f);
     _activeTouch = nil;
     _axisX = 0.0f;
     _axisY = 0.0f;
     _knob.effect = PSMakeGlassEffect(PSGlassStyleRegular, 0, PSInkAlpha(PS_COLOR_BRIGHT, 0.14));
     [self positionKnob];
-    [self notifyOwner];
+    if (wasActive) [self notifyOwner];
 }
 
 - (void)touchesBegan:(NSSet *)touches withEvent:(id)event {
@@ -270,9 +282,12 @@ static float pickAxis(float touchVal, float hwVal) {
     UIButton *_btns[PS_BTN_COUNT];
     PSThumbstickView *_leftStick;
     PSThumbstickView *_rightStick;
+    UITouch *_touchIds[PS_MAX_TOUCHES];
+    int8_t _touchBtn[PS_MAX_TOUCHES];
     uint16_t _touchButtons;
     uint8_t _touchLT, _touchRT;
-    BOOL _polling;
+    GCController *_boundController;
+    BOOL _active;
     BOOL _userVisible;
     BOOL _manualOverride;
     BOOL _hwConnected;
@@ -284,6 +299,7 @@ static float pickAxis(float touchVal, float hwVal) {
     self.multipleTouchEnabled = 1;
     self.backgroundColor = [UIColor clearColor];
     _userVisible = 1;
+    for (unsigned i = 0; i < PS_MAX_TOUCHES; i++) _touchBtn[i] = -1;
 
     _touchLayer = [[UIView alloc] initWithFrame:self.bounds];
     _touchLayer.multipleTouchEnabled = 1;
@@ -296,8 +312,9 @@ static float pickAxis(float touchVal, float hwVal) {
         NSString *sym = kPadButtons[i].symbol ? [NSString stringWithUTF8String:kPadButtons[i].symbol] : nil;
         UIColor *bgFallback = PSHasLiquidGlass() ? nil : PSInkAlpha(0x202833, 0.72);
         UIButton *b = PSMakeGlassButton(title, sym, 0, 1, bgFallback, fg, nil, (SEL)0);
-        [b addTarget:self action:@selector(btnDown:) forControlEvents:PS_TOUCH_DOWN];
-        [b addTarget:self action:@selector(btnUp:) forControlEvents:PS_TOUCH_UP_IN | PS_TOUCH_UP_OUT | PS_TOUCH_CANCEL];
+        // Handle all button touches directly on PSGamepadOverlay so thumb-rolling across
+        // D-pad / face buttons, slide-off release, and multi-finger holds have zero UIButton lag.
+        b.userInteractionEnabled = 0;
         [_touchLayer addSubview:b];
         _btns[i] = b;
     }
@@ -314,15 +331,171 @@ static float pickAxis(float touchVal, float hwVal) {
     return self;
 }
 
+- (void)unbindHardwareController {
+    if (_boundController) {
+        _boundController.extendedGamepad.valueChangedHandler = nil;
+        _boundController = nil;
+    }
+}
+
+- (void)bindHardwareController {
+    GCController *ctrl = [GCController controllers].firstObject;
+    if (ctrl == _boundController) {
+        if (_active && ctrl.extendedGamepad && !ctrl.extendedGamepad.valueChangedHandler) {
+            __weak PSGamepadOverlay *weakSelf = self;
+            ctrl.extendedGamepad.valueChangedHandler = ^(GCExtendedGamepad *gp, id element) {
+                (void)gp; (void)element;
+                PSGamepadOverlay *strong = weakSelf;
+                if (strong) [strong publishState];
+            };
+        }
+        return;
+    }
+    [self unbindHardwareController];
+    _boundController = ctrl;
+    if (_active && ctrl.extendedGamepad) {
+        __weak PSGamepadOverlay *weakSelf = self;
+        ctrl.extendedGamepad.valueChangedHandler = ^(GCExtendedGamepad *gp, id element) {
+            (void)gp; (void)element;
+            PSGamepadOverlay *strong = weakSelf;
+            if (strong) [strong publishState];
+        };
+    }
+}
+
 - (void)dealloc {
+    [self unbindHardwareController];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (int)buttonIndexAtPoint:(CGPoint)pt current:(int)curIdx {
+    if (_touchLayer.hidden) return -1;
+    // 1) Check exact button rects first (closest center wins if touching a seam).
+    int best = -1;
+    double bestDist2 = 1e18;
+    for (int i = 0; i < PS_BTN_COUNT; i++) {
+        CGRect f = _btns[i].frame;
+        if (!pointInRectPad(pt, f, 0.0)) continue;
+        double cx = f.origin.x + f.size.width * 0.5;
+        double cy = f.origin.y + f.size.height * 0.5;
+        double d2 = (pt.x - cx) * (pt.x - cx) + (pt.y - cy) * (pt.y - cy);
+        if (d2 < bestDist2) { bestDist2 = d2; best = i; }
+    }
+    if (best >= 0) return best;
+
+    // 2) Small hysteresis margin for the currently held button so thumb wobble during
+    //    a sprint/block hold doesn't drop the press unless the thumb genuinely leaves.
+    if (curIdx >= 0 && curIdx < PS_BTN_COUNT && pointInRectPad(pt, _btns[curIdx].frame, 10.0)) {
+        return curIdx;
+    }
+
+    // 3) Modest outer touch slop for initial/rolled presses near a button edge.
+    for (int i = 0; i < PS_BTN_COUNT; i++) {
+        CGRect f = _btns[i].frame;
+        if (!pointInRectPad(pt, f, 6.0)) continue;
+        double cx = f.origin.x + f.size.width * 0.5;
+        double cy = f.origin.y + f.size.height * 0.5;
+        double d2 = (pt.x - cx) * (pt.x - cx) + (pt.y - cy) * (pt.y - cy);
+        if (d2 < bestDist2) { bestDist2 = d2; best = i; }
+    }
+    return best;
 }
 
 // Pass touches on empty regions through to any underlying views instead of swallowing them.
 - (UIView *)hitTest:(CGPoint)point withEvent:(id)event {
     UIView *hit = [super hitTest:point withEvent:event];
-    if (hit == self || hit == _touchLayer) return nil;
+    if (hit == self || hit == _touchLayer) {
+        return [self buttonIndexAtPoint:point current:-1] >= 0 ? self : nil;
+    }
     return hit;
+}
+
+- (void)syncTouchButtons {
+    uint16_t btns = 0;
+    uint8_t lt = 0, rt = 0;
+    BOOL pressed[PS_BTN_COUNT] = {0};
+    for (unsigned s = 0; s < PS_MAX_TOUCHES; s++) {
+        int idx = _touchBtn[s];
+        if (!_touchIds[s] || idx < 0 || idx >= PS_BTN_COUNT) continue;
+        pressed[idx] = 1;
+        btns |= kPadButtons[idx].mask;
+        if (kPadButtons[idx].trigger == 1) lt = 255;
+        if (kPadButtons[idx].trigger == 2) rt = 255;
+    }
+    for (unsigned i = 0; i < PS_BTN_COUNT; i++) {
+        if (_btns[i].highlighted != pressed[i]) _btns[i].highlighted = pressed[i];
+    }
+    if (btns != _touchButtons || lt != _touchLT || rt != _touchRT) {
+        _touchButtons = btns;
+        _touchLT = lt;
+        _touchRT = rt;
+        [self publishState];
+    }
+}
+
+- (void)touchesBegan:(NSSet *)touches withEvent:(id)event {
+    (void)event;
+    NSArray *list = [touches allObjects];
+    NSUInteger count = list.count;
+    for (NSUInteger k = 0; k < count; k++) {
+        UITouch *t = [list objectAtIndex:k];
+        int idx = [self buttonIndexAtPoint:[t locationInView:_touchLayer] current:-1];
+        if (idx < 0) continue;
+        for (unsigned s = 0; s < PS_MAX_TOUCHES; s++) {
+            if (!_touchIds[s]) {
+                _touchIds[s] = t;
+                _touchBtn[s] = (int8_t)idx;
+                PSHapticImpact(idx >= 8 ? PSImpactMedium : PSImpactLight);
+                break;
+            }
+        }
+    }
+    [self syncTouchButtons];
+}
+
+- (void)touchesMoved:(NSSet *)touches withEvent:(id)event {
+    (void)event;
+    NSArray *list = [touches allObjects];
+    NSUInteger count = list.count;
+    for (NSUInteger k = 0; k < count; k++) {
+        UITouch *t = [list objectAtIndex:k];
+        for (unsigned s = 0; s < PS_MAX_TOUCHES; s++) {
+            if (_touchIds[s] != t) continue;
+            int prev = _touchBtn[s];
+            int next = [self buttonIndexAtPoint:[t locationInView:_touchLayer] current:prev];
+            if (next != prev) {
+                _touchBtn[s] = (int8_t)next;
+                if (next >= 0) PSHapticImpact(next >= 8 ? PSImpactMedium : PSImpactLight);
+            }
+            break;
+        }
+    }
+    [self syncTouchButtons];
+}
+
+- (void)finishTouches:(NSSet *)touches {
+    NSArray *list = [touches allObjects];
+    NSUInteger count = list.count;
+    for (NSUInteger k = 0; k < count; k++) {
+        UITouch *t = [list objectAtIndex:k];
+        for (unsigned s = 0; s < PS_MAX_TOUCHES; s++) {
+            if (_touchIds[s] == t) {
+                _touchIds[s] = nil;
+                _touchBtn[s] = -1;
+            }
+        }
+    }
+    [self syncTouchButtons];
+}
+
+- (void)touchesEnded:(NSSet *)touches withEvent:(id)event {
+    (void)event;
+    [self finishTouches:touches];
+}
+
+- (void)touchesCancelled:(NSSet *)touches withEvent:(id)event {
+    (void)event;
+    [self finishTouches:touches];
 }
 
 - (BOOL)touchControlsVisible {
@@ -334,10 +507,18 @@ static float pickAxis(float touchVal, float hwVal) {
 }
 
 - (void)resetTouchInputs {
+    for (unsigned s = 0; s < PS_MAX_TOUCHES; s++) {
+        _touchIds[s] = nil;
+        _touchBtn[s] = -1;
+    }
+    for (unsigned i = 0; i < PS_BTN_COUNT; i++) {
+        if (_btns[i].highlighted) _btns[i].highlighted = 0;
+    }
     _touchButtons = 0;
     _touchLT = _touchRT = 0;
     [_leftStick resetStick];
     [_rightStick resetStick];
+    if (_active) [self publishState];
 }
 
 - (void)refreshVisibility {
@@ -366,6 +547,8 @@ static float pickAxis(float touchVal, float hwVal) {
         if (nowConn) _manualOverride = 0; // auto-hide when a hardware pad is plugged in
         [self refreshVisibility];
     }
+    [self bindHardwareController];
+    if (_active) [self publishState];
 }
 
 - (void)layoutForBounds:(CGRect)bounds safe:(UIEdgeInsets)safe {
@@ -489,35 +672,13 @@ static float pickAxis(float touchVal, float hwVal) {
     }
 }
 
-- (void)btnDown:(UIButton *)sender {
-    for (unsigned i = 0; i < PS_BTN_COUNT; i++) {
-        if (_btns[i] != sender) continue;
-        _touchButtons |= kPadButtons[i].mask;
-        if (kPadButtons[i].trigger == 1) _touchLT = 255;
-        if (kPadButtons[i].trigger == 2) _touchRT = 255;
-        PSHapticImpact(i >= 8 ? PSImpactMedium : PSImpactLight);
-        break;
-    }
-    [self publishState];
-}
-
-- (void)btnUp:(UIButton *)sender {
-    for (unsigned i = 0; i < PS_BTN_COUNT; i++) {
-        if (_btns[i] != sender) continue;
-        _touchButtons &= (uint16_t)~kPadButtons[i].mask;
-        if (kPadButtons[i].trigger == 1) _touchLT = 0;
-        if (kPadButtons[i].trigger == 2) _touchRT = 0;
-        break;
-    }
-    [self publishState];
-}
-
 - (void)stickDidChange {
     [self publishState];
 }
 
 - (void)publishState {
 #ifdef PS_AOT
+    if (!_active) return;
     uint16_t buttons = _touchButtons;
     uint8_t lt = _touchLT, rt = _touchRT;
     float flx = [_leftStick axisX], fly = [_leftStick axisY];
@@ -529,6 +690,7 @@ static float pickAxis(float touchVal, float hwVal) {
         if (_hwConnected) _manualOverride = 0;
         [self refreshVisibility];
     }
+    if (ctrl != _boundController) [self bindHardwareController];
     if (gp) {
         if (gp.dpad.up.pressed)    buttons |= PS_PAD_UP;
         if (gp.dpad.down.pressed)  buttons |= PS_PAD_DOWN;
@@ -548,31 +710,24 @@ static float pickAxis(float touchVal, float hwVal) {
         uint8_t hrt = trigToU8(gp.rightTrigger.value);
         if (hlt > lt) lt = hlt;
         if (hrt > rt) rt = hrt;
-        flx = pickAxis(flx, gp.leftThumbstick.xAxis.value);
-        fly = pickAxis(fly, gp.leftThumbstick.yAxis.value);
-        frx = pickAxis(frx, gp.rightThumbstick.xAxis.value);
-        fry = pickAxis(fry, gp.rightThumbstick.yAxis.value);
+        pickStick(flx, fly, gp.leftThumbstick.xAxis.value, gp.leftThumbstick.yAxis.value, &flx, &fly);
+        pickStick(frx, fry, gp.rightThumbstick.xAxis.value, gp.rightThumbstick.yAxis.value, &frx, &fry);
     }
     PSAOTSetGamepad(1, buttons, lt, rt,
                     axisToS16(flx), axisToS16(fly), axisToS16(frx), axisToS16(fry));
 #endif
 }
 
-- (void)pollTick {
-    if (!_polling) return;
-    [self publishState];
-    [self performSelector:@selector(pollTick) withObject:nil afterDelay:1.0 / 60.0];
-}
-
 - (void)startPolling {
-    if (_polling) return;
-    _polling = 1;
-    [self pollTick];
+    if (_active) return;
+    _active = 1;
+    [self bindHardwareController];
+    [self publishState];
 }
 
 - (void)stopPolling {
-    _polling = 0;
-    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(pollTick) object:nil];
+    _active = 0;
+    [self unbindHardwareController];
     [self resetTouchInputs];
 #ifdef PS_AOT
     PSAOTSetGamepad(0, 0, 0, 0, 0, 0, 0, 0);

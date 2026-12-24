@@ -6,7 +6,7 @@ PeakSouls lets you play your Steam copy of *Dark Souls II: Scholar of the First 
 
 This is the first playable preview. You can watch the opening movie, create a character, light a bonfire and fast travel. There’s still a lot of Drangleic to test.
 
-> **Bring your own game.** You need the Steam edition of Scholar, a Windows PC and a way to sign and sideload an iPhone app. This repository contains the tools and runtime. Game files, translated game code and installable apps stay on your own devices. I plan on making the setup easier in the future :P
+> **Bring your own game.** You need the Steam edition of Scholar, a Windows PC and a way to sign and sideload an iPhone app. The PC uses your installed game to build the app. Once it’s on your phone, you can download the game files and Steam library directly from Valve or choose local folders in Files.
 
 ## What to expect
 
@@ -36,7 +36,7 @@ python peak.py setup
 python peak.py doctor
 ```
 
-Setup creates a Python environment, fetches the pinned recompilation framework and installs the [audio dependency](THIRD_PARTY.md). Install the ARM64 headers and movie decoder once per checkout.
+Setup creates a Python environment, fetches the pinned recompilation framework and installs the [audio and SteamPipe dependencies](THIRD_PARTY.md). If you’re upgrading an existing checkout, run setup again for the LZMA decoder. Install the ARM64 headers and movie decoder once per checkout.
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install --no-deps --only-binary=:all: --target build/aot-deps ziglang==0.14.1
@@ -60,11 +60,16 @@ The first build translates the game, compiles the ARM64 library, runs the tests 
 ### 3. Launch on iPhone
 
 1. Sign and sideload your locally built IPA with your usual installation tool.
-2. Copy the complete `Game` folder to local storage in Files. Preserve its subfolders, including `movie` and `sound`.
-3. Make a separate folder in Files with just `steamclient64.dll` from your Windows Steam installation. Leave Steam’s account files on the PC.
-4. Open PeakSouls and choose **Choose Game Folder**. Select the folder that directly contains `DarkSoulsII.exe`.
-5. Sign in to Steam and complete Steam Guard if prompted. When asked for the Steam folder, select the folder containing `steamclient64.dll`.
-6. Tap the gear to open **Options** and set your display and controls. Tap **Play** when ready. The launcher shows each startup stage and lets you cancel until the game appears.
+2. Sign in to Steam in PeakSouls with the account that owns Scholar. Complete Steam Guard if prompted.
+3. Tap **Set Up Game → Download from Steam**. Allow **20 GB free** and keep PeakSouls open on Wi-Fi. The progress bar counts verified game data. The download can be smaller because Steam compresses the files.
+4. Open **Files → On My iPhone → PeakSouls** to see the completed `Game` and `Steam` folders. The launcher links them automatically. Only `steamclient64.dll` is kept from the Windows Steam update. Saved sign-ins stay in Keychain and saves stay in private app storage.
+5. Tap the gear to set your display and controls. Tap **Play** when ready.
+
+**Pause and resume.** Tap **Pause Download** or switch away from PeakSouls. Reopen it and choose **Resume Download**. The launcher checks partial game files before fetching missing or damaged chunks. Use **Options → Discard Partial Download** to free that space. Existing folders in Files are never overwritten.
+
+**Already linked your PC files?** Once Steam verifies ownership, choose **Options → Download from Steam** to switch to a local install. Each completed folder becomes the active one. Your original files stay in place, so allow space for both copies.
+
+**Use local files.** If the download isn’t available, copy your complete `Game` folder into local storage in Files. Preserve its subfolders, including `movie` and `sound`. Tap **Set Up Game → Choose Game Folder** and select the folder directly containing `DarkSoulsII.exe`. Under **Set Up Steam Files**, download the library from Valve or choose a separate folder with just `steamclient64.dll` from your Windows Steam installation. Leave Steam’s account files on the PC. You can also change the selected folders from **Options**.
 
 On later launches, the home screen shows your Steam connection and selected display mode. Tap the stethoscope for **Diagnostics**, or open **Options → Last Startup Report** to review the previous session.
 

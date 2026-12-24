@@ -18,5 +18,5 @@ class SteamAuthTests(unittest.TestCase):
             exe = Path(output) / "steam_auth_tests.exe"
             subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror",
                             "-I", SRC_DRM, SRC_DRM / "steam_guard.c", SRC_DRM / "steam_auth.c",
-                            ROOT / "tests/steam_auth_test.c", "-o", exe], cwd=output, check=True)
+                            SRC_DRM / "steam_depot.c", ROOT / "tests/steam_auth_test.c", "-o", exe], cwd=output, check=True)
             subprocess.run([exe], cwd=output, check=True, timeout=10)
