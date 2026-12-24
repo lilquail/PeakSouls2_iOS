@@ -25,5 +25,6 @@
 - (unsigned)discardReusableBuffers;
 - (void)suspendOutput;
 - (unsigned)displayedFrames;
+- (BOOL)hasSubmittedDrawable;
 - (void)shutdown;
 @end

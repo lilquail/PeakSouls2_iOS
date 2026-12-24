@@ -2,6 +2,9 @@
 #import "GameFolder.h"
 #import "SteamLogin.h"
 
+#include "LaunchLayout.h"
+
+PSHomeStep PSCurrentHomeStep(PSSteamLogin *login,PSGameFolder *folder,BOOL reading);
 BOOL PSOfferLaunch(PSSteamLogin *login,PSGameFolder *folder);
 
 @interface PSLaunchView : UIView
@@ -10,5 +13,8 @@ BOOL PSOfferLaunch(PSSteamLogin *login,PSGameFolder *folder);
 - (void)arrange:(UIEdgeInsets)safe;
 - (void)display:(PSGameFolder *)folder progress:(NSString *)progress step:(unsigned)step;
 - (void)copied:(BOOL)success;
-- (void)launchProgress:(NSString *)text;
+- (void)updateDisplayChoice;
+- (void)launchStage:(PSLaunchPhase)phase;
+- (void)elapsed:(unsigned)seconds;
+- (void)endLoading;
 @end

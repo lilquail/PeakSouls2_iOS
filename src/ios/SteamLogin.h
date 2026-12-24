@@ -19,6 +19,7 @@
 - (BOOL)saved;
 - (BOOL)inLibrary;
 - (BOOL)hasTicket;
+- (BOOL)checkingOwnership;
 - (BOOL)fillNativeSession:(PSNativeSteamSession *)out;
 - (unsigned)library;
 - (void)checkOwnership;

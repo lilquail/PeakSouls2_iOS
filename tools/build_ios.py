@@ -44,7 +44,7 @@ IOS = config.SRC_IOS
 FW = config.FW
 
 NAME = config.APP_NAME
-DEVICE_TEST = 129
+DEVICE_TEST = 130
 BUNDLE_VERSION = str(DEVICE_TEST + 6)
 TARGET = config.TARGET_IOS
 PREFIX = f"Payload/{NAME}.app/"
@@ -141,7 +141,11 @@ LIBS = {
     ),
     "CoreGraphics": (
         None,
-        "_CGContextSaveGState _CGContextRestoreGState _CGContextScaleCTM _CGContextSetShouldAntialias",
+        "_CGContextSaveGState _CGContextRestoreGState _CGContextScaleCTM _CGContextSetShouldAntialias "
+        "_CGColorSpaceCreateDeviceRGB _CGColorSpaceRelease _CGGradientCreateWithColorComponents _CGGradientRelease "
+        "_CGContextDrawLinearGradient _CGContextDrawRadialGradient _CGContextSetRGBFillColor "
+        "_CGContextFillRect _CGContextFillEllipseInRect "
+        "_CGContextMoveToPoint _CGContextAddLineToPoint _CGContextFillPath",
     ),
     "UIKit": (
         None,
@@ -151,7 +155,7 @@ LIBS = {
         + " ".join(
             "_OBJC_CLASS_$_UI" + cls
             for cls in (
-                "ActivityViewController", "AlertAction", "AlertController", "BarButtonItem",
+                "ActivityIndicatorView", "ActivityViewController", "AlertAction", "AlertController", "BarButtonItem",
                 "BlurEffect", "Button", "ButtonConfiguration", "Color", "Device",
                 "DocumentPickerViewController", "Font", "Image", "ImageView",
                 "ImpactFeedbackGenerator", "Label", "NavigationController", "Pasteboard",

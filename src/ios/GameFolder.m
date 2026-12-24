@@ -180,14 +180,12 @@ static BOOL readSteamClientFile(NSURL *root,PSLaunchImage *game) {
     return ok;
 }
 
+// Called roughly 500 times per launch. Cancellation stays responsive here,
+// while the UI receives a single main-thread update per real transition.
 static int gameProgress(void *opaque,uint64_t steps) {
+    (void)steps;
     PSGameFolder *f=(__bridge PSGameFolder *)opaque;
-    if (__atomic_load_n(&f->cancelled,__ATOMIC_RELAXED)) return 0;
-    @autoreleasepool {
-        NSString *text=[NSString stringWithFormat:@"Running DarkSoulsII.exe · %llu M instructions",steps/1000000ULL];
-        [f->observer performSelectorOnMainThread:@selector(launchProgress:) withObject:text waitUntilDone:0];
-    }
-    return 1;
+    return !__atomic_load_n(&f->cancelled,__ATOMIC_RELAXED);
 }
 
 @implementation PSGameFolder
@@ -297,6 +295,7 @@ static int gameProgress(void *opaque,uint64_t steps) {
             [root stopAccessingSecurityScopedResource];
         }
         if (haveClient && !__atomic_load_n(&cancelled,__ATOMIC_RELAXED)) {
+            [observer performSelectorOnMainThread:@selector(launchWillVerify:) withObject:self waitUntilDone:0];
             staged->cpu.sample=sampleClock;
             arc4random_buf(staged->cpu.randomBytes,sizeof staged->cpu.randomBytes);
             double begin=CACurrentMediaTime();
@@ -320,6 +319,7 @@ static int gameProgress(void *opaque,uint64_t steps) {
 }
 #ifdef PS_AOT
 - (void)runCompiledGame {
+    [observer performSelectorOnMainThread:@selector(launchWillPrepare:) withObject:self waitUntilDone:0];
     message=@"Could not reopen the Game folder.";
     BOOL stale=0;
     NSURL *game=[NSURL URLByResolvingBookmarkData:archiveBookmark options:NSURLBookmarkResolutionWithoutUI

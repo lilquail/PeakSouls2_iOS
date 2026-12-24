@@ -132,6 +132,20 @@ typedef struct CGContext *CGContextRef;
 extern CGContextRef UIGraphicsGetCurrentContext(void);
 extern void CGContextSaveGState(CGContextRef);
 extern void CGContextRestoreGState(CGContextRef);
+typedef struct CGColorSpace *CGColorSpaceRef;
+typedef struct CGGradient *CGGradientRef;
+extern CGColorSpaceRef CGColorSpaceCreateDeviceRGB(void);
+extern void CGColorSpaceRelease(CGColorSpaceRef);
+extern CGGradientRef CGGradientCreateWithColorComponents(CGColorSpaceRef,const CGFloat *,const CGFloat *,NSUInteger);
+extern void CGGradientRelease(CGGradientRef);
+extern void CGContextDrawLinearGradient(CGContextRef,CGGradientRef,CGPoint,CGPoint,unsigned);
+extern void CGContextDrawRadialGradient(CGContextRef,CGGradientRef,CGPoint,CGFloat,CGPoint,CGFloat,unsigned);
+extern void CGContextSetRGBFillColor(CGContextRef,CGFloat,CGFloat,CGFloat,CGFloat);
+extern void CGContextFillRect(CGContextRef,CGRect);
+extern void CGContextFillEllipseInRect(CGContextRef,CGRect);
+extern void CGContextMoveToPoint(CGContextRef,CGFloat,CGFloat);
+extern void CGContextAddLineToPoint(CGContextRef,CGFloat,CGFloat);
+extern void CGContextFillPath(CGContextRef);
 extern void CGContextScaleCTM(CGContextRef,CGFloat,CGFloat);
 extern void CGContextSetShouldAntialias(CGContextRef,_Bool);
 @interface UIColor : NSObject
@@ -172,6 +186,8 @@ extern void CGContextSetShouldAntialias(CGContextRef,_Bool);
 @property(readonly) CGRect bounds;
 @property(readonly) UIEdgeInsets safeAreaInsets;
 @property(readonly) CALayer *layer;
+@property NSInteger contentMode;
+@property(copy) NSString *accessibilityLabel;
 @property(readonly) UIWindow *window;
 @property(strong) UIColor *backgroundColor;
 @property(strong) UIColor *tintColor;
@@ -191,7 +207,12 @@ extern void CGContextSetShouldAntialias(CGContextRef,_Bool);
 @interface UIImageView : UIView
 - (instancetype)initWithImage:(UIImage *)image;
 @property(strong) UIImage *image;
-@property NSInteger contentMode;
+@end
+@interface UIActivityIndicatorView : UIView
+- (instancetype)initWithActivityIndicatorStyle:(NSInteger)style;
+@property(strong) UIColor *color;
+- (void)startAnimating;
+- (void)stopAnimating;
 @end
 @interface UIVisualEffect : NSObject @end
 @interface UIBlurEffect : UIVisualEffect

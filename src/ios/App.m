@@ -73,7 +73,7 @@ static NSString *mib(unsigned long long bytes) {
     PSSteamLogin *login;
     PSGameFolder *folder;
     PSGameFolder *launching;
-    NSString *launchStatus;
+    double launchBegan, firstSubmit;
     NSString *lastStartupReport;
     NSString *folderSource;
     unsigned bootStep;
@@ -287,8 +287,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     if (prefs) [scene requestGeometryUpdateWithPreferences:prefs errorHandler:^(NSError *err) { (void)err; }];
 }
 - (void)steamDidChange {
-    if (!diagnostics) [launcher home:login folder:folder reading:reading];
-    if (launching) [launcher launchProgress:launchStatus];
+    if (!diagnostics && !launching) [launcher home:login folder:folder reading:reading];
 }
 - (void)toggleDiagnostics {
     if (login.busy || reading || picking) return;
@@ -350,10 +349,32 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     aspectToggle.frame = PSBox(padX + 2.0 * (btnW + gap), 4.0, btnW, btnH);
 #endif
 }
-- (void)launchProgress:(NSString *)update {
-    if (!launching || __atomic_load_n(&launching->cancelled,__ATOMIC_RELAXED)) return;
-    launchStatus=update;
-    [launcher launchProgress:update];
+- (void)launchWillVerify:(PSGameFolder *)attempt {
+    if (attempt==launching && !__atomic_load_n(&attempt->cancelled,__ATOMIC_RELAXED))
+        [launcher launchStage:PSLaunchVerify];
+}
+- (void)launchWillPrepare:(PSGameFolder *)attempt {
+    if (attempt==launching && !__atomic_load_n(&attempt->cancelled,__ATOMIC_RELAXED))
+        [launcher launchStage:PSLaunchGraphics];
+}
+- (void)tickLaunch:(PSGameFolder *)attempt {
+    if (attempt!=launching || __atomic_load_n(&attempt->cancelled,__ATOMIC_RELAXED)) return;
+    double now=CACurrentMediaTime();
+    double delay=.25;
+#ifdef PS_AOT
+    if (gameSurface && sceneActive) {
+        // A covered Metal layer may defer its presented callback. Only use
+        // the fallback after the renderer has submitted a real drawable.
+        if (!firstSubmit && attempt->renderer.hasSubmittedDrawable) firstSubmit=now;
+        if (attempt->renderer.displayedFrames || (firstSubmit && now-firstSubmit>.35)) {
+            [launcher endLoading];
+            return;
+        }
+        delay=.05;
+    }
+#endif
+    [launcher elapsed:(unsigned)(now-launchBegan)];
+    [self performSelector:@selector(tickLaunch:) withObject:attempt afterDelay:delay];
 }
 #ifdef PS_AOT
 - (void)refreshHudIcons {
@@ -456,7 +477,8 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     PSAOTSetKeyboardHandler(psShowKeyboardCallback);
     PSAudioOutStart();
     [login setGameRunning:1];
-    [self.view addSubview:gameSurface];
+    [self.view insertSubview:gameSurface atIndex:0];
+    [launcher launchStage:PSLaunchFirstFrame];
     [self refreshHudIcons];
     [self applyOrientationMask:PSPrefLandscapeGame() ? UIInterfaceOrientationMaskLandscape
                                                      : UIInterfaceOrientationMaskPortrait];
@@ -539,9 +561,11 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     PSGameFolder *attempt=[PSGameFolder new];
     if (!attempt || ![login fillNativeSession:&attempt->nativeSession]) return;
     launching=attempt;
-    launchStatus=@"Preparing DarkSoulsII.exe with Valve ownership ticket…";
     reading=1;
-    [self steamDidChange];
+    launchBegan=CACurrentMediaTime();
+    firstSubmit=0;
+    [launcher launchStage:PSLaunchFiles];
+    [self tickLaunch:attempt];
 #ifdef PS_AOT
     NSThread *thread=[[NSThread alloc] initWithTarget:self selector:@selector(runDirectLaunch:) object:selection];
     thread.stackSize=16u<<20;
@@ -573,8 +597,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
 #ifdef PS_AOT
     PSAOTLogFlush();
 #endif
-    launchStatus=@"Stopping at the next checkpoint…";
-    [launcher launchProgress:launchStatus];
+    if (!launcher.hidden) [launcher launchStage:PSLaunchStopping];
 }
 - (void)steamLogin:(UIButton *)sender {
     (void)sender;
@@ -582,22 +605,23 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
         [self stopActiveGame];
         return;
     }
-    if (reading || picking || !sceneActive) return;
-    if (login.busy) { [login cancel]; return; }
-    if (diagnostics) return;
-    if (!PSOfferLaunch(login,folder)) { [self openFolderPicker:0]; return; }
-    if (!login.online) {
+    if (picking || !sceneActive || diagnostics) return;
+    switch (PSCurrentHomeStep(login,folder,reading)) {
+    case PSHomeReading: return;
+    case PSHomeSigningIn: [login cancel]; return;
+    case PSHomeGameFolder: [self openFolderPicker:0]; return;
+    case PSHomeSignIn:
         if (login.saved) [login connectSaved];
         else [login show];
         return;
-    }
-    if (!login.hasTicket) {
+    case PSHomeOwnership:
+        if (login.checkingOwnership) return;
         if (login.inLibrary) [login checkOwnership];
         else [login show];
         return;
+    case PSHomeSteamFolder: [self openFolderPicker:1]; return;
+    case PSHomePlay: [self beginDirectLaunch:nil]; return;
     }
-    if ([PSGameFolder hasSteamFolder]) [self beginDirectLaunch:nil];
-    else [self openFolderPicker:1];
 }
 - (void)copyBoot {
     if (reading) return;
@@ -694,8 +718,9 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
         PSAOTLogLine("ui", "rotatePortrait");
         [self applyOrientationMask:UIInterfaceOrientationMaskPortrait];
 #endif
+        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(tickLaunch:) object:launching];
         launching=nil;
-        launchStatus=nil;
+        launcher.hidden=0;
 #ifdef PS_AOT
         PSAOTLogLine("ui", "launchDetails");
 #endif
@@ -775,6 +800,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
 - (void)settingsPickGameFolder  { [self openFolderPicker:0]; }
 - (void)settingsPickSteamFolder { [self openFolderPicker:1]; }
 - (void)settingsDidChangePreferences {
+    [launcher updateDisplayChoice];
 #ifdef PS_AOT
     if (gamepad) [gamepad refreshVisibility];
     if (gameSurface) {

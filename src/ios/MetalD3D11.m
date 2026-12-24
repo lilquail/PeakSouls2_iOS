@@ -1891,6 +1891,9 @@ static int bkPresent(void *u, PSHandleId sc_id, PSHandleId backbuf_id, uint32_t 
     @synchronized(self) { return _failure ?: _gpuFailure; }
 }
 - (unsigned)displayedFrames { return __atomic_load_n(&_displayed,__ATOMIC_RELAXED); }
+- (BOOL)hasSubmittedDrawable {
+    @synchronized(self) { return _drawableWidth != 0 && _drawableHeight != 0; }
+}
 - (NSString *)progressSummary {
     // Sample the renderer's published state without taking the guest D3D lock.
     unsigned frame, errors;

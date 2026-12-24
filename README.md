@@ -64,7 +64,9 @@ The first build translates the game, compiles the ARM64 library, runs the tests 
 3. Make a separate folder in Files with just `steamclient64.dll` from your Windows Steam installation. Leave Steam’s account files on the PC.
 4. Open PeakSouls and choose **Choose Game Folder**. Select the folder that directly contains `DarkSoulsII.exe`.
 5. Sign in to Steam and complete Steam Guard if prompted. When asked for the Steam folder, select the folder containing `steamclient64.dll`.
-6. Open **Options** to set your display and controls, then tap **Launch Scholar**.
+6. Tap the gear to open **Options** and set your display and controls. Tap **Play** when ready. The launcher shows each startup stage and lets you cancel until the game appears.
+
+On later launches, the home screen shows your Steam connection and selected display mode. Tap the stethoscope for **Diagnostics**, or open **Options → Last Startup Report** to review the previous session.
 
 Keep a backup of any saves you care about. Treat this as a preview, especially when testing a new area or changing builds.
 

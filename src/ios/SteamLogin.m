@@ -182,6 +182,10 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     if (cm.session && !closing && cm.library==PS_LIBRARY_LISTED) return 1;
     return cachedTicketLen>=50;
 }
+- (BOOL)checkingOwnership {
+    return cm.session && !closing &&
+        (cm.library==PS_LIBRARY_PENDING || cm.ticketState==PS_TICKET_PENDING);
+}
 - (BOOL)hasTicket {
     if (cm.session && !closing && cm.ticketState==PS_TICKET_RECEIVED &&
         cm.ticketLength>=50 && cm.ticketLength<=sizeof cm.ticket)
