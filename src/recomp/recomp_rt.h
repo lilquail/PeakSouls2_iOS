@@ -43,6 +43,9 @@ typedef struct PSRecompThreadState {
     void      *held_cs[32];
     uint32_t   held_cs_count;
     void      *wait_cond;
+    int32_t    desired_prio;
+    int32_t    applied_prio;
+    uint8_t    qos_promoted;
 } PSRecompThreadState;
 
 static inline PSRecompThreadState *PSRecompThread(const CPU *c) {
@@ -88,6 +91,8 @@ const PSRecompSteamInfo *PSRecompSteam(void);
 
 // Logging helper (prints to stderr).
 void PSRecompLog(const char *fmt, ...);
+
+uint32_t PSRecompHostCpuCount(void);
 
 void PSRecompGetPerfStats(PSRecompPerfStats *out);
 

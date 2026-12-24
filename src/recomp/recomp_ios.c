@@ -13,6 +13,9 @@
 
 extern int PSRecompReserveImage(void);
 extern uint64_t mach_continuous_time(void);
+typedef struct { uint32_t _os_unfair_lock_opaque; } ps_ios_unfair_lock_t;
+extern void os_unfair_lock_lock(ps_ios_unfair_lock_t *lock);
+extern void os_unfair_lock_unlock(ps_ios_unfair_lock_t *lock);
 static atomic_flag launched=ATOMIC_FLAG_INIT;
 static const unsigned *cancelFlag;
 static _Atomic unsigned exiting, status, reusable;
@@ -22,7 +25,7 @@ static _Atomic uint64_t g_kuser_traps;
 
 enum { PS_LOG_RING_SIZE = 16384 };
 static _Atomic int g_log_fd = -1;
-static atomic_flag g_log_lock = ATOMIC_FLAG_INIT;
+static ps_ios_unfair_lock_t g_log_lock = {0};
 static char g_log_ring[PS_LOG_RING_SIZE];
 static unsigned g_log_pos, g_log_len;
 static uint64_t g_log_t0_ns;
@@ -36,10 +39,10 @@ static uint64_t log_now_ns(void) {
 }
 
 static void log_spin_lock(void) {
-    while (atomic_flag_test_and_set_explicit(&g_log_lock, memory_order_acquire)) {}
+    os_unfair_lock_lock(&g_log_lock);
 }
 static void log_spin_unlock(void) {
-    atomic_flag_clear_explicit(&g_log_lock, memory_order_release);
+    os_unfair_lock_unlock(&g_log_lock);
 }
 
 static void log_ring_append_locked(const char *buf, unsigned len) {

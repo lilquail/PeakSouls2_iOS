@@ -23,13 +23,13 @@
 #else
 extern NSString *const GCControllerDidConnectNotification;
 extern NSString *const GCControllerDidDisconnectNotification;
-@class GCExtendedGamepad;
-typedef void (^GCExtendedGamepadValueChangedHandler)(GCExtendedGamepad *gamepad, id element);
 @interface GCControllerButtonInput : NSObject
 @property(readonly) float value;
 @property(readonly, getter=isPressed) BOOL pressed;
+@property(copy) void (^valueChangedHandler)(GCControllerButtonInput *, float, BOOL);
 @end
 @interface GCControllerDirectionPad : NSObject
+@property(copy) void (^valueChangedHandler)(GCControllerDirectionPad *, float, float);
 @property(readonly) GCControllerButtonInput *up;
 @property(readonly) GCControllerButtonInput *down;
 @property(readonly) GCControllerButtonInput *left;
@@ -38,7 +38,6 @@ typedef void (^GCExtendedGamepadValueChangedHandler)(GCExtendedGamepad *gamepad,
 @property(readonly) GCControllerButtonInput *yAxis;
 @end
 @interface GCExtendedGamepad : NSObject
-@property(copy) GCExtendedGamepadValueChangedHandler valueChangedHandler;
 @property(readonly) GCControllerDirectionPad *dpad;
 @property(readonly) GCControllerDirectionPad *leftThumbstick;
 @property(readonly) GCControllerDirectionPad *rightThumbstick;
@@ -142,10 +141,10 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
 - (void)stickDidChange;
 @end
 
-// Virtual circular Liquid Glass thumbstick tracking a single UITouch independently.
+// Virtual circular flat translucent thumbstick tracking a single UITouch independently.
 @interface PSThumbstickView : UIView {
-    UIVisualEffectView *_well;
-    UIVisualEffectView *_knob;
+    UIView *_well;
+    UIView *_knob;
     UILabel *_tag;
     UITouch *_activeTouch;
     __weak id<PSThumbstickDelegate> _owner;
@@ -168,7 +167,8 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
     self.multipleTouchEnabled = 0;
     self.backgroundColor = [UIColor clearColor];
 
-    _well = PSMakeGlassView(PSGlassStyleClear, 1, nil);
+    _well = [UIView new];
+    _well.backgroundColor = PSInkAlpha(0x141920, 0.42);
     _well.userInteractionEnabled = 0;
     [self addSubview:_well];
 
@@ -178,9 +178,10 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
     _tag.font = [UIFont systemFontOfSize:13 weight:0.6];
     _tag.textAlignment = NSTextAlignmentCenter;
     _tag.userInteractionEnabled = 0;
-    [_well.contentView addSubview:_tag];
+    [_well addSubview:_tag];
 
-    _knob = PSMakeGlassView(PSGlassStyleRegular, 0, PSInkAlpha(PS_COLOR_BRIGHT, 0.14));
+    _knob = [UIView new];
+    _knob.backgroundColor = PSInkAlpha(PS_COLOR_BRIGHT, 0.30);
     _knob.userInteractionEnabled = 0;
     [self addSubview:_knob];
     return self;
@@ -240,7 +241,7 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
     _activeTouch = nil;
     _axisX = 0.0f;
     _axisY = 0.0f;
-    _knob.effect = PSMakeGlassEffect(PSGlassStyleRegular, 0, PSInkAlpha(PS_COLOR_BRIGHT, 0.14));
+    _knob.backgroundColor = PSInkAlpha(PS_COLOR_BRIGHT, 0.30);
     [self positionKnob];
     if (wasActive) [self notifyOwner];
 }
@@ -251,7 +252,7 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
     UITouch *t = [touches anyObject];
     if (!t) return;
     _activeTouch = t;
-    _knob.effect = PSMakeGlassEffect(PSGlassStyleRegular, 0, PSInkAlpha(PS_COLOR_GOLD, 0.45));
+    _knob.backgroundColor = PSInkAlpha(PS_COLOR_GOLD, 0.65);
     [self updateFromTouch:t];
 }
 
@@ -275,6 +276,7 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
 @end
 
 @interface PSGamepadOverlay () <PSThumbstickDelegate>
+- (void)publishState;
 @end
 
 @implementation PSGamepadOverlay {
@@ -287,6 +289,8 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
     uint16_t _touchButtons;
     uint8_t _touchLT, _touchRT;
     GCController *_boundController;
+    GCControllerButtonInput *_hardwareButtons[PS_BTN_COUNT];
+    float _hardwareValues[PS_BTN_COUNT];
     BOOL _active;
     BOOL _userVisible;
     BOOL _manualOverride;
@@ -307,11 +311,11 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
     [self addSubview:_touchLayer];
 
     UIColor *fg = PSInk(PS_COLOR_BRIGHT);
+    UIColor *bg = PSInkAlpha(0x141920, 0.52);
     for (unsigned i = 0; i < PS_BTN_COUNT; i++) {
         NSString *title = kPadButtons[i].label ? [NSString stringWithUTF8String:kPadButtons[i].label] : nil;
         NSString *sym = kPadButtons[i].symbol ? [NSString stringWithUTF8String:kPadButtons[i].symbol] : nil;
-        UIColor *bgFallback = PSHasLiquidGlass() ? nil : PSInkAlpha(0x202833, 0.72);
-        UIButton *b = PSMakeGlassButton(title, sym, 0, 1, bgFallback, fg, nil, (SEL)0);
+        UIButton *b = PSMakeOverlayButton(title, sym, bg, fg, nil, (SEL)0);
         // Handle all button touches directly on PSGamepadOverlay so thumb-rolling across
         // D-pad / face buttons, slide-off release, and multi-finger holds have zero UIButton lag.
         b.userInteractionEnabled = 0;
@@ -326,41 +330,70 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     [nc addObserver:self selector:@selector(controllersChanged:) name:GCControllerDidConnectNotification object:nil];
     [nc addObserver:self selector:@selector(controllersChanged:) name:GCControllerDidDisconnectNotification object:nil];
-    _hwConnected = [GCController controllers].firstObject != nil;
+    _hwConnected = [self availableController] != nil;
     [self refreshVisibility];
     return self;
 }
 
-- (void)unbindHardwareController {
-    if (_boundController) {
-        _boundController.extendedGamepad.valueChangedHandler = nil;
-        _boundController = nil;
+- (GCController *)availableController {
+    NSArray *controllers = [GCController controllers];
+    GCController *first = nil;
+    for (NSUInteger i = 0; i < controllers.count; ++i) {
+        GCController *controller = [controllers objectAtIndex:i];
+        if (!controller.extendedGamepad) continue;
+        if (controller == _boundController) return controller;
+        if (!first) first = controller;
     }
+    return first;
 }
 
-- (void)bindHardwareController {
-    GCController *ctrl = [GCController controllers].firstObject;
-    if (ctrl == _boundController) {
-        if (_active && ctrl.extendedGamepad && !ctrl.extendedGamepad.valueChangedHandler) {
-            __weak PSGamepadOverlay *weakSelf = self;
-            ctrl.extendedGamepad.valueChangedHandler = ^(GCExtendedGamepad *gp, id element) {
-                (void)gp; (void)element;
-                PSGamepadOverlay *strong = weakSelf;
-                if (strong) [strong publishState];
-            };
-        }
-        return;
+- (void)unbindHardwareController {
+    if (!_boundController) return;
+    for (unsigned i = 0; i < PS_BTN_COUNT; ++i) {
+        _hardwareButtons[i].valueChangedHandler = nil;
+        _hardwareButtons[i] = nil;
+        _hardwareValues[i] = 0;
     }
+    _boundController.extendedGamepad.leftThumbstick.valueChangedHandler = nil;
+    _boundController.extendedGamepad.rightThumbstick.valueChangedHandler = nil;
+    _boundController = nil;
+}
+
+- (void)bindHardwareController:(GCController *)controller {
+    if (_boundController == controller) return;
     [self unbindHardwareController];
-    _boundController = ctrl;
-    if (_active && ctrl.extendedGamepad) {
-        __weak PSGamepadOverlay *weakSelf = self;
-        ctrl.extendedGamepad.valueChangedHandler = ^(GCExtendedGamepad *gp, id element) {
-            (void)gp; (void)element;
-            PSGamepadOverlay *strong = weakSelf;
-            if (strong) [strong publishState];
+    _boundController = controller;
+    GCExtendedGamepad *gp = controller.extendedGamepad;
+    if (!gp) return;
+
+    // Same slots as kPadButtons. Use the callback's actual press/pressure
+    // values, even if a newer report is already available on the profile.
+    GCControllerButtonInput *inputs[PS_BTN_COUNT] = {
+        gp.dpad.up, gp.dpad.down, gp.dpad.left, gp.dpad.right,
+        gp.buttonA, gp.buttonB, gp.buttonX, gp.buttonY,
+        gp.leftShoulder, gp.rightShoulder, gp.leftTrigger, gp.rightTrigger,
+        gp.buttonOptions, gp.buttonMenu, gp.leftThumbstickButton, gp.rightThumbstickButton
+    };
+    __weak PSGamepadOverlay *weakSelf = self;
+    for (unsigned i = 0; i < PS_BTN_COUNT; ++i) {
+        GCControllerButtonInput *input = inputs[i];
+        if (!input) continue;
+        _hardwareButtons[i] = input;
+        _hardwareValues[i] = kPadButtons[i].trigger ? input.value : input.pressed;
+        input.valueChangedHandler = ^(GCControllerButtonInput *button, float value, BOOL pressed) {
+            PSGamepadOverlay *pad = weakSelf;
+            if (!pad || !pad->_active || button != pad->_hardwareButtons[i]) return;
+            pad->_hardwareValues[i] = kPadButtons[i].trigger ? value : pressed;
+            [pad publishState];
         };
     }
+    void (^stickChanged)(GCControllerDirectionPad *, float, float) =
+        ^(GCControllerDirectionPad *stick, float x, float y) {
+            (void)stick; (void)x; (void)y;
+            [weakSelf publishState];
+        };
+    gp.leftThumbstick.valueChangedHandler = stickChanged;
+    gp.rightThumbstick.valueChangedHandler = stickChanged;
 }
 
 - (void)dealloc {
@@ -541,13 +574,19 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
 
 - (void)controllersChanged:(id)note {
     (void)note;
-    BOOL nowConn = [GCController controllers].firstObject != nil;
-    if (nowConn != _hwConnected) {
-        _hwConnected = nowConn;
-        if (nowConn) _manualOverride = 0; // auto-hide when a hardware pad is plugged in
+    GCController *controller = [self availableController];
+    if (_active && controller != _boundController) {
+#ifdef PS_AOT
+        // Discard pending taps from the previous device.
+        PSAOTSetGamepad(0, 0, 0, 0, 0, 0, 0, 0);
+#endif
+        [self bindHardwareController:controller];
+    }
+    if ((controller != nil) != _hwConnected) {
+        _hwConnected = controller != nil;
+        if (_hwConnected) _manualOverride = 0;
         [self refreshVisibility];
     }
-    [self bindHardwareController];
     if (_active) [self publishState];
 }
 
@@ -683,33 +722,17 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
     uint8_t lt = _touchLT, rt = _touchRT;
     float flx = [_leftStick axisX], fly = [_leftStick axisY];
     float frx = [_rightStick axisX], fry = [_rightStick axisY];
-    GCController *ctrl = [GCController controllers].firstObject;
-    GCExtendedGamepad *gp = ctrl ? ctrl.extendedGamepad : nil;
-    if ((ctrl != nil) != _hwConnected) {
-        _hwConnected = (ctrl != nil);
-        if (_hwConnected) _manualOverride = 0;
-        [self refreshVisibility];
-    }
-    if (ctrl != _boundController) [self bindHardwareController];
+    GCExtendedGamepad *gp = _boundController.extendedGamepad;
     if (gp) {
-        if (gp.dpad.up.pressed)    buttons |= PS_PAD_UP;
-        if (gp.dpad.down.pressed)  buttons |= PS_PAD_DOWN;
-        if (gp.dpad.left.pressed)  buttons |= PS_PAD_LEFT;
-        if (gp.dpad.right.pressed) buttons |= PS_PAD_RIGHT;
-        if (gp.buttonA.pressed)    buttons |= PS_PAD_A;
-        if (gp.buttonB.pressed)    buttons |= PS_PAD_B;
-        if (gp.buttonX.pressed)    buttons |= PS_PAD_X;
-        if (gp.buttonY.pressed)    buttons |= PS_PAD_Y;
-        if (gp.leftShoulder.pressed)  buttons |= PS_PAD_LB;
-        if (gp.rightShoulder.pressed) buttons |= PS_PAD_RB;
-        if (gp.buttonMenu.pressed)    buttons |= PS_PAD_START;
-        if (gp.buttonOptions.pressed) buttons |= PS_PAD_BACK;
-        if (gp.leftThumbstickButton.pressed)  buttons |= PS_PAD_L3;
-        if (gp.rightThumbstickButton.pressed) buttons |= PS_PAD_R3;
-        uint8_t hlt = trigToU8(gp.leftTrigger.value);
-        uint8_t hrt = trigToU8(gp.rightTrigger.value);
-        if (hlt > lt) lt = hlt;
-        if (hrt > rt) rt = hrt;
+        for (unsigned i = 0; i < PS_BTN_COUNT; ++i) {
+            if (kPadButtons[i].trigger) {
+                uint8_t level = trigToU8(_hardwareValues[i]);
+                uint8_t *trigger = kPadButtons[i].trigger == 1 ? &lt : &rt;
+                if (level > *trigger) *trigger = level;
+            } else if (_hardwareValues[i]) {
+                buttons |= kPadButtons[i].mask;
+            }
+        }
         pickStick(flx, fly, gp.leftThumbstick.xAxis.value, gp.leftThumbstick.yAxis.value, &flx, &fly);
         pickStick(frx, fry, gp.rightThumbstick.xAxis.value, gp.rightThumbstick.yAxis.value, &frx, &fry);
     }
@@ -721,11 +744,11 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
 - (void)startPolling {
     if (_active) return;
     _active = 1;
-    [self bindHardwareController];
-    [self publishState];
+    [self controllersChanged:nil];
 }
 
 - (void)stopPolling {
+    if (!_active) return;
     _active = 0;
     [self unbindHardwareController];
     [self resetTouchInputs];

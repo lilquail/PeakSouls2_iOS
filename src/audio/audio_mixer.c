@@ -312,7 +312,11 @@ static DWORD WINAPI feeder_thread_fn(LPVOID arg) {
     while (!atomic_load_explicit(&g_feeder_stop, memory_order_acquire)) {
         feeder_pump_once();
         if (!atomic_load_explicit(&g_feed_needed, memory_order_acquire)) {
-            WaitForSingleObject(g_feed_ev, 5);
+            feed_lock();
+            int idle = (g_stream_count == 0) ||
+                       atomic_load_explicit(&g_output_paused, memory_order_acquire);
+            feed_unlock();
+            WaitForSingleObject(g_feed_ev, idle ? INFINITE : 25);
         }
     }
     feeder_pump_once();
@@ -322,7 +326,7 @@ static DWORD WINAPI feeder_thread_fn(LPVOID arg) {
 static void *feeder_thread_fn(void *arg) {
     (void)arg;
 #ifdef __APPLE__
-    pthread_set_qos_class_self_np(0x19u, 0); // QOS_CLASS_USER_INITIATED
+    pthread_set_qos_class_self_np(0x11u, 0); // QOS_CLASS_UTILITY (E-cores)
 #endif
     while (!atomic_load_explicit(&g_feeder_stop, memory_order_acquire)) {
         feeder_pump_once();
@@ -330,21 +334,27 @@ static void *feeder_thread_fn(void *arg) {
             pthread_mutex_lock(&g_feed_mu);
             if (!atomic_load_explicit(&g_feeder_stop, memory_order_acquire) &&
                 !atomic_load_explicit(&g_feed_needed, memory_order_acquire)) {
+                int idle = (g_stream_count == 0) ||
+                           atomic_load_explicit(&g_output_paused, memory_order_acquire);
+                if (idle) {
+                    pthread_cond_wait(&g_feed_cv, &g_feed_mu);
+                } else {
 #ifdef __APPLE__
-                struct timespec rel = {0, 5000000L}; // 5 ms relative (immune to wall-clock jumps)
-                pthread_cond_timedwait_relative_np(&g_feed_cv, &g_feed_mu, &rel);
+                    struct timespec rel = {0, 25000000L}; // 25 ms relative (40 Hz)
+                    pthread_cond_timedwait_relative_np(&g_feed_cv, &g_feed_mu, &rel);
 #else
-                struct timeval tv;
-                gettimeofday(&tv, NULL);
-                struct timespec ts;
-                ts.tv_sec = tv.tv_sec;
-                ts.tv_nsec = (long)tv.tv_usec * 1000L + 5000000L;
-                if (ts.tv_nsec >= 1000000000L) {
-                    ts.tv_sec += 1;
-                    ts.tv_nsec -= 1000000000L;
-                }
-                pthread_cond_timedwait(&g_feed_cv, &g_feed_mu, &ts);
+                    struct timeval tv;
+                    gettimeofday(&tv, NULL);
+                    struct timespec ts;
+                    ts.tv_sec = tv.tv_sec;
+                    ts.tv_nsec = (long)tv.tv_usec * 1000L + 25000000L;
+                    if (ts.tv_nsec >= 1000000000L) {
+                        ts.tv_sec += 1;
+                        ts.tv_nsec -= 1000000000L;
+                    }
+                    pthread_cond_timedwait(&g_feed_cv, &g_feed_mu, &ts);
 #endif
+                }
             }
             pthread_mutex_unlock(&g_feed_mu);
         }
@@ -945,13 +955,21 @@ void ps_audio_set_category_paused(uint8_t category, int paused) {
 }
 
 void ps_audio_set_output_paused(int paused) {
-    atomic_store_explicit(&g_output_paused, paused != 0, memory_order_release);
+    int p = paused != 0;
+    int prev = atomic_exchange_explicit(&g_output_paused, p, memory_order_acq_rel);
+    if (prev && !p) {
+        feed_signal_nonrt();
+    }
 }
 
 void ps_audio_mix(float *out_lr, uint32_t frames) {
     if (!out_lr || frames == 0) return;
     memset(out_lr, 0, (size_t)frames * 2u * sizeof(float));
     if (atomic_load_explicit(&g_output_paused, memory_order_acquire)) {
+        return;
+    }
+    if (atomic_load_explicit(&g_active_count, memory_order_acquire) == 0) {
+        atomic_fetch_add_explicit(&g_mixed_frames, frames, memory_order_relaxed);
         return;
     }
 
@@ -961,6 +979,7 @@ void ps_audio_mix(float *out_lr, uint32_t frames) {
 
     mix_lock();
     uint32_t active = 0;
+    int any_mixed = 0;
     const float inv_frames = 1.0f / (float)frames;
 
     for (uint32_t i = 0; i < PS_AUDIO_MAX_VOICES; ++i) {
@@ -992,45 +1011,104 @@ void ps_audio_mix(float *out_lr, uint32_t frames) {
 
         uint32_t ch = v->src_ch;
         uint32_t count = v->fade_step < 0.0f && v->fade_left < frames ? v->fade_left : frames;
-        for (uint32_t f = 0; f < count; ++f) {
-            uint32_t idx = (uint32_t)v->src_pos;
-            if (idx + 1 >= v->src_avail) {
-                voice_refill_src(v, realtime);
-                idx = (uint32_t)v->src_pos;
+        int silent = (gl == 0.0f && gr == 0.0f && tgt_l == 0.0f && tgt_r == 0.0f);
+        uint32_t pos_i = (uint32_t)v->src_pos;
+        if (step == 1.0 && v->fade_left == 0 && (double)pos_i == v->src_pos) {
+            // Unity-rate fast path (48 kHz @ pitch 1.0): zero fractional interpolation.
+            uint32_t f = 0;
+            while (f < count) {
+                uint32_t idx = (uint32_t)v->src_pos;
                 if (idx >= v->src_avail) {
-                    // Either true EOF (v->eof already set) or brief realtime underrun (output silence).
-                    break;
+                    voice_refill_src(v, realtime);
+                    idx = (uint32_t)v->src_pos;
+                    if (idx >= v->src_avail) break;
                 }
+                uint32_t avail = v->src_avail - idx;
+                uint32_t n = (count - f) < avail ? (count - f) : avail;
+                if (!silent) {
+                    any_mixed = 1;
+                    float *dst = out_lr + (size_t)f * 2u;
+                    if (ch == 1) {
+                        const float *src = v->src_buf + idx;
+                        if (dgl == 0.0f && dgr == 0.0f) {
+                            for (uint32_t k = 0; k < n; ++k) {
+                                float s = src[k];
+                                dst[k * 2]     += s * gl;
+                                dst[k * 2 + 1] += s * gr;
+                            }
+                        } else {
+                            for (uint32_t k = 0; k < n; ++k) {
+                                float s = src[k];
+                                dst[k * 2]     += s * gl;
+                                dst[k * 2 + 1] += s * gr;
+                                gl += dgl;
+                                gr += dgr;
+                            }
+                        }
+                    } else {
+                        const float *src = v->src_buf + (size_t)idx * 2u;
+                        if (dgl == 0.0f && dgr == 0.0f) {
+                            for (uint32_t k = 0; k < n; ++k) {
+                                dst[k * 2]     += src[k * 2]     * gl;
+                                dst[k * 2 + 1] += src[k * 2 + 1] * gr;
+                            }
+                        } else {
+                            for (uint32_t k = 0; k < n; ++k) {
+                                dst[k * 2]     += src[k * 2]     * gl;
+                                dst[k * 2 + 1] += src[k * 2 + 1] * gr;
+                                gl += dgl;
+                                gr += dgr;
+                            }
+                        }
+                    }
+                }
+                v->src_pos += (double)n;
+                f += n;
             }
-            uint32_t idx1 = (idx + 1 < v->src_avail) ? (idx + 1) : idx;
-            float frac = (float)(v->src_pos - (double)idx);
+        } else {
+            for (uint32_t f = 0; f < count; ++f) {
+                uint32_t idx = (uint32_t)v->src_pos;
+                if (idx + 1 >= v->src_avail) {
+                    voice_refill_src(v, realtime);
+                    idx = (uint32_t)v->src_pos;
+                    if (idx >= v->src_avail) {
+                        // Either true EOF (v->eof already set) or brief realtime underrun (output silence).
+                        break;
+                    }
+                }
+                if (!silent) {
+                    any_mixed = 1;
+                    uint32_t idx1 = (idx + 1 < v->src_avail) ? (idx + 1) : idx;
+                    float frac = (float)(v->src_pos - (double)idx);
 
-            float sl, sr;
-            if (ch == 1) {
-                float s0 = v->src_buf[idx];
-                float s1 = v->src_buf[idx1];
-                sl = sr = s0 + (s1 - s0) * frac;
-            } else {
-                float l0 = v->src_buf[idx * 2];
-                float r0 = v->src_buf[idx * 2 + 1];
-                float l1 = v->src_buf[idx1 * 2];
-                float r1 = v->src_buf[idx1 * 2 + 1];
-                sl = l0 + (l1 - l0) * frac;
-                sr = r0 + (r1 - r0) * frac;
-            }
+                    float sl, sr;
+                    if (ch == 1) {
+                        float s0 = v->src_buf[idx];
+                        float s1 = v->src_buf[idx1];
+                        sl = sr = s0 + (s1 - s0) * frac;
+                    } else {
+                        float l0 = v->src_buf[idx * 2];
+                        float r0 = v->src_buf[idx * 2 + 1];
+                        float l1 = v->src_buf[idx1 * 2];
+                        float r1 = v->src_buf[idx1 * 2 + 1];
+                        sl = l0 + (l1 - l0) * frac;
+                        sr = r0 + (r1 - r0) * frac;
+                    }
 
-            // Count output frames so pitch, source rate and loop points
-            // cannot change the event's fade duration.
-            if (f < v->fade_left) {
-                float gain = fade_gain(v, f);
-                sl *= gain;
-                sr *= gain;
+                    // Count output frames so pitch, source rate and loop points
+                    // cannot change the event's fade duration.
+                    if (f < v->fade_left) {
+                        float gain = fade_gain(v, f);
+                        sl *= gain;
+                        sr *= gain;
+                    }
+                    out_lr[f * 2]     += sl * gl;
+                    out_lr[f * 2 + 1] += sr * gr;
+                    gl += dgl;
+                    gr += dgr;
+                }
+                v->src_pos += step;
             }
-            out_lr[f * 2]     += sl * gl;
-            out_lr[f * 2 + 1] += sr * gr;
-            gl += dgl;
-            gr += dgr;
-            v->src_pos += step;
         }
         v->fade_left = v->fade_left > frames ? v->fade_left - frames : 0;
         if (!v->fade_left && v->fade_step < 0.0f)
@@ -1048,7 +1126,7 @@ void ps_audio_mix(float *out_lr, uint32_t frames) {
         }
     }
 
-    atomic_store_explicit(&g_active_count, active, memory_order_relaxed);
+    atomic_store_explicit(&g_active_count, active, memory_order_release);
     mix_unlock();
 
     // In realtime mode, only flag retired (zero free/close on audio callback thread);
@@ -1061,8 +1139,10 @@ void ps_audio_mix(float *out_lr, uint32_t frames) {
         }
     }
 
-    for (uint32_t i = 0; i < frames * 2u; ++i) {
-        out_lr[i] = soft_limit(out_lr[i]);
+    if (any_mixed) {
+        for (uint32_t i = 0; i < frames * 2u; ++i) {
+            out_lr[i] = soft_limit(out_lr[i]);
+        }
     }
     atomic_fetch_add_explicit(&g_mixed_frames, frames, memory_order_relaxed);
 }

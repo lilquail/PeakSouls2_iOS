@@ -62,7 +62,7 @@ LIBS = {
         "_pthread_cond_timedwait _pthread_cond_timedwait_relative_np _pthread_cond_wait _pthread_create _pthread_join _pthread_mutex_destroy _pthread_mutex_init "
         "_pthread_mutex_lock _pthread_mutex_trylock _pthread_mutex_unlock _pthread_mutexattr_destroy "
         "_pthread_mutexattr_init _pthread_mutexattr_settype _pthread_once _pthread_set_qos_class_self_np "
-        "_os_unfair_lock_lock _os_unfair_lock_unlock _os_unfair_lock_trylock _readdir _remove _renamex_np _rmdir "
+        "_os_unfair_lock_lock _os_unfair_lock_unlock _os_unfair_lock_trylock _readdir _remove _renamex_np _rmdir _sysconf "
         "_sched_yield _setjmp _snprintf _stat _strchr _strcmp _strcpy _strlen _strncasecmp "
         "_strncmp _strncpy _strrchr _strstr _vfprintf "
         "_statvfs _chmod _gmtime_r _timegm _gettimeofday __setjmp _getaddrinfo _freeaddrinfo _socket _fcntl _poll "

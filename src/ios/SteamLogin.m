@@ -333,12 +333,21 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
 }
 - (void)setGameRunning:(BOOL)running {
     gameRunning=running;
-    if (!running) {
-        if (foreground && hasSaved && !userDisconnected && !session && !autoConnectPending) {
-            [self scheduleAutoReconnect:0.5];
-        } else if (foreground && notice) {
-            [self displayNotice];
+    if (running) {
+        // Offline gameplay already received its ownership ticket in nativeSession.
+        // Drop the idle Steam CM WebSocket and 1 Hz tick while playing so Wi-Fi/cellular
+        // radios can sleep; saved sessions auto-reconnect on exit with cached ticket intact.
+        if (hasSaved && !closing) {
+            autoConnectPending=0;
+            [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(runAutoReconnect) object:nil];
+            if (session) [self dropTransport];
         }
+        return;
+    }
+    if (foreground && hasSaved && !userDisconnected && !session && !autoConnectPending) {
+        [self scheduleAutoReconnect:0.5];
+    } else if (foreground && notice) {
+        [self displayNotice];
     }
 }
 - (void)connectSaved {

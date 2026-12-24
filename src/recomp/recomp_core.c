@@ -641,6 +641,24 @@ void unimpl_import(CPU *c, const char *name) {
 
 // ---------------- CPUID / x87 / SSE helpers ----------------
 
+uint32_t PSRecompHostCpuCount(void) {
+    static uint32_t cached = 0;
+    if (cached) return cached;
+    uint32_t n = 6u;
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    if (si.dwNumberOfProcessors > 0) n = (uint32_t)si.dwNumberOfProcessors;
+#else
+    long r = sysconf(_SC_NPROCESSORS_ONLN);
+    if (r > 0) n = (uint32_t)r;
+#endif
+    if (n < 2u) n = 2u;
+    if (n > 8u) n = 8u;
+    cached = n;
+    return n;
+}
+
 void cpu_cpuid(CPU *c) {
     uint32_t leaf = (uint32_t)c->rax;
     uint32_t sub = (uint32_t)c->rcx;
@@ -651,8 +669,9 @@ void cpu_cpuid(CPU *c) {
         c->rdx = 0x49656e69u; // "ineI"
         c->rcx = 0x6c65746eu; // "ntel"
     } else if (leaf == 1) {
+        uint32_t ncpu = PSRecompHostCpuCount();
         c->rax = 0x000306c3u;
-        c->rbx = 0x00080800u; // 8 logical CPUs, 64B cache line
+        c->rbx = (ncpu << 16) | 0x00000800u; // live logical CPUs, 64B cache line
         // SSE3, SSSE3, SSE4.1, SSE4.2, POPCNT, CMPXCHG16B
         c->rcx = (1u << 0) | (1u << 9) | (1u << 13) | (1u << 19) | (1u << 20) | (1u << 23);
         // FPU, TSC, MSR, PAE, CX8, CMOV, FXSR, SSE, SSE2

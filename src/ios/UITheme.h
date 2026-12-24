@@ -248,6 +248,32 @@ static inline UIButton *PSMakeGlassButton(NSString *title, NSString *sfSymbol,
     return btn;
 }
 
+// Flat translucent capsule button for overlays drawn over the live 60 FPS MTKView.
+// Avoids UIVisualEffectView/UIGlassEffect backdrop blur passes every frame.
+static inline UIButtonConfiguration *PSOverlayButtonConfig(NSString *title, NSString *sfSymbol,
+                                                           UIColor *bgTint, UIColor *fgTint) {
+    UIButtonConfiguration *cfg = [UIButtonConfiguration filledButtonConfiguration];
+    cfg.title = title;
+    if (sfSymbol) {
+        UIImage *img = [UIImage systemImageNamed:sfSymbol];
+        if (img) cfg.image = img;
+    }
+    if (title.length && sfSymbol.length) cfg.imagePadding = 7.0;
+    cfg.baseBackgroundColor = bgTint ?: PSInkAlpha(0x141920, 0.56);
+    if (fgTint) cfg.baseForegroundColor = fgTint;
+    cfg.cornerStyle = PSCornerStyleCapsule;
+    return cfg;
+}
+
+static inline UIButton *PSMakeOverlayButton(NSString *title, NSString *sfSymbol,
+                                            UIColor *bgTint, UIColor *fgTint,
+                                            id target, SEL action) {
+    UIButtonConfiguration *cfg = PSOverlayButtonConfig(title, sfSymbol, bgTint, fgTint);
+    UIButton *btn = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
+    if (target && action) [btn addTarget:target action:action forControlEvents:UIControlEventTouchUpInside];
+    return btn;
+}
+
 // Persistent user preferences (safe defaults when keys are unset).
 static inline BOOL PSPrefBool(NSString *key, BOOL fallback) {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];

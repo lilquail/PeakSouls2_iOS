@@ -1032,55 +1032,119 @@ static void test_steam_keyboard(void) {
     assert(q.rax == 0);
 }
 
-static void test_gamepad_latching(void) {
+static uint32_t poll_pad(uint16_t buttons, uint8_t lt, uint8_t rt, int16_t lx) {
     CPU c = {0};
-    uint8_t xstate[16] = {0};
+    uint8_t state[16] = {0}, repeat[16] = {0};
+    I_user32_dll_PeekMessageW(&c); // Scholar begins its next game loop
+    c.rcx = 0; c.rdx = PTR(state);
+    I_xinput1_3_dll__2(&c);
+    assert(!c.rax && rd16(PTR(state + 4)) == buttons);
+    assert(state[6] == lt && state[7] == rt && (int16_t)rd16(PTR(state + 8)) == lx);
+    // Device discovery and gameplay can both query player zero this frame.
+    c.rdx = PTR(repeat);
+    I_xinput1_3_dll__2(&c);
+    assert(!c.rax && !memcmp(state, repeat, sizeof state));
+    return rd32(PTR(state));
+}
+
+static void test_gamepad_sampling(void) {
+    enum { RB = 0x0200, LB = 0x0100, B = 0x2000 };
     PSRecompGamepadState pad = { .connected = 1 };
+    PSRecompSetGamepad(&pad);
+    uint32_t idle = poll_pad(0, 0, 0, 0);
+    assert(poll_pad(0, 0, 0, 0) == idle);
 
-    // 1) Fast tap (0 -> 1 -> 0) between two XInputGetState polls is latched for 1 poll.
+    // A genuine chord stays together. The release gets its own packet.
+    pad.buttons = B; pad.right_trigger = 255;
     PSRecompSetGamepad(&pad);
-    pad.buttons = 0x2000; // B (dodge)
-    pad.right_trigger = 255;
+    pad.buttons = 0; pad.right_trigger = 0;
     PSRecompSetGamepad(&pad);
-    pad.buttons = 0;
-    pad.right_trigger = 0;
-    PSRecompSetGamepad(&pad);
+    uint32_t tapped = poll_pad(B, 0, 255, 0);
+    assert(tapped != idle && poll_pad(0, 0, 0, 0) != tapped);
 
-    c.rcx = 0; c.rdx = PTR(xstate);
-    I_xinput1_3_dll__2(&c);
-    assert(c.rax == 0 && rd16(PTR(xstate + 4)) == 0x2000 && xstate[7] == 255);
-    // Next poll sees the release cleanly (no stuck hold).
-    I_xinput1_3_dll__2(&c);
-    assert(c.rax == 0 && rd16(PTR(xstate + 4)) == 0 && xstate[7] == 0);
+    // Two R1 taps finish between polls. Neither the second press nor the
+    // intervening release can disappear. Analog movement stays live.
+    for (unsigned i = 0; i < 2; ++i) {
+        pad.buttons = RB; PSRecompSetGamepad(&pad);
+        pad.buttons = 0; PSRecompSetGamepad(&pad);
+    }
+    uint32_t first = poll_pad(RB, 0, 0, 0);
+    uint32_t gap = poll_pad(0, 0, 0, 0);
+    uint32_t second = poll_pad(RB, 0, 0, 0);
+    assert(first != gap && gap != second);
+    pad.thumb_lx = 16000; PSRecompSetGamepad(&pad);
+    assert(poll_pad(0, 0, 0, 16000) != second);
+    pad.thumb_lx = 0;
 
-    // 2) Normal hold stays high while held and drops immediately on release.
-    pad.buttons = 0x1000; // A
-    PSRecompSetGamepad(&pad);
-    I_xinput1_3_dll__2(&c);
-    assert(c.rax == 0 && rd16(PTR(xstate + 4)) == 0x1000);
-    I_xinput1_3_dll__2(&c);
-    assert(c.rax == 0 && rd16(PTR(xstate + 4)) == 0x1000);
+    // R1 then L2 before one game frame must not become a single chord.
+    pad.buttons = RB; PSRecompSetGamepad(&pad);
+    pad.buttons = 0; PSRecompSetGamepad(&pad);
+    for (unsigned i = 1; i <= 255; ++i) {
+        pad.left_trigger = (uint8_t)i; PSRecompSetGamepad(&pad);
+    }
+    pad.left_trigger = 0; PSRecompSetGamepad(&pad);
+    poll_pad(RB, 0, 0, 0);
+    poll_pad(0, 255, 0, 0);
+    poll_pad(0, 0, 0, 0);
 
-    // 3) Ultra-fast double-tap (1 -> 0 -> 1 -> 0 between polls) emits a 0 gap then the 2nd press.
-    pad.buttons = 0;
-    PSRecompSetGamepad(&pad);
-    pad.buttons = 0x1000;
-    PSRecompSetGamepad(&pad);
-    pad.buttons = 0;
-    PSRecompSetGamepad(&pad);
-    I_xinput1_3_dll__2(&c);
-    assert(c.rax == 0 && rd16(PTR(xstate + 4)) == 0);
-    I_xinput1_3_dll__2(&c);
-    assert(c.rax == 0 && rd16(PTR(xstate + 4)) == 0x1000);
-    I_xinput1_3_dll__2(&c);
-    assert(c.rax == 0 && rd16(PTR(xstate + 4)) == 0);
+    // Both actions can start and finish before a poll with a brief overlap.
+    pad.buttons = RB; PSRecompSetGamepad(&pad);
+    pad.left_trigger = 255; PSRecompSetGamepad(&pad);
+    pad.buttons = 0; PSRecompSetGamepad(&pad);
+    pad.left_trigger = 0; PSRecompSetGamepad(&pad);
+    poll_pad(RB, 0, 0, 0);
+    poll_pad(0, 255, 0, 0);
+    poll_pad(0, 0, 0, 0);
 
-    // 4) Disconnect clears latched state and returns ERROR_DEVICE_NOT_CONNECTED.
-    pad.buttons = 0x4000;
-    PSRecompSetGamepad(&pad);
+    // A slight overlap followed by an R1 release leaves just L2. A held
+    // shoulder must not generate extra edges when a stick or trigger moves.
+    pad.buttons = RB; PSRecompSetGamepad(&pad);
+    uint32_t held = poll_pad(RB, 0, 0, 0);
+    assert(poll_pad(RB, 0, 0, 0) == held);
+    pad.left_trigger = 190; PSRecompSetGamepad(&pad);
+    pad.buttons = 0; PSRecompSetGamepad(&pad);
+    poll_pad(0, 190, 0, 0);
+    pad.left_trigger = 128; PSRecompSetGamepad(&pad);
+    pad.thumb_lx = -2000; PSRecompSetGamepad(&pad);
+    poll_pad(0, 128, 0, -2000);
+    pad.left_trigger = 0; PSRecompSetGamepad(&pad);
+    pad.left_trigger = 225; PSRecompSetGamepad(&pad);
+    poll_pad(0, 0, 0, -2000);
+    poll_pad(0, 225, 0, -2000);
+    pad.left_trigger = 0; PSRecompSetGamepad(&pad);
+    poll_pad(0, 0, 0, -2000);
+
+    // Hold guard through a rapid R1 release/repress, with no manufactured L2.
+    pad.buttons = LB | RB; PSRecompSetGamepad(&pad);
+    poll_pad(LB | RB, 0, 0, -2000);
+    pad.buttons = LB; PSRecompSetGamepad(&pad);
+    pad.buttons = LB | RB; PSRecompSetGamepad(&pad);
+    poll_pad(LB, 0, 0, -2000);
+    poll_pad(LB | RB, 0, 0, -2000);
+
+    // A disconnect cancels pending input immediately, even in the same frame.
+    CPU c = {0};
+    uint8_t state[16] = {0};
+    pad.left_trigger = 255; PSRecompSetGamepad(&pad);
     PSRecompSetGamepad(NULL);
+    c.rdx = PTR(state);
     I_xinput1_3_dll__2(&c);
     assert(c.rax == 1167);
+    pad = (PSRecompGamepadState){.connected = 1};
+    PSRecompSetGamepad(&pad);
+    poll_pad(0, 0, 0, 0);
+
+    // If more changes arrive than fit during a stall, synchronize to the
+    // fresh input rather than replaying a burst of old attacks.
+    for (unsigned i = 0; i < PAD_TRANSITIONS; ++i) {
+        pad.buttons ^= RB;
+        PSRecompSetGamepad(&pad);
+    }
+    pad.buttons = LB;
+    PSRecompSetGamepad(&pad);
+    poll_pad(LB, 0, 0, 0);
+    poll_pad(LB, 0, 0, 0);
+    PSRecompSetGamepad(NULL);
 }
 
 int main(void) {
@@ -1089,7 +1153,11 @@ int main(void) {
     uint64_t stack[16]={0};
     c.rsp=PTR(stack);
     c.thread=&state;
+    // iOS binds its overlay before running PSRecompInit on the game thread.
+    PSRecompSetGamepad(&(PSRecompGamepadState){.connected = 1, .buttons = 0x0200});
     PSRecompInit("Game",NULL);
+    poll_pad(0x0200, 0, 0, 0);
+    PSRecompSetGamepad(NULL);
     test_shared_return();
     test_cursor();
     test_render_size();
@@ -1097,7 +1165,7 @@ int main(void) {
     test_bank_transition();
     test_fev_lgcy();
     test_steam_keyboard();
-    test_gamepad_latching();
+    test_gamepad_sampling();
     assert(!ps_mkdir("Game"));
     assert(PSRecompSetSaveRoot("Private"));
     assert(!ps_mkdir("Documents"));
@@ -1224,6 +1292,20 @@ int main(void) {
     c.rcx=1; c.rdx=PTR(xstate); I_xinput1_3_dll__2(&c); assert(c.rax==1167); // only player 0
     PSRecompSetGamepad(NULL);
     c.rcx=0; c.rdx=PTR(xstate); I_xinput1_3_dll__2(&c); assert(c.rax==1167);
+
+    // Live CPU count consistency between PSRecompHostCpuCount, GetSystemInfo, and CPUID
+    uint32_t ncpu = PSRecompHostCpuCount();
+    assert(ncpu >= 2 && ncpu <= 8);
+    uint8_t sysinfo[48] = {0};
+    c.rcx = PTR(sysinfo);
+    K(GetSystemInfo);
+    assert(rd32(PTR(sysinfo + 32)) == ncpu);
+    assert(rd64(PTR(sysinfo + 24)) == ((1ULL << ncpu) - 1ULL));
+    c.rax = 1; c.rcx = 0;
+    cpu_cpuid(&c);
+    assert(((c.rbx >> 16) & 0xffu) == ncpu);
+    // Guard against ID3D11DeviceContext interface ID drift (autorelease pool bypass)
+    assert(PS_D3D11_IFACE_CONTEXT == 7u);
 
     // Held critical section unwind tracking + spin count + cross-thread exclusion
     uint8_t guest_cs[40]={0};

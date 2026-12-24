@@ -508,24 +508,27 @@ int main(int argc, char **argv) {
     // depth aspect can coexist with a writable stencil aspect.
     PSHandleId inputs[3] = {rt_srvs[0],rt_srvs[1],depth_srv};
     PSD3D11CtxPSSetShaderResources(&rt,ctx,0,3,inputs);
+    assert(rt.immediate.ps_srv_mask == 0x7u);
     PSD3D11CtxOMSetRenderTargets(&rt,ctx,1,rt_rtvs,depth_dsv);
     PSD3D11CtxVSSetShaderResources(&rt,ctx,0,3,inputs);
     assert(!rt.immediate.ps_srv[0] && !rt.immediate.vs_srv[0]);
     assert(rt.immediate.ps_srv[1] == inputs[1] && rt.immediate.vs_srv[1] == inputs[1]);
     assert(!rt.immediate.ps_srv[2] && !rt.immediate.vs_srv[2]);
+    assert(rt.immediate.ps_srv_mask == 0x2u && rt.immediate.vs_srv_mask == 0x2u);
     PSD3D11ViewDesc ro = {PS_FMT_D24_UNORM_S8_UINT,4,0,0,0,1};
     PSHandleId read_only;
     assert(PSD3D11CreateDSV(&rt,dev,depth_tex,&ro,&read_only) == PS_S_OK);
     PSD3D11CtxOMSetRenderTargets(&rt,ctx,0,NULL,read_only);
     assert(!rt.immediate.ps_srv[2]); // never restore an implicitly unbound slot
     PSD3D11CtxPSSetShaderResources(&rt,ctx,2,1,&depth_srv);
-    assert(rt.immediate.ps_srv[2] == depth_srv);
+    assert(rt.immediate.ps_srv[2] == depth_srv && rt.immediate.ps_srv_mask == 0x6u);
     PSD3D11CtxOMSetRenderTargets(&rt,ctx,0,NULL,depth_dsv);
-    assert(!rt.immediate.ps_srv[2]);
+    assert(!rt.immediate.ps_srv[2] && rt.immediate.ps_srv_mask == 0x2u);
     PSD3D11Release(&rt,read_only);
 
     // 12. Clean release of every single handle -> verify ZERO leaked objects and ZERO errors!
     PSD3D11CtxClearState(&rt, ctx);
+    assert(rt.immediate.vs_srv_mask == 0 && rt.immediate.ps_srv_mask == 0);
     PSD3D11Release(&rt, bb0);
     PSD3D11Release(&rt, vs);
     PSD3D11Release(&rt, ps);

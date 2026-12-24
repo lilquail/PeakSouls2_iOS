@@ -95,7 +95,7 @@ static NSString *mib(unsigned long long bytes) {
     MTKView *gameView;
     CADisplayLink *displayPulse;
     PSRenderSize renderSize;
-    UIVisualEffectView *hudContainer;
+    UIView *hudContainer;
     UIButton *stopGame;
     UIButton *padToggle;
     UIButton *aspectToggle;
@@ -398,14 +398,14 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
 #ifdef PS_AOT
 - (void)refreshHudIcons {
     if (!padToggle || !aspectToggle) return;
-    UIColor *bgFallback = PSHasLiquidGlass() ? nil : PSInkAlpha(0x202833, 0.72);
+    UIColor *bg = PSInkAlpha(0x141920, 0.52);
     BOOL padOn = gamepad && gamepad.touchControlsVisible;
-    padToggle.configuration = PSGlassButtonConfig(nil, @"gamecontroller.fill", 0, 1, bgFallback,
-                                                  padOn ? PSInk(PS_COLOR_GOLD) : PSInkAlpha(PS_COLOR_BRIGHT, 0.65));
+    padToggle.configuration = PSOverlayButtonConfig(nil, @"gamecontroller.fill", bg,
+                                                    padOn ? PSInk(PS_COLOR_GOLD) : PSInkAlpha(PS_COLOR_BRIGHT, 0.65));
     NSString *aspSym = PSPrefAspectFill() ? @"arrow.down.right.and.arrow.up.left"
                                           : @"arrow.up.left.and.arrow.down.right";
-    aspectToggle.configuration = PSGlassButtonConfig(nil, aspSym, 0, 1, bgFallback,
-                                                     PSPrefAspectFill() ? PSInk(PS_COLOR_GOLD) : PSInk(PS_COLOR_BRIGHT));
+    aspectToggle.configuration = PSOverlayButtonConfig(nil, aspSym, bg,
+                                                       PSPrefAspectFill() ? PSInk(PS_COLOR_GOLD) : PSInk(PS_COLOR_BRIGHT));
 }
 - (void)logGameEvent:(const char *)event {
     if (!gameSurface || !launching) return;
@@ -427,23 +427,32 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     PSAOTLogLine("released buffers",mib(bytes).UTF8String);
 }
 - (void)sampleGameMemory:(PSGameFolder *)attempt {
-    if (!gameSurface || attempt!=launching) return;
+    if (!gameSurface || attempt!=launching || !sceneActive) return;
     if (__atomic_load_n(&attempt->cancelled,__ATOMIC_RELAXED)) return;
-    if (sceneActive && awaitingFrame && attempt->renderer.displayedFrames > resumeFrame) {
+    if (awaitingFrame && attempt->renderer.displayedFrames > resumeFrame) {
         awaitingFrame = 0;
         [self logGameEvent:resumeFrame ? "frames resumed" : "first display"];
     }
-    if (!(gameSamples++%5)) {
-        [self logGameEvent:"sample"];
+    if (awaitingFrame) {
+        sampleFootprint(&gameMemory);
+        [self performSelector:@selector(sampleGameMemory:) withObject:attempt afterDelay:1.0];
+        return;
+    }
+    // Steady state: poll every 5 s, log every 15 s, checkpoint NSUserDefaults every 60 s.
+    unsigned tick = gameSamples++;
+    if (!(tick % 3)) [self logGameEvent:"sample"];
+    else sampleFootprint(&gameMemory);
+    if (!(tick % 12)) {
         char perf[1024] = {0};
         PSAOTPerfReport(perf, sizeof perf);
+        unsigned elapsed = (unsigned)(CACurrentMediaTime() - launchBegan);
         lastStartupReport=[NSString stringWithFormat:
             @"PeakSouls " PS_DEVICE_TEST " · %@ | Scholar startup · iOS %@\nReached the compiled entry. Last sample at %u s.\nDisplayed %u frames, footprint %@, sampled peak %@.\n%@\n%@\n%s",
-            @BUILD_ID,[UIDevice currentDevice].systemVersion,gameSamples-1,
+            @BUILD_ID,[UIDevice currentDevice].systemVersion,elapsed,
             attempt->renderer.displayedFrames,mib(gameMemory.current),mib(gameMemory.peak),sessionTag,[attempt->renderer timingReport],perf];
         [[NSUserDefaults standardUserDefaults] setObject:lastStartupReport forKey:PSStartupReportKey];
-    } else sampleFootprint(&gameMemory);
-    [self performSelector:@selector(sampleGameMemory:) withObject:attempt afterDelay:1.0];
+    }
+    [self performSelector:@selector(sampleGameMemory:) withObject:attempt afterDelay:5.0];
 }
 - (void)prepareGameDisplay:(PSGameFolder *)attempt {
     if (!sceneActive || attempt!=launching || compiledSession || __atomic_load_n(&attempt->cancelled,__ATOMIC_RELAXED)) return;
@@ -464,6 +473,8 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     gameView=[[MTKView alloc] initWithFrame:self.view.bounds device:displayDevice];
     gameView.paused=1;
     gameView.autoResizeDrawable=0;
+    gameView.framebufferOnly=1;
+    gameView.opaque=1;
     gameView.colorPixelFormat=MTLPixelFormatBGRA8Unorm;
     renderSize = PSSelectedRenderSize(self.view);
     [gameView setDrawableSize:(CGSize){renderSize.width,renderSize.height}];
@@ -477,19 +488,19 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     gamepad=[[PSGamepadOverlay alloc] initWithFrame:self.view.bounds];
     [gameSurface addSubview:gamepad];
 
-    hudContainer = PSMakeGlassContainer(8.0);
-    if (!PSHasLiquidGlass()) hudContainer.backgroundColor = PSInkAlpha(PS_COLOR_PAPER, 0.55);
+    hudContainer = [UIView new];
+    hudContainer.backgroundColor = PSInkAlpha(PS_COLOR_PAPER, 0.58);
     [gameSurface addSubview:hudContainer];
-    UIColor *bgFallback = PSHasLiquidGlass() ? nil : PSInkAlpha(0x202833, 0.72);
-    stopGame = PSMakeGlassButton(nil, @"xmark", 0, 1, bgFallback, PSInk(PS_COLOR_BAD),
-                                 self, @selector(confirmStopGame));
-    padToggle = PSMakeGlassButton(nil, @"gamecontroller.fill", 0, 1, bgFallback, PSInk(PS_COLOR_GOLD),
-                                  self, @selector(toggleGamepad));
-    aspectToggle = PSMakeGlassButton(nil, @"arrow.up.left.and.arrow.down.right", 0, 1, bgFallback, PSInk(PS_COLOR_BRIGHT),
-                                     self, @selector(toggleAspectMode));
-    [hudContainer.contentView addSubview:stopGame];
-    [hudContainer.contentView addSubview:padToggle];
-    [hudContainer.contentView addSubview:aspectToggle];
+    UIColor *hudBg = PSInkAlpha(0x141920, 0.52);
+    stopGame = PSMakeOverlayButton(nil, @"xmark", hudBg, PSInk(PS_COLOR_BAD),
+                                   self, @selector(confirmStopGame));
+    padToggle = PSMakeOverlayButton(nil, @"gamecontroller.fill", hudBg, PSInk(PS_COLOR_GOLD),
+                                    self, @selector(toggleGamepad));
+    aspectToggle = PSMakeOverlayButton(nil, @"arrow.up.left.and.arrow.down.right", hudBg, PSInk(PS_COLOR_BRIGHT),
+                                       self, @selector(toggleAspectMode));
+    [hudContainer addSubview:stopGame];
+    [hudContainer addSubview:padToggle];
+    [hudContainer addSubview:aspectToggle];
 
     [gamepad startPolling];
     displayPulse = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayPulse:)];
@@ -607,9 +618,10 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
         sampleFootprint(&gameMemory);
         char perf[1024] = {0};
         PSAOTPerfReport(perf, sizeof perf);
+        unsigned elapsed = (unsigned)(CACurrentMediaTime() - launchBegan);
         lastStartupReport = [NSString stringWithFormat:
             @"PeakSouls " PS_DEVICE_TEST " · %@ | Scholar startup · iOS %@\nStopped by user at %u s.\nDisplayed %u frames, footprint %@, sampled peak %@.\n%@\n%@\n%s",
-            @BUILD_ID, [UIDevice currentDevice].systemVersion, gameSamples,
+            @BUILD_ID, [UIDevice currentDevice].systemVersion, elapsed,
             launching->renderer.displayedFrames, mib(gameMemory.current), mib(gameMemory.peak),
             sessionTag, [launching->renderer timingReport], perf];
         [[NSUserDefaults standardUserDefaults] setObject:lastStartupReport forKey:PSStartupReportKey];
@@ -959,7 +971,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
 - (void)sceneBackgrounded {
     [installer pause];
 #ifdef PS_AOT
-    [gamepad resetTouchInputs];
+    [gamepad stopPolling];
     if (gameSurface && launching) {
         [self logGameEvent:"background"];
         displayPulse.paused=1;
@@ -973,6 +985,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
 - (void)disconnectClient {
     [installer pause];
 #ifdef PS_AOT
+    [gamepad stopPolling];
     [self logGameEvent:"disconnect"];
 #endif
     [launching cancelLaunch];
@@ -990,9 +1003,11 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     // App switches during setup must balance too, before a game surface or
     // AudioQueue exists. Otherwise New Game can wait forever at frame zero.
     PSMoviePause(!isActive);
-    if (!isActive) [gamepad resetTouchInputs];
+    if (isActive) [gamepad startPolling];
+    else [gamepad stopPolling];
     if (gameSurface && launching) {
         [self logGameEvent:isActive ? "resuming" : "pausing"];
+        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(sampleGameMemory:) object:launching];
         if (isActive) {
             resumeFrame = launching->renderer.displayedFrames;
             awaitingFrame = 1;
@@ -1001,6 +1016,8 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
         [launching->renderer setPaused:!isActive];
         PSAudioOutSetPaused(!isActive);
         [self logGameEvent:isActive ? "active" : "inactive"];
+        if (isActive)
+            [self performSelector:@selector(sampleGameMemory:) withObject:launching afterDelay:0.5];
     }
 #endif
     [login active:isActive];

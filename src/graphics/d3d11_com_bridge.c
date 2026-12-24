@@ -13,7 +13,7 @@ enum {
     IFACE_SWAPCHAIN  = 4,
     IFACE_DXGI_DEV   = 5,
     IFACE_DEVICE     = 6,
-    IFACE_CONTEXT    = 7,
+    IFACE_CONTEXT    = PS_D3D11_IFACE_CONTEXT,
     IFACE_BUFFER     = 8,
     IFACE_TEX1D      = 9,
     IFACE_TEX2D      = 10,
@@ -184,13 +184,23 @@ int PSD3D11ComTryWrite(PSD3D11ComBridge *b, uint64_t va, const void *src, size_t
 }
 
 // ---- Guest memory helpers ----
-static int rd_mem(PSD3D11ComBridge *b, uint64_t va, void *dst, size_t sz) {
-    if (!va || !b->mem.read_mem) return 0;
+static inline int rd_mem(PSD3D11ComBridge *b, uint64_t va, void *dst, size_t sz) {
+    if (!va) return 0;
+    if (__builtin_expect(b->direct_host_mem, 1)) {
+        cb_copy(dst, (const void *)(uintptr_t)va, sz);
+        return 1;
+    }
+    if (!b->mem.read_mem) return 0;
     return b->mem.read_mem(b->mem.user, va, dst, sz);
 }
 
-static int wr_mem(PSD3D11ComBridge *b, uint64_t va, const void *src, size_t sz) {
-    if (!va || !b->mem.write_mem) return 0;
+static inline int wr_mem(PSD3D11ComBridge *b, uint64_t va, const void *src, size_t sz) {
+    if (!va) return 0;
+    if (__builtin_expect(b->direct_host_mem, 1)) {
+        cb_copy((void *)(uintptr_t)va, src, sz);
+        return 1;
+    }
+    if (!b->mem.write_mem) return 0;
     return b->mem.write_mem(b->mem.user, va, src, sz);
 }
 

@@ -376,6 +376,8 @@ typedef struct PSD3D11PipelineState {
     PSHandleId ps_cb[PS_D3D11_MAX_CB];
     PSHandleId vs_srv[PS_D3D11_MAX_SRV];
     PSHandleId ps_srv[PS_D3D11_MAX_SRV];
+    uint32_t   vs_srv_mask;
+    uint32_t   ps_srv_mask;
     PSHandleId vs_sampler[PS_D3D11_MAX_SAMPLER];
     PSHandleId ps_sampler[PS_D3D11_MAX_SAMPLER];
 

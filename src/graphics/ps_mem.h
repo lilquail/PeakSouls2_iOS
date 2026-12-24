@@ -6,14 +6,11 @@
 #include <stdint.h>
 
 static inline void ps_zero(void *dst, size_t n) {
-    uint8_t *p = (uint8_t *)dst;
-    for (size_t i = 0; i < n; ++i) p[i] = 0;
+    if (n) __builtin_memset(dst, 0, n);
 }
 
 static inline void ps_copy(void *dst, const void *src, size_t n) {
-    uint8_t *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
-    for (size_t i = 0; i < n; ++i) d[i] = s[i];
+    if (n) __builtin_memcpy(dst, src, n);
 }
 
 // True for DXGI BC1/BC2/BC3 (typeless, unorm, unorm_srgb): formats 70..78.

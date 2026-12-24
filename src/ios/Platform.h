@@ -580,6 +580,7 @@ enum { MTLPixelFormatBGRA8Unorm=80, MTLCommandBufferStatusError=5 };
 @property(weak) id<MTKViewDelegate> delegate;
 @property(getter=isPaused) BOOL paused;
 @property BOOL autoResizeDrawable;
+@property BOOL framebufferOnly;
 @property NSInteger preferredFramesPerSecond;
 @property NSUInteger colorPixelFormat;
 @property NSUInteger depthStencilPixelFormat;

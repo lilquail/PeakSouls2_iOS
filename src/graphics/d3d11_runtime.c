@@ -903,33 +903,49 @@ static int conflicts_with_output(const PSD3D11Object *srv, const PSD3D11Object *
     return first == 0;
 }
 
-static int srv_conflicts(PSD3D11Runtime *rt, PSHandleId id) {
-    PSD3D11Object *srv = obj_ptr(rt, id);
+static int srv_conflicts_outputs(const PSD3D11Object *srv, const PSD3D11Object *dsv,
+                                 const PSD3D11Object *const rtvs[PS_D3D11_MAX_RTV], uint32_t rtv_count) {
     if (!srv || srv->kind != PS_OBJ_SRV) return 0;
-    PSD3D11PipelineState *st = &rt->immediate;
-    if (conflicts_with_output(srv, obj_ptr(rt, st->dsv))) return 1;
-    for (uint32_t i = 0; i < st->rtv_count; ++i)
-        if (conflicts_with_output(srv, obj_ptr(rt, st->rtv[i]))) return 1;
+    if (dsv && conflicts_with_output(srv, dsv)) return 1;
+    for (uint32_t i = 0; i < rtv_count; ++i)
+        if (rtvs[i] && conflicts_with_output(srv, rtvs[i])) return 1;
     return 0;
 }
 
-static void set_srvs(PSD3D11Runtime *rt, PSHandleId *dst, uint32_t start,
+static void set_srvs(PSD3D11Runtime *rt, PSHandleId *dst, uint32_t *mask, uint32_t start,
                      uint32_t count, const PSHandleId *src) {
     if (start >= PS_D3D11_MAX_SRV) return;
     if (count > PS_D3D11_MAX_SRV - start) count = PS_D3D11_MAX_SRV - start;
+    const PSD3D11PipelineState *st = &rt->immediate;
+    int outputs_loaded = 0;
+    const PSD3D11Object *dsv_obj = NULL;
+    const PSD3D11Object *rtv_objs[PS_D3D11_MAX_RTV];
+    uint32_t rtv_count = st->rtv_count;
     for (uint32_t i = 0; i < count; ++i) {
+        uint32_t slot = start + i;
         PSHandleId id = src ? src[i] : 0;
-        bind_slot(rt, &dst[start+i], id && srv_conflicts(rt, id) ? 0 : id);
+        if (id == dst[slot]) continue;
+        if (id && (rtv_count || st->dsv)) {
+            if (!outputs_loaded) {
+                dsv_obj = obj_ptr(rt, st->dsv);
+                for (uint32_t r = 0; r < rtv_count; ++r) rtv_objs[r] = obj_ptr(rt, st->rtv[r]);
+                outputs_loaded = 1;
+            }
+            if (srv_conflicts_outputs(obj_ptr(rt, id), dsv_obj, rtv_objs, rtv_count)) id = 0;
+        }
+        bind_slot(rt, &dst[slot], id);
+        if (id) *mask |= (1u << slot);
+        else *mask &= ~(1u << slot);
     }
 }
 
 void PSD3D11CtxVSSetShaderResources(PSD3D11Runtime *rt, PSHandleId ctx, uint32_t start, uint32_t count, const PSHandleId *srvs) {
     if (!valid_ctx(rt, ctx)) return;
-    set_srvs(rt, rt->immediate.vs_srv, start, count, srvs);
+    set_srvs(rt, rt->immediate.vs_srv, &rt->immediate.vs_srv_mask, start, count, srvs);
 }
 void PSD3D11CtxPSSetShaderResources(PSD3D11Runtime *rt, PSHandleId ctx, uint32_t start, uint32_t count, const PSHandleId *srvs) {
     if (!valid_ctx(rt, ctx)) return;
-    set_srvs(rt, rt->immediate.ps_srv, start, count, srvs);
+    set_srvs(rt, rt->immediate.ps_srv, &rt->immediate.ps_srv_mask, start, count, srvs);
 }
 void PSD3D11CtxVSSetSamplers(PSD3D11Runtime *rt, PSHandleId ctx, uint32_t start, uint32_t count, const PSHandleId *samps) {
     if (!valid_ctx(rt, ctx)) return;
@@ -971,16 +987,38 @@ void PSD3D11CtxIASetPrimitiveTopology(PSD3D11Runtime *rt, PSHandleId ctx, uint32
 void PSD3D11CtxOMSetRenderTargets(PSD3D11Runtime *rt, PSHandleId ctx, uint32_t count, const PSHandleId *rtvs, PSHandleId dsv) {
     if (!valid_ctx(rt, ctx)) return;
     if (count > PS_D3D11_MAX_RTV) count = PS_D3D11_MAX_RTV;
+    PSD3D11PipelineState *st = &rt->immediate;
+    int changed = (st->rtv_count != count) || (st->dsv != dsv);
     for (uint32_t i = 0; i < PS_D3D11_MAX_RTV; ++i) {
-        bind_slot(rt, &rt->immediate.rtv[i], (i < count && rtvs) ? rtvs[i] : 0u);
+        PSHandleId next = (i < count && rtvs) ? rtvs[i] : 0u;
+        if (st->rtv[i] != next) {
+            changed = 1;
+            bind_slot(rt, &st->rtv[i], next);
+        }
     }
-    rt->immediate.rtv_count = count;
-    bind_slot(rt, &rt->immediate.dsv, dsv);
-    if (count || dsv) {
-        for (uint32_t i = 0; i < PS_D3D11_MAX_SRV; ++i) {
-            PSHandleId *vs = &rt->immediate.vs_srv[i], *ps = &rt->immediate.ps_srv[i];
-            if (*vs && srv_conflicts(rt, *vs)) bind_slot(rt, vs, 0);
-            if (*ps && srv_conflicts(rt, *ps)) bind_slot(rt, ps, 0);
+    st->rtv_count = count;
+    if (st->dsv != dsv) bind_slot(rt, &st->dsv, dsv);
+    if (changed && (count || dsv) && (st->vs_srv_mask || st->ps_srv_mask)) {
+        const PSD3D11Object *dsv_obj = obj_ptr(rt, st->dsv);
+        const PSD3D11Object *rtv_objs[PS_D3D11_MAX_RTV];
+        for (uint32_t r = 0; r < count; ++r) rtv_objs[r] = obj_ptr(rt, st->rtv[r]);
+        uint32_t vmask = st->vs_srv_mask;
+        while (vmask) {
+            uint32_t i = (uint32_t)__builtin_ctz(vmask);
+            vmask &= vmask - 1u;
+            if (srv_conflicts_outputs(obj_ptr(rt, st->vs_srv[i]), dsv_obj, rtv_objs, count)) {
+                bind_slot(rt, &st->vs_srv[i], 0);
+                st->vs_srv_mask &= ~(1u << i);
+            }
+        }
+        uint32_t pmask = st->ps_srv_mask;
+        while (pmask) {
+            uint32_t i = (uint32_t)__builtin_ctz(pmask);
+            pmask &= pmask - 1u;
+            if (srv_conflicts_outputs(obj_ptr(rt, st->ps_srv[i]), dsv_obj, rtv_objs, count)) {
+                bind_slot(rt, &st->ps_srv[i], 0);
+                st->ps_srv_mask &= ~(1u << i);
+            }
         }
     }
 }
@@ -1129,6 +1167,8 @@ void PSD3D11CtxClearState(PSD3D11Runtime *rt, PSHandleId ctx) {
         bind_slot(rt, &s->vs_srv[i], 0);
         bind_slot(rt, &s->ps_srv[i], 0);
     }
+    s->vs_srv_mask = 0;
+    s->ps_srv_mask = 0;
     for (uint32_t i = 0; i < PS_D3D11_MAX_SAMPLER; ++i) {
         bind_slot(rt, &s->vs_sampler[i], 0);
         bind_slot(rt, &s->ps_sampler[i], 0);

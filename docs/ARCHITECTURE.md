@@ -23,6 +23,12 @@ PeakSouls runs *Dark Souls II: Scholar of the First Sin* (`DarkSoulsII.exe`, Win
 - `recomp_fmod.c` & `recomp_fev.h`: FMOD Ex 4.44 / FMOD Designer import handlers (95 imports), in-memory FEV metadata parser, and bank/event/category routing into the audio mixer.
 - `recomp_ios.{c,h}`: iOS thread entry (`PSAOTRun`) bridging `PSGameFolder`, `PSMetalD3D11`, `PSGamepadOverlay`, and `AudioOut` to `mainCRTStartup`.
 
+### Gamepad input
+
+The iOS overlay combines controller button callbacks with touch controls for XInput player zero. The first state query in each Scholar message loop samples the latest stick positions and consumes ordered button and trigger transitions. Additional queries in that loop see the same state and packet number. This lets controller discovery run alongside gameplay without consuming another tap.
+
+The queue holds up to eight transitions. A rapid double tap has a visible release between presses. Trigger travel stays analog and only crossings of the XInput trigger threshold add transitions. On overflow, the bridge resynchronizes to the current controls. Disconnecting or leaving the active scene clears pending input. Scholar handles combat action priority and animation timing.
+
 ## 4. Graphics Translation (`src/graphics/`, `src/ios/MetalD3D11.{h,m}`)
 - `dxbc_msl.{c,h}`: freestanding C11 DXBC SM5.0 bytecode -> Metal Shading Language (MSL) translator (`4,844 / 4,844` installed Scholar vertex and pixel shaders translate cleanly).
 - `d3d11_runtime.{c,h}` & `d3d11_com_bridge.{c,h}`: freestanding D3D11.0 / DXGI 1.0 object/state tracker and heap-backed Win64 COM vtable bridge.

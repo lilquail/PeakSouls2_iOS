@@ -26,6 +26,9 @@ extern "C" {
 #define PS_D3D11_MAP_BASE    0x621000000000ULL
 #define PS_D3D11_MAP_END     (PS_D3D11_MAP_BASE + ((uint64_t)PS_D3D11_MAX_OBJECTS << 24))
 
+// Interface ID for ID3D11DeviceContext in thunk/vtable addresses (shared with recomp_win32.c).
+#define PS_D3D11_IFACE_CONTEXT 7u
+
 // Register indices matching x86-64 architectural order (RAX=0 .. R15=15)
 enum {
     PS_X64_RAX = 0, PS_X64_RCX = 1, PS_X64_RDX = 2, PS_X64_RBX = 3,
