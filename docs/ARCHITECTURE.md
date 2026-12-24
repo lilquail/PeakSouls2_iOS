@@ -1,0 +1,31 @@
+# PeakSouls Architecture
+
+PeakSouls runs *Dark Souls II: Scholar of the First Sin* (`DarkSoulsII.exe`, Win64 x86-64, Direct3D 11.0, FMOD Ex 4.44) on iOS ARM64 using a five-stage pipeline:
+
+## 1. Static Recompilation (`tools/recomp_scholar.py`, `tools/recomp_caves.py`, `tools/build_recomp.py`)
+- Uses the pinned `Recomp-Framework` Win64 translator (`third_party/recomp-framework`) with PeakSouls's PE exception-directory reader (`tools/pe_reader.py`).
+- Registers both `.idata` and `.rdata` IAT mirror slots (408 game imports), lifts all `.pdata` functions, recovers relocation-pointed vtables/callbacks, RIP-relative `LEA` leaf functions, and cross-unit indirect switch tables, iteratively closes Arxan cave micro-blocks, rewrites tail calls and Arxan `xchg [rsp]` push-ret hops to `musttail`, guards shared-return call sites, and fixes inverted-entry cold blocks.
+- Outputs generated C strictly under gitignored `build/recomp/gen/` (~116,000+ functions) and compiles in parallel with Clang to either:
+  - `build/recomp/windows/scholar_recomp.exe` (local x64 bring-up runner), or
+  - `build/recomp/ios/libscholar_arm64.a` (`arm64-apple-ios18.0` static library with `PSAOT_` symbol namespace).
+
+## 2. Genuine Steam Auth & SteamStub `.bind` Handoff (`src/drm/`)
+- `steam_auth.{c,h}` / `steam_guard.{c,h}` connect directly to Valve's Steam CM servers over TLS/WebSocket, authenticate the user's own account, and fetch a genuine Valve-signed App Ownership Ticket for App ID `335300`.
+- `scholar.{c,h}`, `gamefiles.{c,h}`, `winmodule.{c,h}`, and `entry.{c,h}` map the user's `DarkSoulsII.exe` and execute its unmodified `.bind` SteamStub DRM startup in a bounded x64 interpreter until it verifies ownership, releases the Steam user/pipe, and jumps directly to `mainCRTStartup`.
+
+## 3. Portable Static-Recompilation Runtime (`src/recomp/`)
+- `recomp_core.c`: maps the verified PE image at `0x140000000`, patches IAT slots to native handlers, provides O(1) indirect dispatch (`rt_fast_tab` + binary search + Arxan trampoline follower), `KUSER_SHARED_DATA` emulation on iOS, CPUID, x87/SSE rounding, and per-thread Win64 TEB/PEB state.
+- `recomp_win32.c` & `recomp_files.h`: portable Win32 implementation over Windows or POSIX/Darwin pthreads (real multithreading, recursive critical sections, events/mutexes/semaphores, `WaitForMultipleObjects`, thread-safe overlapped file I/O with case-insensitive APFS fallback, profile/save redirection, XInput/DirectInput8 shims, Steamworks interface shims, WinSock offline stubs, and D3D11/DXGI COM bridge wiring).
+- `recomp_fmod.c` & `recomp_fev.h`: FMOD Ex 4.44 / FMOD Designer import handlers (95 imports), in-memory FEV metadata parser, and bank/event/category routing into the audio mixer.
+- `recomp_ios.{c,h}`: iOS thread entry (`PSAOTRun`) bridging `PSGameFolder`, `PSMetalD3D11`, `PSGamepadOverlay`, and `AudioOut` to `mainCRTStartup`.
+
+## 4. Graphics Translation (`src/graphics/`, `src/ios/MetalD3D11.{h,m}`)
+- `dxbc_msl.{c,h}`: freestanding C11 DXBC SM5.0 bytecode -> Metal Shading Language (MSL) translator (`4,844 / 4,844` installed Scholar vertex and pixel shaders translate cleanly).
+- `d3d11_runtime.{c,h}` & `d3d11_com_bridge.{c,h}`: freestanding D3D11.0 / DXGI 1.0 object/state tracker and heap-backed Win64 COM vtable bridge.
+- `src/ios/MetalD3D11.{h,m}`, `src/graphics/metal_pass.h`, `src/graphics/metal_blend.h`, and `src/graphics/texture_bc.h`: Metal backend implementing buffers, 1D/2D/3D/cube textures, native BC1–3 (Apple9+) with software decode fallback, batched render/depth-stencil passes, pipeline state caching, and `MTKView` presentation.
+
+## 5. Audio Pipeline (`src/audio/`, `src/ios/AudioOut.{h,m}`)
+- `fsb5.{c,h}`: FSB5 v1 parser supporting both `FMOD_OPENMEMORY` copies and thread-safe disk-backed streaming (`pread` / locked `ReadFile`) with an 8-slot LRU cache for loose `Game/sound/*.fsb` banks.
+- `audio_decode.{c,h}`: FSB5 Vorbis (synthetic OggS framer + external `vgmstream` codebook table + `stb_vorbis`), MP3 (`minimp3`), PCM8/16/FLOAT, and IMA-ADPCM decoders.
+- `audio_mixer.{c,h}`: 64-voice 48 kHz float32 stereo software mixer with linear resampling, FSB5 loop points, smooth volume ramping, 3D panning/attenuation, category/master controls, and soft limiting.
+- `src/ios/AudioOut.{h,m}`: freestanding `AudioToolbox` `AudioQueue` + `AVFAudio` `AVAudioSession` output integrated into `App.m`'s launch, stop, and background/resume lifecycle.

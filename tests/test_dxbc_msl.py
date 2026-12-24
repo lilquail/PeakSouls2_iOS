@@ -1,0 +1,439 @@
+"""Tests for the freestanding C11 SM4/SM5 DXBC-to-MSL translator (src/graphics/dxbc_msl.c)."""
+from concurrent.futures import ThreadPoolExecutor
+import ctypes
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+
+from tools.config import ROOT, SRC_GRAPHICS as GRAPHICS, find_clang, find_fxc
+
+
+class PSDxbcInputAttr(ctypes.Structure):
+    _fields_ = [
+        ("name", ctypes.c_char * 32),
+        ("semantic_index", ctypes.c_uint32),
+        ("reg", ctypes.c_uint32),
+        ("sysval", ctypes.c_uint32),
+        ("comp_type", ctypes.c_uint32),
+        ("mask", ctypes.c_uint8),
+        ("rw_mask", ctypes.c_uint8),
+    ]
+
+
+class PSDxbcShaderInfo(ctypes.Structure):
+    _fields_ = [
+        ("stage", ctypes.c_uint32),
+        ("major", ctypes.c_uint32),
+        ("minor", ctypes.c_uint32),
+        ("cb_mask", ctypes.c_uint32),
+        ("cb_vec4_count", ctypes.c_uint32 * 16),
+        ("srv_mask", ctypes.c_uint32),
+        ("depth_srv_mask", ctypes.c_uint32),
+        ("srv_dim", ctypes.c_uint8 * 32),
+        ("sampler_mask", ctypes.c_uint32),
+        ("cmp_sampler_mask", ctypes.c_uint32),
+        ("rtv_mask", ctypes.c_uint32),
+        ("vs_input_count", ctypes.c_uint32),
+        ("vs_inputs", PSDxbcInputAttr * 16),
+        ("writes_depth", ctypes.c_uint8),
+        ("writes_clip_dist", ctypes.c_uint8),
+        ("uses_vertex_id", ctypes.c_uint8),
+        ("uses_front_face", ctypes.c_uint8),
+        ("uses_position_in", ctypes.c_uint8),
+        ("temp_count", ctypes.c_uint32),
+        ("instruction_count", ctypes.c_uint32),
+    ]
+
+
+MOCK_METAL_STDLIB = r"""
+#pragma once
+#include <cstdint>
+using uint = uint32_t;
+#define vertex
+#define fragment
+#define constant const
+
+namespace metal {
+using float2 = float __attribute__((ext_vector_type(2)));
+using float3 = float __attribute__((ext_vector_type(3)));
+using float4 = float __attribute__((ext_vector_type(4)));
+using int2   = int32_t __attribute__((ext_vector_type(2)));
+using int3   = int32_t __attribute__((ext_vector_type(3)));
+using int4   = int32_t __attribute__((ext_vector_type(4)));
+using uint2  = uint32_t __attribute__((ext_vector_type(2)));
+using uint3  = uint32_t __attribute__((ext_vector_type(3)));
+using uint4  = uint32_t __attribute__((ext_vector_type(4)));
+
+inline float2 _mk_float2(float a) { return float2{a,a}; }
+inline float2 _mk_float2(float a, float b) { return float2{a,b}; }
+inline float2 _mk_float2(int2 v) { return float2{(float)v.x,(float)v.y}; }
+inline float2 _mk_float2(uint2 v) { return float2{(float)v.x,(float)v.y}; }
+inline float3 _mk_float3(float a) { return float3{a,a,a}; }
+inline float3 _mk_float3(float a, float b, float c) { return float3{a,b,c}; }
+inline float3 _mk_float3(int3 v) { return float3{(float)v.x,(float)v.y,(float)v.z}; }
+inline float3 _mk_float3(uint3 v) { return float3{(float)v.x,(float)v.y,(float)v.z}; }
+inline float4 _mk_float4(float a) { return float4{a,a,a,a}; }
+inline float4 _mk_float4(float a, float b, float c, float d) { return float4{a,b,c,d}; }
+inline float4 _mk_float4(int4 v) { return float4{(float)v.x,(float)v.y,(float)v.z,(float)v.w}; }
+inline float4 _mk_float4(uint4 v) { return float4{(float)v.x,(float)v.y,(float)v.z,(float)v.w}; }
+inline int2 _mk_int2(int32_t a) { return int2{a,a}; }
+inline int2 _mk_int2(int32_t a, int32_t b) { return int2{a,b}; }
+inline int2 _mk_int2(float2 v) { return int2{(int32_t)v.x,(int32_t)v.y}; }
+inline int3 _mk_int3(int32_t a) { return int3{a,a,a}; }
+inline int3 _mk_int3(int32_t a, int32_t b, int32_t c) { return int3{a,b,c}; }
+inline int3 _mk_int3(float3 v) { return int3{(int32_t)v.x,(int32_t)v.y,(int32_t)v.z}; }
+inline int4 _mk_int4(int32_t a) { return int4{a,a,a,a}; }
+inline int4 _mk_int4(int32_t a, int32_t b, int32_t c, int32_t d) { return int4{a,b,c,d}; }
+inline int4 _mk_int4(float4 v) { return int4{(int32_t)v.x,(int32_t)v.y,(int32_t)v.z,(int32_t)v.w}; }
+inline uint2 _mk_uint2(uint32_t a) { return uint2{a,a}; }
+inline uint2 _mk_uint2(uint32_t a, uint32_t b) { return uint2{a,b}; }
+inline uint2 _mk_uint2(int2 v) { return uint2{(uint32_t)v.x,(uint32_t)v.y}; }
+inline uint2 _mk_uint2(float2 v) { return uint2{(uint32_t)v.x,(uint32_t)v.y}; }
+inline uint3 _mk_uint3(uint32_t a) { return uint3{a,a,a}; }
+inline uint3 _mk_uint3(uint32_t a, uint32_t b, uint32_t c) { return uint3{a,b,c}; }
+inline uint3 _mk_uint3(float3 v) { return uint3{(uint32_t)v.x,(uint32_t)v.y,(uint32_t)v.z}; }
+inline uint4 _mk_uint4(uint32_t a) { return uint4{a,a,a,a}; }
+inline uint4 _mk_uint4(uint32_t a, uint32_t b, uint32_t c, uint32_t d) { return uint4{a,b,c,d}; }
+inline uint4 _mk_uint4(float4 v) { return uint4{(uint32_t)v.x,(uint32_t)v.y,(uint32_t)v.z,(uint32_t)v.w}; }
+
+template<typename To, typename From> inline To as_type(From v) {
+    static_assert(sizeof(To) == sizeof(From), "as_type size mismatch");
+    return __builtin_bit_cast(To, v);
+}
+template<typename T> inline T saturate(T x) { return x; }
+template<typename T> inline T abs(T x) { return x; }
+template<typename T> inline T min(T a, T b) { return a; }
+template<typename T> inline T max(T a, T b) { return a; }
+template<typename T> inline T rsqrt(T x) { return x; }
+template<typename T> inline T sqrt(T x) { return x; }
+template<typename T> inline T log2(T x) { return x; }
+template<typename T> inline T exp2(T x) { return x; }
+template<typename T> inline T fract(T x) { return x; }
+template<typename T> inline T floor(T x) { return x; }
+template<typename T> inline T ceil(T x) { return x; }
+template<typename T> inline T rint(T x) { return x; }
+template<typename T> inline T trunc(T x) { return x; }
+template<typename T> inline T sin(T x) { return x; }
+template<typename T> inline T cos(T x) { return x; }
+template<typename T> inline T dfdx(T x) { return x; }
+template<typename T> inline T dfdy(T x) { return x; }
+template<typename T> inline T mulhi(T a, T b) { return a; }
+inline float dot(float2 a, float2 b) { return a.x*b.x + a.y*b.y; }
+inline float dot(float3 a, float3 b) { return a.x*b.x + a.y*b.y + a.z*b.z; }
+inline float dot(float4 a, float4 b) { return a.x*b.x + a.y*b.y + a.z*b.z + a.w*b.w; }
+template<typename T, typename C> inline T select(T a, T b, C) { return a; }
+inline void discard_fragment() {}
+
+struct level { float v; explicit level(float x) : v(x) {} explicit level(int x) : v((float)x) {} };
+struct bias  { float v; explicit bias(float x) : v(x) {} };
+struct sampler {};
+template<typename T> bool is_null_texture(T) { return false; }
+template<typename T> struct texture1d_array { float4 sample(sampler, float, uint) const { return float4{0,0,0,0}; } };
+template<typename T> struct texture2d {
+    float4 sample(sampler, float2) const { return float4{0,0,0,0}; }
+    float4 sample(sampler, float2, level) const { return float4{0,0,0,0}; }
+    float4 read(uint2, uint = 0) const { return float4{0,0,0,0}; }
+};
+template<typename T> struct texturecube {
+    float4 sample(sampler, float3) const { return float4{0,0,0,0}; }
+    float4 sample(sampler, float3, level) const { return float4{0,0,0,0}; }
+};
+template<typename T> struct texture3d {
+    float4 sample(sampler, float3) const { return float4{0,0,0,0}; }
+    float4 sample(sampler, float3, level) const { return float4{0,0,0,0}; }
+};
+template<typename T> struct depth2d {
+    float sample_compare(sampler, float2, float) const { return 0.0f; }
+    float sample_compare(sampler, float2, float, level) const { return 0.0f; }
+};
+}
+"""
+
+# Original HLSL shaders exercising every SM5 feature observed across DS2 SotFS.
+DS2_FEATURE_HLSL = r"""
+cbuffer SkinCB : register(b0) { float4 bones[32]; float4 clipPlane; };
+cbuffer MatCB  : register(b1) { float4 tint; float4 params; };
+
+Texture2D tex2d : register(t0);
+TextureCube texCube : register(t1);
+Texture3D texLut : register(t2);
+Texture1DArray texGamma : register(t3);
+Texture2D shadowMap : register(t4);
+SamplerState sampLin : register(s0);
+SamplerComparisonState sampCmp : register(s1);
+
+struct SkinnedVSIn {
+    float3 pos : POSITION;
+    uint4  nrm : NORMAL;
+    uint4  bi  : BLENDINDICES;
+    float4 bw  : BLENDWEIGHT;
+    int2   uv  : TEXCOORD0;
+};
+
+struct SkinnedVSOut {
+    float4 pos  : SV_Position;
+    float4 nrm  : TEXCOORD0;
+    float2 uv   : TEXCOORD1;
+    float  clip : SV_ClipDistance0;
+};
+
+SkinnedVSOut skinnedVS(SkinnedVSIn inp) {
+    SkinnedVSOut o;
+    int idx = (int)inp.bi.x * 3;
+    float4 p = float4(inp.pos, 1.0f);
+    float3 world = float3(dot(p, bones[idx]), dot(p, bones[idx + 1]), dot(p, bones[idx + 2]));
+    o.pos = float4(world, 1.0f);
+    o.nrm = (float4(inp.nrm) - 127.0f) / 127.0f;
+    o.uv = float2(inp.uv) / 2048.0f;
+    o.clip = dot(float4(world, 1.0f), clipPlane);
+    return o;
+}
+
+struct MrtOut {
+    float4 c0 : SV_Target0;
+    float4 c1 : SV_Target1;
+    float  d  : SV_Depth;
+};
+
+MrtOut complexPS(SkinnedVSOut inp, bool isFront : SV_IsFrontFace) {
+    MrtOut o;
+    float4 alb = tex2d.Sample(sampLin, inp.uv);
+    if (alb.a < 0.1f) discard;
+    float3 n = normalize(inp.nrm.xyz) * (isFront ? 1.0f : -1.0f);
+    float4 env = texCube.SampleLevel(sampLin, n, 1.0f);
+    float4 lut = texLut.Sample(sampLin, saturate(alb.rgb));
+    float sh = shadowMap.SampleCmp(sampCmp, inp.uv, 0.5f);
+    float4 ld = tex2d.Load(int3(int2(floor(inp.pos.xy)), 0));
+    float s, c;
+    sincos(params.x, s, c);
+    float3 deriv = ddx(n) + ddy(n);
+    float acc = 0.0f;
+    [loop]
+    for (int i = 0; i < (int)params.y; ++i) {
+        acc += pow(max(alb.r, 0.001f), 2.2f) * 0.25f;
+    }
+    o.c0 = float4((alb.rgb * env.rgb + lut.rgb) * sh + deriv * s + acc * c, 1.0f) * tint;
+    o.c1 = ld;
+    o.d = saturate(inp.pos.z * 0.5f + 0.5f);
+    return o;
+}
+
+float4 fullScreenVS(uint vid : SV_VertexID) : SV_Position {
+    float2 p = float2((vid << 1) & 2, vid & 2);
+    return float4(p * 2.0f - 1.0f, 0.0f, 1.0f);
+}
+
+float4 gammaPS(float4 pos : SV_Position) : SV_Target0 {
+    float4 src = tex2d.Load(int3(int2(floor(pos.xy)), 0));
+    float r = texGamma.SampleLevel(sampLin, float2(src.r, 0.0f), 0.0f).x;
+    float g = texGamma.SampleLevel(sampLin, float2(src.g, 1.0f), 0.0f).x;
+    float b = texGamma.SampleLevel(sampLin, float2(src.b, 2.0f), 0.0f).x;
+    return float4(r, g, b, src.a);
+}
+"""
+
+ATTR_RE = re.compile(r"\[\[[^\]]+\]\]")
+VEC_CTOR_RE = re.compile(r"\b(float|int|uint)(2|3|4)\s*\(")
+
+
+class DxbcMslTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.clang = find_clang()
+        cls.fxc = find_fxc()
+        if not cls.clang or not cls.fxc:
+            raise unittest.SkipTest("Clang or fxc.exe not found")
+        cls.td = tempfile.TemporaryDirectory()
+        cls.tmp = Path(cls.td.name)
+
+        # Build Win64 DLL wrapper for PSDxbcToMsl
+        wrapper = cls.tmp / "wrap.c"
+        wrapper.write_text(
+            '#include "dxbc_msl.h"\n'
+            '__declspec(dllexport) int wrap_to_msl(const void *d, size_t l, const char *e,'
+            ' char *o, size_t c, size_t *ol, PSDxbcShaderInfo *inf, char *er, size_t ec) {'
+            ' return PSDxbcToMsl(d, l, e, o, c, ol, inf, er, ec); }\n',
+            encoding="ascii",
+        )
+        cls.dll_path = cls.tmp / "dxbc_msl_test.dll"
+        cls.arm64_obj = cls.tmp / "dxbc_msl_ios.o"
+        (cls.tmp / "metal_stdlib").write_text(MOCK_METAL_STDLIB, encoding="ascii")
+
+        # Build Win64 test DLL and ARM64 iOS freestanding object in parallel
+        cmds = [
+            [str(cls.clang), "-std=c11", "-O0", "-fuse-ld=lld", "-Wall", "-Wextra", "-Werror",
+             f"-I{GRAPHICS}", "-shared", str(GRAPHICS / "dxbc_msl.c"), str(wrapper),
+             "-o", str(cls.dll_path)],
+            [str(cls.clang), "-target", "arm64-apple-ios18.0", "-ffreestanding",
+             "-Oz", "-Wall", "-Wextra", "-Werror", "-std=gnu11",
+             "-c", str(GRAPHICS / "dxbc_msl.c"), "-o", str(cls.arm64_obj)],
+        ]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for r in pool.map(lambda c: subprocess.run(c, capture_output=True, text=True), cmds):
+                if r.returncode != 0:
+                    raise RuntimeError(f"Compile failed:\n{r.stdout}\n{r.stderr}")
+
+        cls.dll = ctypes.CDLL(str(cls.dll_path))
+        cls.dll.wrap_to_msl.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p,
+            ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
+            ctypes.POINTER(PSDxbcShaderInfo), ctypes.c_char_p, ctypes.c_size_t,
+        ]
+        cls.dll.wrap_to_msl.restype = ctypes.c_int
+
+    @classmethod
+    def tearDownClass(cls):
+        if hasattr(cls, "dll"):
+            ctypes.windll.kernel32.FreeLibrary.argtypes = [ctypes.c_void_p]
+            ctypes.windll.kernel32.FreeLibrary(cls.dll._handle)
+            del cls.dll
+        if hasattr(cls, "td"):
+            cls.td.cleanup()
+
+    def compile_hlsl_batch(self, specs):
+        """Compile multiple (source_path, profile, entry) specs in parallel via fxc.exe."""
+        def _one(spec):
+            source_path, profile, entry = spec
+            out = self.tmp / f"{source_path.stem}_{entry}_{profile}.dxbc"
+            subprocess.run(
+                [str(self.fxc), "/nologo", "/WX", "/T", profile, "/E", entry, "/Fo", str(out), str(source_path)],
+                check=True, capture_output=True, text=True,
+            )
+            return out.read_bytes()
+        with ThreadPoolExecutor(max_workers=min(8, max(1, len(specs)))) as pool:
+            return list(pool.map(_one, specs))
+
+    def translate(self, dxbc, entry_name):
+        out_buf = ctypes.create_string_buffer(65536)
+        err_buf = ctypes.create_string_buffer(256)
+        out_len = ctypes.c_size_t(0)
+        info = PSDxbcShaderInfo()
+        rc = self.dll.wrap_to_msl(
+            dxbc, len(dxbc), entry_name.encode(),
+            out_buf, len(out_buf), ctypes.byref(out_len),
+            ctypes.byref(info), err_buf, len(err_buf),
+        )
+        self.assertEqual(rc, 0, f"PSDxbcToMsl failed ({rc}): {err_buf.value.decode()}")
+        msl = out_buf.value.decode("ascii")
+        self.assertEqual(len(msl), out_len.value)
+        return msl, info
+
+    def typecheck_msl_batch(self, named_msls, batch_name):
+        """Type-check all generated MSL shaders in a single clang++ invocation."""
+        parts = ['#include <metal_stdlib>\nusing namespace metal;\n']
+        for idx, (name, msl) in enumerate(named_msls):
+            body = msl.replace("#include <metal_stdlib>\n", "").replace("using namespace metal;\n", "")
+            body = VEC_CTOR_RE.sub(r"_mk_\1\2(", ATTR_RE.sub("", body))
+            parts.append(f"namespace sh_{idx}_{name} {{\n{body}\n}}\n")
+        cpp = self.tmp / f"check_{batch_name}.cpp"
+        cpp.write_text("\n".join(parts), encoding="ascii")
+        clangpp = self.clang.with_name("clang++.exe")
+        r = subprocess.run(
+            [str(clangpp), "-std=c++14", "-fsyntax-only", "-Wno-unused-variable",
+             "-I", str(self.tmp), str(cpp)],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, f"MSL type-check failed for {batch_name}:\n{r.stderr}")
+
+    def test_arm64_ios_freestanding_compile(self):
+        self.assertGreater(self.arm64_obj.stat().st_size, 1000)
+
+    def test_sparse_attributes_and_secondary_uv(self):
+        source = self.tmp / "sparse.hlsl"
+        source.write_text("""
+        struct In { float4 p : POSITION; float4 unused : TANGENT; float4 uv : TEXCOORD0; };
+        struct Out {
+            float4 pos : SV_Position; float4 a : TEXCOORD0; float4 b : TEXCOORD1;
+            float4 c : COLOR1; float4 d : TEXCOORD3; UVTYPE uv : TEXCOORD4;
+        };
+        Out main(In v) {
+            Out o;
+            o.pos = o.a = o.b = o.c = o.d = v.p;
+            o.uv = v.uv.SWIZZLE;
+            return o;
+        }
+        """, encoding="ascii")
+        template = source.read_text(encoding="ascii")
+        shaders = []
+        for lanes in ("xy", "xyzw"):
+            source.write_text(template.replace("UVTYPE", f"float{len(lanes)}").replace("SWIZZLE", lanes),
+                              encoding="ascii")
+            blob, = self.compile_hlsl_batch([(source, "vs_5_0", "main")])
+            msl, info = self.translate(blob, "vsMain")
+            self.assertEqual([a.reg for a in info.vs_inputs[:info.vs_input_count]], [0, 2])
+            self.assertNotIn("[[attribute(1)]]", msl)
+            self.assertIn("[[attribute(2)]]", msl)
+            self.assertEqual("_res.o5 = o5.xyxy;" in msl, lanes == "xy")
+            shaders.append((lanes, msl))
+        self.typecheck_msl_batch(shaders, "sparse")
+
+    def test_ds2_feature_torture_suite(self):
+        hlsl = self.tmp / "ds2_features.hlsl"
+        hlsl.write_text(DS2_FEATURE_HLSL, encoding="ascii")
+        specs = [
+            (hlsl, "vs_5_0", "skinnedVS"),
+            (hlsl, "ps_5_0", "complexPS"),
+            (hlsl, "vs_5_0", "fullScreenVS"),
+            (hlsl, "ps_5_0", "gammaPS"),
+        ]
+        dxbcs = self.compile_hlsl_batch(specs)
+        results = [self.translate(d, s[2]) for d, s in zip(dxbcs, specs)]
+        self.typecheck_msl_batch([(s[2], r[0]) for s, r in zip(specs, results)], "ds2_features")
+
+        # 1. Skinned VS: packed uint4/int2 inputs, dynamic CB indexing, SV_ClipDistance0
+        msl, info = results[0]
+        self.assertEqual(info.stage, 1)
+        self.assertEqual(info.writes_clip_dist, 1)
+        self.assertEqual(info.cb_mask, 1)
+        self.assertIn("[[clip_distance]]", msl)
+        self.assertIn("uint4 a1 [[attribute(1)]]", msl)
+        self.assertIn("int4 a4 [[attribute(4)]]", msl)
+        self.assertIn("cb0[as_type<int>(", msl)
+
+        # 2. Complex PS: 2-MRT + SV_Depth, SV_IsFrontFace, discard, loop, Cube, 3D LUT, sample_c, ld, sincos, dfdx/dfdy
+        msl, info = results[1]
+        self.assertEqual(info.stage, 0)
+        self.assertEqual(info.rtv_mask, 0b11)
+        self.assertEqual(info.writes_depth, 1)
+        self.assertEqual(info.uses_front_face, 1)
+        self.assertEqual(info.depth_srv_mask, 1 << 4)
+        self.assertIn("[[depth(any)]]", msl)
+        self.assertIn("[[front_facing]]", msl)
+        self.assertIn("depth2d<float> t4", msl)
+        self.assertIn("texturecube<float> t1", msl)
+        self.assertIn("texture3d<float> t2", msl)
+        self.assertIn("sample_compare", msl)
+        self.assertIn("is_null_texture(t4)", msl)
+        self.assertIn("discard_fragment()", msl)
+        self.assertIn("while (true)", msl)
+
+        # 3. Fullscreen SV_VertexID VS + Texture1DArray gamma ramp PS
+        msl, info = results[2]
+        self.assertEqual(info.uses_vertex_id, 1)
+        self.assertIn("[[vertex_id]]", msl)
+
+        msl, info = results[3]
+        self.assertIn("texture1d_array<float> t3", msl)
+        self.assertIn("t0.read(uint2(", msl)
+        self.assertIn("is_null_texture(t0)", msl)
+
+    def test_error_and_overflow_handling(self):
+        err = ctypes.create_string_buffer(256)
+        out_len = ctypes.c_size_t(0)
+        rc = self.dll.wrap_to_msl(b"BAD!", 4, b"x", None, 0, ctypes.byref(out_len), None, err, len(err))
+        self.assertEqual(rc, -1)
+
+        hlsl = self.tmp / "tiny.hlsl"
+        hlsl.write_text("float4 main(float4 p : POSITION) : SV_Position { return p; }", encoding="ascii")
+        dxbc = self.compile_hlsl_batch([(hlsl, "vs_5_0", "main")])[0]
+        tiny = ctypes.create_string_buffer(16)
+        rc = self.dll.wrap_to_msl(dxbc, len(dxbc), b"main", tiny, 16, ctypes.byref(out_len), None, err, len(err))
+        self.assertEqual(rc, -2)
+        self.assertGreater(out_len.value, 100)
+
+
+if __name__ == "__main__":
+    unittest.main()

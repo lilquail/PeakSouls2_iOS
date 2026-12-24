@@ -1,0 +1,625 @@
+"""Tests for the general D3D11/DXGI runtime (src/graphics/d3d11_runtime.c) and Metal backend."""
+from concurrent.futures import ThreadPoolExecutor
+import csv
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from tools.config import ROOT, SRC_GRAPHICS as GRAPHICS, SRC_IOS as IOS, find_clang, find_fxc
+
+CSV_PATH = ROOT / "docs" / "data" / "scholar-9527516-first-present.csv"
+
+
+HARNESS_C = r"""
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "d3d11_runtime.h"
+#include "metal_pass.h"
+#include "scholar_ui.h"
+#include "metal_cache.h"
+
+typedef struct MockSlot {
+    uint8_t *data;
+    uint32_t size;
+    uint32_t width, height, depth, array_size, format, misc;
+    PSObjKind kind;
+    int alive;
+    int msl_ok;
+} MockSlot;
+
+typedef struct MockBackend {
+    MockSlot slots[PS_D3D11_MAX_OBJECTS];
+    uint32_t draws;
+    uint32_t clears;
+    uint32_t presents;
+    uint32_t last_present_bb;
+} MockBackend;
+
+static int mk_create_buf(void *u, PSHandleId id, const PSD3D11BufferDesc *d, const PSD3D11SubresourceData *init) {
+    MockBackend *m = (MockBackend *)u;
+    MockSlot *s = &m->slots[id];
+    memset(s, 0, sizeof(*s));
+    s->data = (uint8_t *)calloc(1, d->ByteWidth);
+    assert(s->data != NULL);
+    if (init && init->pSysMem) memcpy(s->data, init->pSysMem, d->ByteWidth);
+    s->size = d->ByteWidth;
+    s->kind = PS_OBJ_BUFFER;
+    s->alive = 1;
+    return 1;
+}
+
+static int mk_create_t1(void *u, PSHandleId id, const PSD3D11Tex1DDesc *d, const PSD3D11SubresourceData *init) {
+    (void)init;
+    MockBackend *m = (MockBackend *)u;
+    MockSlot *s = &m->slots[id];
+    memset(s, 0, sizeof(*s));
+    s->width = d->Width; s->array_size = d->ArraySize; s->format = d->Format;
+    s->kind = PS_OBJ_TEX1D; s->alive = 1;
+    return 1;
+}
+
+static int mk_create_t2(void *u, PSHandleId id, const PSD3D11Tex2DDesc *d, const PSD3D11SubresourceData *init) {
+    (void)init;
+    MockBackend *m = (MockBackend *)u;
+    MockSlot *s = &m->slots[id];
+    memset(s, 0, sizeof(*s));
+    s->width = d->Width; s->height = d->Height; s->array_size = d->ArraySize;
+    s->format = d->Format; s->misc = d->MiscFlags;
+    s->kind = PS_OBJ_TEX2D; s->alive = 1;
+    return 1;
+}
+
+static int mk_create_t3(void *u, PSHandleId id, const PSD3D11Tex3DDesc *d, const PSD3D11SubresourceData *init) {
+    (void)init;
+    MockBackend *m = (MockBackend *)u;
+    MockSlot *s = &m->slots[id];
+    memset(s, 0, sizeof(*s));
+    s->width = d->Width; s->height = d->Height; s->depth = d->Depth; s->format = d->Format;
+    s->kind = PS_OBJ_TEX3D; s->alive = 1;
+    return 1;
+}
+
+static int mk_create_view(void *u, PSHandleId id, PSObjKind kind, PSHandleId res_id, const PSD3D11ViewDesc *d) {
+    MockBackend *m = (MockBackend *)u;
+    assert(m->slots[res_id].alive);
+    MockSlot *s = &m->slots[id];
+    memset(s, 0, sizeof(*s));
+    s->format = d->Format; s->kind = kind; s->alive = 1;
+    return 1;
+}
+
+static int mk_create_shader(void *u, PSHandleId id, PSObjKind kind, const void *dxbc, size_t len,
+                            const char *msl, size_t msl_len, const PSDxbcShaderInfo *info) {
+    (void)dxbc; (void)len; (void)info;
+    MockBackend *m = (MockBackend *)u;
+    assert(msl && msl_len > 32 && strstr(msl, "#include <metal_stdlib>") != NULL);
+    MockSlot *s = &m->slots[id];
+    memset(s, 0, sizeof(*s));
+    s->kind = kind; s->alive = 1; s->msl_ok = 1;
+    return 1;
+}
+
+static void mk_destroy(void *u, PSHandleId id, PSObjKind kind) {
+    (void)kind;
+    MockBackend *m = (MockBackend *)u;
+    if (m->slots[id].data) { free(m->slots[id].data); m->slots[id].data = NULL; }
+    m->slots[id].alive = 0;
+}
+
+static int mk_update(void *u, PSHandleId res_id, uint32_t subres, const PSD3D11Box *box,
+                     const void *data, uint32_t rp, uint32_t dp) {
+    (void)subres; (void)rp; (void)dp;
+    MockBackend *m = (MockBackend *)u;
+    MockSlot *s = &m->slots[res_id];
+    if (!s->alive || !s->data) return 0;
+    uint32_t off = box ? box->left : 0;
+    uint32_t len = box ? (box->right - box->left) : s->size;
+    if (off + len > s->size) return 0;
+    memcpy(s->data + off, data, len);
+    return 1;
+}
+
+static int mk_map(void *u, PSHandleId res_id, uint32_t subres, uint32_t map_type, PSD3D11MappedSubresource *out) {
+    (void)subres; (void)map_type;
+    MockBackend *m = (MockBackend *)u;
+    MockSlot *s = &m->slots[res_id];
+    if (!s->alive || !s->data) return 0;
+    out->pData = s->data;
+    out->RowPitch = s->size;
+    out->DepthPitch = s->size;
+    return 1;
+}
+
+static void mk_clear_rtv(void *u, PSHandleId id, const float rgba[4]) { (void)id; (void)rgba; ((MockBackend *)u)->clears++; }
+static void mk_clear_dsv(void *u, PSHandleId id, uint32_t f, float d, uint8_t s) { (void)id; (void)f; (void)d; (void)s; ((MockBackend *)u)->clears++; }
+static void mk_draw(void *u, const PSD3D11PipelineState *st, const PSD3D11DrawArgs *a) {
+    MockBackend *m = (MockBackend *)u;
+    assert(st->vs && st->ps && a->count > 0);
+    m->draws++;
+}
+static int mk_present(void *u, PSHandleId sc, PSHandleId bb, uint32_t si, uint32_t fl) {
+    (void)sc; (void)si; (void)fl;
+    MockBackend *m = (MockBackend *)u;
+    m->presents++;
+    m->last_present_bb = bb;
+    return 1;
+}
+
+static uint8_t *read_file(const char *path, size_t *len_out) {
+    FILE *f = fopen(path, "rb");
+    assert(f != NULL);
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    assert(fread(buf, 1, (size_t)sz, f) == (size_t)sz);
+    fclose(f);
+    *len_out = (size_t)sz;
+    return buf;
+}
+
+// Replays the exact 49 pre-Present resources from scholar-9527516-first-present.csv
+// plus independent CB writes, dynamic VB+IB map/unmap, shaders, draw, 5x Present,
+// and 1280x720 -> 800x450 ResizeBuffers lifecycle.
+static void check_passes(void) {
+    PSD3D11PipelineState state = {.rtv_count=2, .rtv={10,11}, .dsv=12};
+    PSMetalTargets first = PSMetalDrawTargets(&state);
+    state.ps = 32;
+    state.blend_state = 33;
+    PSMetalTargets next = PSMetalDrawTargets(&state);
+    assert(PSMetalSameTargets(&first, &next));
+    PSMetalClears clears = {0};
+    clears.colors[clears.count++] = (PSMetalClear){11, {0,0,0,1}};
+    clears.colors[clears.count++] = (PSMetalClear){11, {1,0,0,1}};
+    PSMetalQueueDepth(&clears, 12, PS_D3D_CLEAR_DEPTH, 0.75f, 0);
+    PSMetalQueueDepth(&clears, 12, PS_D3D_CLEAR_STENCIL, 0, 7);
+    assert(clears.flags == 3 && clears.depth == 0.75f && clears.stencil == 7);
+    assert(PSMetalCanFold(&clears, &next));
+    assert(!PSMetalClearColor(&clears,10) && PSMetalClearColor(&clears,11)[0] == 1);
+    next.dsv = 0;
+    assert(!PSMetalSameTargets(&first,&next) && !PSMetalCanFold(&clears,&next));
+    state.rtv_count = 1;
+    next = PSMetalDrawTargets(&state);
+    assert(!PSMetalSameTargets(&first,&next) && !PSMetalCanFold(&clears,&next));
+    state.rtv_count = 2;
+    state.rtv[0] = 11;
+    state.rtv[1] = 10;
+    next = PSMetalDrawTargets(&state);
+    assert(!PSMetalSameTargets(&first,&next) && PSMetalCanFold(&clears,&next));
+}
+
+static void check_formats(PSD3D11Runtime *rt, PSHandleId dev) {
+    uint32_t f = 0;
+    assert(PSD3D11CheckFormatSupport(rt, dev, PS_FMT_R8G8B8A8_UNORM, &f) == PS_S_OK);
+    assert((f & 0xD310u) == 0xD310u && !(f & 4u)); // mips, load, sample, 1D, render, blend
+    assert(PSD3D11CheckFormatSupport(rt, dev, PS_FMT_BC3_UNORM_SRGB, &f) == PS_S_OK);
+    assert((f & 0x12A0u) == 0x12A0u && !(f & 0xE004u));
+    assert(PSD3D11CheckFormatSupport(rt, dev, PS_FMT_R24_UNORM_X8_TYPELESS, &f) == PS_S_OK);
+    assert((f & 0x600u) == 0x600u && !(f & 0x10000u));
+    assert(PSD3D11CheckFormatSupport(rt, dev, PS_FMT_D24_UNORM_S8_UINT, &f) == PS_S_OK);
+    assert((f & 0x10000u) && !(f & 0x600u));
+    assert(PSD3D11CheckFormatSupport(rt, dev, PS_FMT_R16_UINT, &f) == PS_S_OK && f == 4);
+    assert(PSD3D11CheckFormatSupport(rt, dev, 0xffff, &f) == PS_S_OK && !f);
+}
+
+static void check_cube(PSD3D11Runtime *rt, PSHandleId dev, PSHandleId ctx) {
+    PSD3D11Tex2DDesc desc = {64,64,4,6,PS_FMT_R8G8B8A8_UNORM,1,0,
+        PS_D3D_USAGE_DEFAULT,PS_D3D_BIND_SRV|PS_D3D_BIND_RTV,0,PS_D3D_MISC_CUBE};
+    PSHandleId tex, rtv, srvs[4];
+    assert(PSD3D11CreateTexture2D(rt, dev, &desc, NULL, &tex) == PS_S_OK);
+    PSD3D11ViewDesc out = {desc.Format,5,2,3,1,0}; // mip 2 of face 3
+    assert(PSD3D11CreateRTV(rt,dev,tex,&out,&rtv) == PS_S_OK);
+    PSD3D11ViewDesc inputs[] = {
+        {desc.Format,9,0,2,0,0}, {desc.Format,5,2,1,2,1},
+        {desc.Format,5,1,UINT32_MAX,3,1}, {desc.Format,9,0,UINT32_MAX,0,0}
+    };
+    for (unsigned i=0; i<4; i++) assert(PSD3D11CreateSRV(rt,dev,tex,&inputs[i],&srvs[i]) == PS_S_OK);
+    PSD3D11CtxVSSetShaderResources(rt,ctx,0,4,srvs);
+    PSD3D11CtxOMSetRenderTargets(rt,ctx,1,&rtv,0);
+    PSD3D11CtxPSSetShaderResources(rt,ctx,13,4,srvs);
+    for (unsigned i=0; i<4; i++) {
+        assert(rt->immediate.vs_srv[i] == (i<2 ? srvs[i] : 0));
+        assert(rt->immediate.ps_srv[13+i] == (i<2 ? srvs[i] : 0));
+        assert(PSD3D11GetObject(rt,srvs[i])->refs == (i<2 ? 3u : 1u));
+        PSD3D11Release(rt,srvs[i]);
+    }
+    PSD3D11Release(rt,rtv);
+    PSD3D11Release(rt,tex);
+    PSD3D11CtxClearState(rt,ctx);
+    assert(!PSD3D11GetObject(rt,tex));
+}
+
+static void check_wide_ui(void) {
+    // All fractional presets select the same layer rules. A rounded 16:9
+    // viewport stays on the original path.
+    assert(!PSUIWide(1280,720) && !PSUIWide(2144,1206) && !PSUIWide(1601,900));
+    assert(PSUIWide(2622,1206) && PSUIWide(1311,603) && PSUIWide(1748,804));
+    assert(PSUIResolveFlags(0) == PS_UI_CENTER);
+    assert(PSUIResolveFlags(PS_UI_TOP) == (PS_UI_CENTER | PS_UI_TOP));
+    assert(PSUIResolveFlags(PS_UI_ABSOLUTE) == PS_UI_ABSOLUTE);
+    // Anchor the entire status layer regardless of HP, stamina or texture
+    // dimensions. Bonfire rows share the ordinary menu transform.
+    assert(PSUIResolveFlags(PSUILayerFlags(0x1405089fcULL,0)) == (PS_UI_LEFT|PS_UI_TOP));
+    assert(PSUIResolveFlags(PSUILayerFlags(0x1405080a2ULL,0)) == (PS_UI_RIGHT|PS_UI_BOTTOM));
+    assert(PSUIResolveFlags(PSUILayerFlags(0x1405081a5ULL,0)) == PS_UI_CENTER);
+    assert(PSUIResolveFlags(PSUILayerFlags(0x1400eeab9ULL,0)) == PS_UI_CENTER);
+    assert(PSUIResolveFlags(PSUILayerFlags(0x140508607ULL,0)) == 0);
+    for (unsigned flags=0; flags<256; ++flags) {
+        unsigned result=PSUIResolveFlags(flags);
+        assert((result & ~15u) == (flags & ~15u));
+        if (flags & (PS_UI_LEFT|PS_UI_RIGHT)) assert(result == flags);
+        assert(PSUILayerFlags(0x140000000ULL, flags) == flags);
+    }
+}
+
+static void check_inline_constants(void) {
+    PSD3D11BufferDesc cb = {.ByteWidth=64, .BindFlags=PS_D3D_BIND_CB};
+    assert(PSInlineConstants(&cb));
+    cb.Usage=PS_D3D_USAGE_DYNAMIC; cb.ByteWidth=1024;
+    assert(PSInlineConstants(&cb));
+    cb.ByteWidth=1040;
+    assert(!PSInlineConstants(&cb));
+    cb.ByteWidth=128; cb.BindFlags|=PS_D3D_BIND_VB;
+    assert(!PSInlineConstants(&cb));
+    cb.BindFlags=PS_D3D_BIND_CB; cb.Usage=PS_D3D_USAGE_STAGING;
+    assert(!PSInlineConstants(&cb));
+}
+
+int main(int argc, char **argv) {
+    check_wide_ui();
+    check_inline_constants();
+    assert(argc == 3);
+    size_t vs_len = 0, ps_len = 0;
+    uint8_t *vs_dxbc = read_file(argv[1], &vs_len);
+    uint8_t *ps_dxbc = read_file(argv[2], &ps_len);
+
+    static PSD3D11Runtime rt;
+    static MockBackend mb;
+    memset(&mb, 0, sizeof(mb));
+    PSD3D11Backend bk = {0};
+    bk.user = &mb;
+    bk.create_buffer = mk_create_buf;
+    bk.create_tex1d = mk_create_t1;
+    bk.create_tex2d = mk_create_t2;
+    bk.create_tex3d = mk_create_t3;
+    bk.create_view = mk_create_view;
+    bk.create_shader = mk_create_shader;
+    bk.destroy_object = mk_destroy;
+    bk.update_subresource = mk_update;
+    bk.map_resource = mk_map;
+    bk.clear_rtv = mk_clear_rtv;
+    bk.clear_dsv = mk_clear_dsv;
+    bk.draw = mk_draw;
+    bk.present = mk_present;
+    PSD3D11Init(&rt, &bk, 1280, 720);
+
+    // 1. DXGI Factory + bad GUID rejection + Adapter/Output/Mode enumeration
+    PSHandleId factory = 0, adapter = 0, output = 0;
+    uint8_t bad_iid[16] = {0};
+    assert(PSDxgiCreateFactory(&rt, bad_iid, &factory) == PS_E_NOINTERFACE);
+    assert(PSDxgiCreateFactory(&rt, PS_IID_IDXGIFactory, &factory) == PS_S_OK);
+    assert(PSDxgiEnumAdapters(&rt, factory, 1, &adapter) == PS_DXGI_ERR_NOT_FOUND);
+    assert(PSDxgiEnumAdapters(&rt, factory, 0, &adapter) == PS_S_OK);
+    assert(PSDxgiEnumOutputs(&rt, adapter, 0, &output) == PS_S_OK);
+    uint32_t mode_cnt = 0;
+    assert(PSDxgiGetDisplayModeList(&rt, output, PS_FMT_R8G8B8A8_UNORM, 0, &mode_cnt, NULL) == PS_S_OK);
+    assert(mode_cnt == 3);
+    PSDxgiModeDesc modes[3];
+    assert(PSDxgiGetDisplayModeList(&rt, output, PS_FMT_R8G8B8A8_UNORM, 0, &mode_cnt, modes) == PS_S_OK);
+    assert(modes[0].Width == 800 && modes[0].Height == 450);
+    assert(modes[1].Width == 1280 && modes[1].Height == 720);
+    rt.fixed_display = 1;
+    rt.display_width = 1311; rt.display_height = 603;
+    assert(PSDxgiGetDisplayModeList(&rt, output, PS_FMT_R8G8B8A8_UNORM, 0, &mode_cnt, NULL) == PS_S_OK);
+    assert(mode_cnt == 1);
+    assert(PSDxgiGetDisplayModeList(&rt, output, PS_FMT_R8G8B8A8_UNORM, 0, &mode_cnt, modes) == PS_S_OK);
+    assert(modes[0].Width == 1311 && modes[0].Height == 603 && modes[0].RefreshNum == 60);
+    rt.fixed_display = 0;
+    rt.display_width = 1280; rt.display_height = 720;
+    PSD3D11Release(&rt, output);
+
+    // 2. D3D11CreateDevice + QueryInterface(IDXGIDevice) -> GetAdapter (DS2 startup path)
+    uint32_t fl = 0;
+    PSHandleId dev = 0, ctx = 0, dxgi_dev = 0, dev_adapter = 0;
+    assert(PSD3D11CreateDevice(&rt, adapter, 0, &fl, &dev, &ctx) == PS_S_OK);
+    assert(fl == 0xb000u);
+    assert(PSD3D11QueryInterface(&rt, dev, PS_IID_IDXGIDevice, &dxgi_dev) == PS_S_OK);
+    assert(PSDxgiDeviceGetAdapter(&rt, dxgi_dev, &dev_adapter) == PS_S_OK);
+    assert(dev_adapter == adapter);
+    PSD3D11Release(&rt, dev_adapter);
+    PSD3D11Release(&rt, dxgi_dev);
+
+    // 3. Two-buffer 1280x720 RGBA8 swap chain (CSV rows 1-2)
+    PSDxgiSwapChainDesc scd = {0};
+    scd.Width = 1280; scd.Height = 720; scd.RefreshNum = 60; scd.RefreshDen = 1;
+    scd.Format = PS_FMT_R8G8B8A8_UNORM; scd.SampleCount = 1; scd.BufferCount = 2; scd.Windowed = 1;
+    PSHandleId sc = 0;
+    assert(PSDxgiCreateSwapChain(&rt, factory, dev, &scd, &sc) == PS_S_OK);
+    PSHandleId bb0 = 0, bb1 = 0, bb0_rtv = 0;
+    assert(PSDxgiSwapChainGetBuffer(&rt, sc, 0, PS_IID_ID3D11Texture2D, &bb0) == PS_S_OK);
+    assert(PSDxgiSwapChainGetBuffer(&rt, sc, 1, PS_IID_ID3D11Texture2D, &bb1) == PS_S_OK);
+    assert(bb0 != bb1);
+    assert(PSD3D11CreateRTV(&rt, dev, bb0, NULL, &bb0_rtv) == PS_S_OK);
+
+    // 4. CSV row 3: 1025x1x3 R32_FLOAT 1D array texture (gamma LUT)
+    PSD3D11Tex1DDesc t1d = { 1025, 1, 3, PS_FMT_R32_FLOAT, PS_D3D_USAGE_DEFAULT, PS_D3D_BIND_SRV, 0, 0 };
+    PSHandleId gamma_tex = 0, gamma_srv = 0;
+    assert(PSD3D11CreateTexture1D(&rt, dev, &t1d, NULL, &gamma_tex) == PS_S_OK);
+    assert(PSD3D11CreateSRV(&rt, dev, gamma_tex, NULL, &gamma_srv) == PS_S_OK);
+
+    // 5. CSV rows 4, 26, 27: three 1280x720 RGBA8 SRV+RTV targets
+    PSD3D11Tex2DDesc rt_desc = { 1280, 720, 1, 1, PS_FMT_R8G8B8A8_UNORM, 1, 0,
+                                 PS_D3D_USAGE_DEFAULT, PS_D3D_BIND_SRV | PS_D3D_BIND_RTV, 0, 0 };
+    PSHandleId rts[3] = {0}, rt_srvs[3] = {0}, rt_rtvs[3] = {0};
+    for (int i = 0; i < 3; ++i) {
+        assert(PSD3D11CreateTexture2D(&rt, dev, &rt_desc, NULL, &rts[i]) == PS_S_OK);
+        assert(PSD3D11CreateSRV(&rt, dev, rts[i], NULL, &rt_srvs[i]) == PS_S_OK);
+        assert(PSD3D11CreateRTV(&rt, dev, rts[i], NULL, &rt_rtvs[i]) == PS_S_OK);
+    }
+
+    // 6. CSV rows 5-23: ALL 19 DEFAULT constant buffers (including repeated sizes: 4x 192B, 3x 64B, 2x 160B, 2x 320B, 2x 1024B)
+    static const uint32_t cb_sizes[19] = {
+        192, 160, 192, 576, 320, 224, 1024, 512, 64, 80,
+        320, 192, 1344, 192, 1024, 384, 64, 64, 160
+    };
+    PSHandleId cbs[19] = {0};
+    for (int i = 0; i < 19; ++i) {
+        PSD3D11BufferDesc bd = { cb_sizes[i], PS_D3D_USAGE_DEFAULT, PS_D3D_BIND_CB, 0, 0, 0 };
+        assert(PSD3D11CreateBuffer(&rt, dev, &bd, NULL, &cbs[i]) == PS_S_OK);
+        // Write unique pattern to each CB via UpdateSubresource and verify independence!
+        uint8_t tmp[1344];
+        for (uint32_t k = 0; k < cb_sizes[i]; ++k) tmp[k] = (uint8_t)((i * 37u + k * 13u) & 0xffu);
+        assert(PSD3D11CtxUpdateSubresource(&rt, ctx, cbs[i], 0, NULL, tmp, 0, 0) == PS_S_OK);
+    }
+    // Verify all 19 buffers retained their exact independent contents (especially equal-sized buffers!)
+    for (int i = 0; i < 19; ++i) {
+        for (uint32_t k = 0; k < cb_sizes[i]; ++k) {
+            uint8_t expected = (uint8_t)((i * 37u + k * 13u) & 0xffu);
+            assert(mb.slots[cbs[i]].data[k] == expected);
+        }
+    }
+
+    // 7. CSV row 24: 2 MiB DYNAMIC VB+IB combined buffer
+    PSD3D11BufferDesc dyn_desc = { 2097152u, PS_D3D_USAGE_DYNAMIC, PS_D3D_BIND_VB | PS_D3D_BIND_IB,
+                                   PS_D3D_CPU_WRITE, 0, 0 };
+    PSHandleId dyn_buf = 0;
+    assert(PSD3D11CreateBuffer(&rt, dev, &dyn_desc, NULL, &dyn_buf) == PS_S_OK);
+    PSD3D11MappedSubresource mapped = {0};
+    assert(PSD3D11CtxMap(&rt, ctx, dyn_buf, 0, PS_D3D_MAP_WRITE_DISCARD, &mapped) == PS_S_OK);
+    assert(mapped.pData != NULL && mapped.RowPitch == 2097152u);
+    memset(mapped.pData, 0xA5, 256);
+    PSD3D11CtxUnmap(&rt, ctx, dyn_buf, 0);
+    assert(mb.slots[dyn_buf].data[0] == 0xA5 && mb.slots[dyn_buf].data[255] == 0xA5);
+
+    // 8. CSV row 25: 1280x720 R24G8_TYPELESS with BOTH DSV and SRV (separate storage vs view formats)
+    PSD3D11Tex2DDesc depth_desc = { 1280, 720, 1, 1, PS_FMT_R24G8_TYPELESS, 1, 0,
+                                    PS_D3D_USAGE_DEFAULT, PS_D3D_BIND_SRV | PS_D3D_BIND_DSV, 0, 0 };
+    PSHandleId depth_tex = 0, depth_dsv = 0, depth_srv = 0;
+    assert(PSD3D11CreateTexture2D(&rt, dev, &depth_desc, NULL, &depth_tex) == PS_S_OK);
+    assert(PSD3D11CreateDSV(&rt, dev, depth_tex, NULL, &depth_dsv) == PS_S_OK);
+    assert(PSD3D11CreateSRV(&rt, dev, depth_tex, NULL, &depth_srv) == PS_S_OK);
+    assert(PSD3D11GetObject(&rt, depth_dsv)->u.view.Format == PS_FMT_D24_UNORM_S8_UINT);
+    assert(PSD3D11GetObject(&rt, depth_srv)->u.view.Format == PS_FMT_R24_UNORM_X8_TYPELESS);
+
+    // 9. CSV rows 28-49: 11 pairs of 1x1 RGBA8 textures (IMMUTABLE 2D + DEFAULT 6-face CUBE)
+    uint32_t white = 0xffffffffu;
+    PSD3D11SubresourceData init1x1 = { &white, 4, 4 };
+    PSHandleId dummies[22] = {0}, dummy_srvs[22] = {0};
+    for (int p = 0; p < 11; ++p) {
+        PSD3D11Tex2DDesc d2 = { 1, 1, 1, 1, PS_FMT_R8G8B8A8_UNORM, 1, 0,
+                                PS_D3D_USAGE_IMMUTABLE, PS_D3D_BIND_SRV, 0, 0 };
+        PSD3D11Tex2DDesc dc = { 1, 1, 1, 6, PS_FMT_R8G8B8A8_UNORM, 1, 0,
+                                PS_D3D_USAGE_DEFAULT, PS_D3D_BIND_SRV, 0, PS_D3D_MISC_CUBE };
+        assert(PSD3D11CreateTexture2D(&rt, dev, &d2, &init1x1, &dummies[2*p]) == PS_S_OK);
+        assert(PSD3D11CreateSRV(&rt, dev, dummies[2*p], NULL, &dummy_srvs[2*p]) == PS_S_OK);
+        assert(PSD3D11CreateTexture2D(&rt, dev, &dc, NULL, &dummies[2*p+1]) == PS_S_OK);
+        assert(PSD3D11CreateSRV(&rt, dev, dummies[2*p+1], NULL, &dummy_srvs[2*p+1]) == PS_S_OK);
+    }
+
+    // Verify exact 49 pre-Present resource creations (20 buffers, 1 tex1d, 28 tex2d = 49!)
+    assert(rt.stats.buffers_created == 20);
+    assert(rt.stats.tex1d_created == 1);
+    assert(rt.stats.tex2d_created == 28);
+
+    // 10. Create real DXBC shaders (translated to MSL inside Create*Shader), bind state, clear, draw, 5x Present
+    PSHandleId vs = 0, ps = 0;
+    assert(PSD3D11CreateVertexShader(&rt, dev, vs_dxbc, vs_len, &vs) == PS_S_OK);
+    assert(PSD3D11CreatePixelShader(&rt, dev, ps_dxbc, ps_len, &ps) == PS_S_OK);
+    assert(mb.slots[vs].msl_ok && mb.slots[ps].msl_ok);
+
+    PSD3D11CtxOMSetRenderTargets(&rt, ctx, 1, &bb0_rtv, depth_dsv);
+    float clear_col[4] = { 0.1f, 0.2f, 0.3f, 1.0f };
+    PSD3D11CtxClearRTV(&rt, ctx, bb0_rtv, clear_col);
+    PSD3D11CtxClearDSV(&rt, ctx, depth_dsv, PS_D3D_CLEAR_DEPTH | PS_D3D_CLEAR_STENCIL, 1.0f, 0);
+    PSD3D11CtxVSSetShader(&rt, ctx, vs);
+    PSD3D11CtxPSSetShader(&rt, ctx, ps);
+    PSD3D11CtxVSSetConstantBuffers(&rt, ctx, 0, 14, cbs);
+    PSD3D11CtxPSSetConstantBuffers(&rt, ctx, 0, 14, cbs);
+    uint32_t stride = 32, offset = 0;
+    PSD3D11CtxIASetVertexBuffers(&rt, ctx, 0, 1, &dyn_buf, &stride, &offset);
+    PSD3D11CtxIASetIndexBuffer(&rt, ctx, dyn_buf, PS_FMT_R16_UINT, 1024);
+    PSD3D11CtxIASetPrimitiveTopology(&rt, ctx, 4);
+    PSD3D11CtxDrawIndexed(&rt, ctx, 36, 0, 0);
+    assert(mb.draws == 1 && mb.clears == 2);
+
+    for (int f = 0; f < 5; ++f) {
+        assert(PSDxgiSwapChainPresent(&rt, sc, 1, 0) == PS_S_OK);
+        assert(mb.last_present_bb == bb0);
+    }
+    assert(mb.presents == 5);
+
+    // 11. Observed DS2 resize: 1280x720 -> 800x450
+    // Must fail while bb0/bb1/bb0_rtv still hold references!
+    assert(PSDxgiSwapChainResizeBuffers(&rt, sc, 2, 800, 450, PS_FMT_R8G8B8A8_UNORM, 2) == PS_DXGI_ERR_INVALID_CALL);
+    PSD3D11CtxOMSetRenderTargets(&rt, ctx, 0, NULL, 0);
+    PSD3D11Release(&rt, bb0_rtv);
+    PSD3D11Release(&rt, bb0);
+    PSD3D11Release(&rt, bb1);
+    // Now resize must succeed!
+    assert(PSDxgiSwapChainResizeBuffers(&rt, sc, 2, 800, 450, PS_FMT_R8G8B8A8_UNORM, 2) == PS_S_OK);
+    assert(rt.stats.resizes == 1);
+    assert(PSDxgiSwapChainGetBuffer(&rt, sc, 0, PS_IID_ID3D11Texture2D, &bb0) == PS_S_OK);
+    assert(PSD3D11GetObject(&rt, bb0)->u.tex2d.Width == 800);
+    assert(PSD3D11GetObject(&rt, bb0)->u.tex2d.Height == 450);
+    assert(PSDxgiSwapChainPresent(&rt, sc, 1, 0) == PS_S_OK);
+    assert(mb.presents == 6);
+
+    check_formats(&rt, dev);
+    check_passes();
+    check_cube(&rt, dev, ctx);
+    // Overlapping reads must go away in both binding orders. A read-only
+    // depth aspect can coexist with a writable stencil aspect.
+    PSHandleId inputs[3] = {rt_srvs[0],rt_srvs[1],depth_srv};
+    PSD3D11CtxPSSetShaderResources(&rt,ctx,0,3,inputs);
+    PSD3D11CtxOMSetRenderTargets(&rt,ctx,1,rt_rtvs,depth_dsv);
+    PSD3D11CtxVSSetShaderResources(&rt,ctx,0,3,inputs);
+    assert(!rt.immediate.ps_srv[0] && !rt.immediate.vs_srv[0]);
+    assert(rt.immediate.ps_srv[1] == inputs[1] && rt.immediate.vs_srv[1] == inputs[1]);
+    assert(!rt.immediate.ps_srv[2] && !rt.immediate.vs_srv[2]);
+    PSD3D11ViewDesc ro = {PS_FMT_D24_UNORM_S8_UINT,4,0,0,0,1};
+    PSHandleId read_only;
+    assert(PSD3D11CreateDSV(&rt,dev,depth_tex,&ro,&read_only) == PS_S_OK);
+    PSD3D11CtxOMSetRenderTargets(&rt,ctx,0,NULL,read_only);
+    assert(!rt.immediate.ps_srv[2]); // never restore an implicitly unbound slot
+    PSD3D11CtxPSSetShaderResources(&rt,ctx,2,1,&depth_srv);
+    assert(rt.immediate.ps_srv[2] == depth_srv);
+    PSD3D11CtxOMSetRenderTargets(&rt,ctx,0,NULL,depth_dsv);
+    assert(!rt.immediate.ps_srv[2]);
+    PSD3D11Release(&rt,read_only);
+
+    // 12. Clean release of every single handle -> verify ZERO leaked objects and ZERO errors!
+    PSD3D11CtxClearState(&rt, ctx);
+    PSD3D11Release(&rt, bb0);
+    PSD3D11Release(&rt, vs);
+    PSD3D11Release(&rt, ps);
+    for (int i = 0; i < 22; ++i) { PSD3D11Release(&rt, dummy_srvs[i]); PSD3D11Release(&rt, dummies[i]); }
+    PSD3D11Release(&rt, depth_srv); PSD3D11Release(&rt, depth_dsv); PSD3D11Release(&rt, depth_tex);
+    PSD3D11Release(&rt, dyn_buf);
+    for (int i = 0; i < 19; ++i) PSD3D11Release(&rt, cbs[i]);
+    for (int i = 0; i < 3; ++i) { PSD3D11Release(&rt, rt_rtvs[i]); PSD3D11Release(&rt, rt_srvs[i]); PSD3D11Release(&rt, rts[i]); }
+    PSD3D11Release(&rt, gamma_srv); PSD3D11Release(&rt, gamma_tex);
+    PSD3D11Release(&rt, sc);
+    PSD3D11Release(&rt, ctx);
+    PSD3D11Release(&rt, dev);
+    PSD3D11Release(&rt, adapter);
+    PSD3D11Release(&rt, factory);
+
+    assert(rt.stats.live_objects == 0);
+    assert(rt.stats.errors == 0);
+    assert(rt.stats.total_created == rt.stats.total_released);
+    uint32_t created=rt.stats.total_created, released=rt.stats.total_released;
+    // Level loading can exhaust the old 4095 handles. Cross the boundary,
+    // drive the new table to capacity, then reuse a non-terminal slot.
+    PSD3D11Init(&rt, NULL, 1280, 720);
+    assert(PSD3D11CreateDevice(&rt, 0, 0, &fl, &dev, &ctx) == PS_S_OK);
+    PSHandleId timer;
+    assert(PSD3D11CreateQuery(&rt,dev,3,&timer) == PS_S_OK);
+    for (unsigned i=0;i<1197;++i) assert(PSD3D11CtxEndQuery(&rt,timer,0) == PS_S_OK);
+    assert(rt.stats.queries_ended == 1197 && rt.stats.occlusion_ended == 0);
+    PSD3D11Release(&rt,timer);
+    static PSHandleId queries[PS_D3D11_MAX_OBJECTS];
+    unsigned n=PS_D3D11_MAX_OBJECTS-1-rt.stats.live_objects;
+    for (unsigned i=0;i<n;++i)
+        assert(PSD3D11CreateQuery(&rt,dev,1,&queries[i]) == PS_S_OK);
+    assert(queries[n-1]>4095 && rt.stats.peak_objects==PS_D3D11_MAX_OBJECTS-1);
+    assert(PSD3D11CtxEndQuery(&rt,queries[0],0) == PS_S_OK && rt.stats.occlusion_ended == 1);
+    PSHandleId extra=123;
+    assert(PSD3D11CreateQuery(&rt,dev,1,&extra)==PS_E_OUTOFMEMORY && extra==0);
+    assert(rt.stats.allocation_failures==1 && rt.stats.errors==1);
+    assert(PSD3D11Release(&rt,queries[4096])==0);
+    assert(!PSD3D11AddRef(&rt,queries[4096]) && !PSD3D11Release(&rt,queries[4096]));
+    PSD3D11CtxUnmap(&rt,ctx,queries[4096],0);
+    assert(rt.stats.invalid_addrefs==1 && rt.stats.invalid_releases==1);
+    assert(rt.stats.invalid_unmaps==1 && rt.stats.errors==4);
+    assert(PSD3D11CreateQuery(&rt,dev,2,&extra)==PS_S_OK && extra==queries[4096]);
+    assert(PSD3D11GetObject(&rt,extra)->u.query.query_type==2);
+    for (unsigned i=0;i<n;++i) assert(!PSD3D11Release(&rt,queries[i]));
+    assert(!PSD3D11Release(&rt,ctx) && !PSD3D11Release(&rt,dev));
+    assert(!rt.stats.live_objects && rt.stats.total_created==rt.stats.total_released);
+    PSD3D11Shutdown(&rt);
+    assert(!rt.stats.live_objects);
+    free(vs_dxbc);
+    free(ps_dxbc);
+    printf("PASS: 49 pre-Present resources, 19 independent CBs, 1280x720->800x450 resize, %u/%u created/released, 0 leaks\n",
+           created, released);
+    return 0;
+}
+"""
+
+
+class D3D11RuntimeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.clang = find_clang()
+        cls.fxc = find_fxc()
+        if not cls.clang or not cls.fxc:
+            raise unittest.SkipTest("Clang or fxc.exe not found")
+        cls.td = tempfile.TemporaryDirectory()
+        cls.tmp = Path(cls.td.name)
+
+        # Stage inputs and run all 5 independent builds in parallel
+        hlsl = cls.tmp / "simple.hlsl"
+        hlsl.write_text(
+            "cbuffer C : register(b0) { float4 m[4]; };\n"
+            "float4 vs(float4 p : POSITION) : SV_Position { return p + m[0]; }\n"
+            "float4 ps(float4 p : SV_Position) : SV_Target0 { return m[0]; }\n",
+            encoding="ascii",
+        )
+        harness = cls.tmp / "harness.c"
+        harness.write_text(HARNESS_C, encoding="ascii")
+        cls.vs_bin = cls.tmp / "vs.dxbc"
+        cls.ps_bin = cls.tmp / "ps.dxbc"
+        cls.exe = cls.tmp / "d3d11_test.exe"
+        cls.rt_obj = cls.tmp / "d3d11_runtime_ios.o"
+        cls.mtl_obj = cls.tmp / "MetalD3D11_ios.o"
+
+        cmds = [
+            [str(cls.clang), "-target", "arm64-apple-ios18.0", "-ffreestanding",
+             "-Oz", "-Wall", "-Wextra", "-Werror", "-std=gnu11",
+             f"-I{GRAPHICS}", "-c", str(GRAPHICS / "d3d11_runtime.c"), "-o", str(cls.rt_obj)],
+            [str(cls.clang), "-target", "arm64-apple-ios18.0", "-ffreestanding",
+             "-fblocks", "-fobjc-arc", "-Oz", "-Wall", "-Wextra", "-Werror", "-std=gnu11",
+             f"-I{GRAPHICS}", f"-I{IOS}", "-c", str(IOS / "MetalD3D11.m"), "-o", str(cls.mtl_obj)],
+            [str(cls.fxc), "/nologo", "/WX", "/T", "vs_5_0", "/E", "vs", "/Fo", str(cls.vs_bin), str(hlsl)],
+            [str(cls.fxc), "/nologo", "/WX", "/T", "ps_5_0", "/E", "ps", "/Fo", str(cls.ps_bin), str(hlsl)],
+            [str(cls.clang), "-std=c11", "-O0", "-fuse-ld=lld", "-Wall", "-Wextra", "-Werror",
+             "-D_CRT_SECURE_NO_WARNINGS",
+             f"-I{GRAPHICS}", str(GRAPHICS / "dxbc_msl.c"), str(GRAPHICS / "d3d11_runtime.c"),
+             str(harness), "-o", str(cls.exe)],
+        ]
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            for r in pool.map(lambda c: subprocess.run(c, capture_output=True, text=True), cmds):
+                if r.returncode != 0:
+                    raise RuntimeError(f"Build step failed:\n{r.stdout}\n{r.stderr}")
+
+    @classmethod
+    def tearDownClass(cls):
+        if hasattr(cls, "td"):
+            cls.td.cleanup()
+
+    def test_arm64_ios_freestanding_builds(self):
+        self.assertGreater(self.rt_obj.stat().st_size, 1000)
+        self.assertGreater(self.mtl_obj.stat().st_size, 1000)
+
+    def test_scholar_49_resources_and_resize_replay(self):
+        # Confirm our test matches docs/data/scholar-9527516-first-present.csv row count & CB sizes
+        with CSV_PATH.open(encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual(len(rows), 49)
+        cb_widths = [int(r["Width"]) for r in rows if r["kind"] == "Buffer" and int(r["BindFlags"]) == 4]
+        self.assertEqual(
+            cb_widths,
+            [192, 160, 192, 576, 320, 224, 1024, 512, 64, 80, 320, 192, 1344, 192, 1024, 384, 64, 64, 160],
+        )
+
+        r = subprocess.run([str(self.exe), str(self.vs_bin), str(self.ps_bin)], check=True, capture_output=True, text=True)
+        self.assertIn("PASS:", r.stdout)
+        self.assertIn("0 leaks", r.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

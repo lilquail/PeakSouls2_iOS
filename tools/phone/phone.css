@@ -1,0 +1,61 @@
+:root {
+  color-scheme: dark;
+  --paper: #101419; --ink: #f5f2ea; --quiet: #adb7c1; --gold: #ffbe66;
+  --good: #72e0af; --line: #323941; --bad: #ff957e;
+  background: var(--paper); color: var(--ink);
+  font: 16px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body { margin: 0 }
+main { max-width: 500px; padding: calc(env(safe-area-inset-top) + 22px) 20px calc(env(safe-area-inset-bottom) + 24px); margin: auto }
+header, footer, #connection, .button, .switch, .picker { display: flex; align-items: center }
+header { gap: 9px; margin-bottom: 20px; letter-spacing: 1.5px; font-size: 15px }
+header svg { width: 30px }
+#connection { font-size: 13px; letter-spacing: 0; gap: 7px; color: var(--quiet); margin-left: auto }
+#connection::before { content: ""; height: 7px; width: 7px; background: currentColor; border-radius: 50% }
+#connection.online, #message.ok, #verified { color: var(--good) }
+#message.error, #connection.offline, #mismatch, #transferError { color: var(--bad) }
+.landscape { position: relative; overflow: hidden; border-radius: 14px; background: #18222e; isolation: isolate }
+.landscape svg { position: absolute; width: 100%; height: 100%; z-index: -1 }
+.caption { padding: 23px 18px; text-shadow: 0 1px 5px #10141999 }
+.mono, footer, pre { font-family: ui-monospace, "SF Mono", Consolas, monospace }
+.mono { color: var(--gold); letter-spacing: 1px; font-size: 12px; font-weight: 650 }
+h1 { font-size: clamp(24px, 6.7vw, 29px); line-height: 1.1; letter-spacing: -.8px; margin: 9px 0 6px }
+#version { font-size: 14px; color: #d3dae2; min-height: 20px; font-variant-numeric: tabular-nums }
+#actions { display: grid; gap: 9px; margin-top: 14px }
+#download { padding: 10px; text-align: center; color: var(--quiet); font-size: 14px; text-decoration: underline }
+#buildNote:empty { display: none }
+#prepare:disabled { opacity: .7; cursor: wait }
+button, a, .picker { font: inherit; border: 0; cursor: pointer; color: inherit; text-decoration: none; touch-action: manipulation }
+.button, .picker { justify-content: center; gap: 9px; border-radius: 11px; height: 49px; font-weight: 620; width: 100% }
+.button:active, .picker:active { opacity: .8 }
+.button svg, .picker svg { width: 19px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linejoin: round; stroke-linecap: round }
+.primary { background: var(--gold); color: #181610 }
+#install svg:last-child { width: 17px }
+.secondary { background: #252c35 }
+p, details { color: var(--quiet); font-size: 14px; margin: 12px 0; line-height: 1.5 }
+#build { border-bottom: 1px solid var(--line); padding-bottom: 7px }
+h2 { font-size: 22px; margin: 20px 0 14px; letter-spacing: -.5px }
+.switch { gap: 3px; padding: 4px; background: #1c2229; border-radius: 11px }
+.switch button { flex: 1; background: transparent; color: var(--quiet); padding: 9px 0; border-radius: 8px; font-weight: 550; font-size: 15px }
+.switch button[aria-pressed=true] { background: #35404d; color: white; box-shadow: 0 1px 4px #0003 }
+b { color: #d4dbe3; font-weight: 600 }
+textarea, .picker, pre { background: #161c23; border: 1px solid #3e4a57; border-radius: 10px; padding: 13px; width: 100% }
+textarea { display: block; min-height: 110px; font: inherit; resize: vertical; color: var(--ink) }
+textarea::placeholder { color: #8b97a4 }
+:focus-visible, .picker:focus-within { outline: 2px solid var(--gold); outline-offset: 2px }
+.picker { position: relative; border-style: dashed; height: 67px; color: var(--gold) }
+input[type=file] { position: absolute; inset: 0; opacity: 0; width: 100%; cursor: pointer }
+summary { cursor: pointer }
+pre { font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 230px; overflow: auto }
+.send { background: var(--good); color: #10211b; margin-top: 13px }
+.send:disabled { background: #252c35; color: #96a4b4; cursor: default }
+#message:empty { display: none }
+footer { color: #93a2b1; justify-content: space-between; font-size: 12px; border-top: 1px solid var(--line); margin-top: 23px; padding-top: 15px }
+@media (min-width: 600px) {
+  main { padding-top: 42px }
+}
+@media (max-width: 350px) {
+  #install svg:last-child { display: none }
+}

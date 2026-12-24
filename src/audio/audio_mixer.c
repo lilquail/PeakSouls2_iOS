@@ -1,0 +1,948 @@
+#include "audio_mixer.h"
+#include "audio_decode.h"
+
+#include <math.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <pthread.h>
+#include <sys/time.h>
+#include <time.h>
+#endif
+
+enum {
+    PS_AUDIO_CATS = 32,
+    PS_VOICE_SRC_CAP = 512,     // per-voice resampling staging frames
+    PS_RING_FRAMES = 16384,     // power-of-two per-stream SPSC ring (~341 ms @ 48 kHz)
+    PS_RING_MASK = PS_RING_FRAMES - 1,
+    PS_RING_PREFILL = 4096,     // synchronous prefill on ps_audio_play() (~85 ms)
+    PS_RING_HIGH_WATER = 12288, // feeder fills active streams up to ~256 ms
+    PS_RING_LOW_WATER = 8192,   // mixer flags feeder when buffered frames drop below half
+    PS_MAX_STREAMS = 128,       // active + pending-reap streams
+};
+
+typedef struct MixStream {
+    // Producer-owned (feeder thread, or caller before publish / after reap):
+    PsAudioDecoder *dec;
+    uint32_t src_ch;
+    uint32_t loop_start;
+    uint32_t loop_end;
+    int has_loop_points;
+    int looping;
+    uint32_t dec_total_fed;
+
+    // Lock-free SPSC ring between producer (feeder) and consumer (ps_audio_mix):
+    _Atomic uint32_t wr_idx;
+    _Atomic uint32_t rd_idx;
+    _Atomic int dec_eof;
+    _Atomic int retired; // set under mix_lock when consumer will no longer touch this stream
+    float ring[PS_RING_FRAMES * 2];
+} MixStream;
+
+typedef struct {
+    _Atomic uint32_t handle; // 0 = free (published with release after setup)
+    MixStream *stream;
+    uint32_t src_rate;
+    uint32_t src_ch;
+    uint32_t total_samples;
+    uint32_t loop_start;
+    uint32_t loop_end;
+    int has_loop_points;
+    int looping;
+
+    float volume;
+    float pitch;
+    int muted;
+    int paused;
+    int is_3d;
+    float min_dist;
+    float max_dist;
+    float pos[3];
+    uint8_t category;
+
+    // Resampling state (consumer-owned under mix_lock)
+    float src_buf[PS_VOICE_SRC_CAP * 2];
+    uint32_t src_avail;    // valid frames in src_buf[0..src_avail)
+    double src_pos;        // fractional frame index inside src_buf
+    uint64_t played_frames;// monotonic consumer frame counter for position_ms
+    float prev_gain_l;
+    float prev_gain_r;
+    uint64_t start_seq;
+    _Atomic int eof;
+} MixVoice;
+
+static MixVoice g_voices[PS_AUDIO_MAX_VOICES];
+static uint32_t g_gen = 1;
+static uint64_t g_start_seq = 1;
+
+static float g_master_vol = 1.0f;
+static float g_cat_vol[PS_AUDIO_CATS];
+static uint8_t g_cat_mute[PS_AUDIO_CATS];
+static uint8_t g_cat_pause[PS_AUDIO_CATS];
+
+static float g_lis_pos[3] = {0.0f, 0.0f, 0.0f};
+static float g_lis_fwd[3] = {0.0f, 0.0f, 1.0f};
+static float g_lis_up[3]  = {0.0f, 1.0f, 0.0f};
+
+static atomic_int g_output_paused = 0;
+static atomic_int g_realtime_mode = 0;
+static atomic_int g_feed_needed = 0;
+static atomic_uint g_active_count = 0;
+static atomic_ullong g_mixed_frames = 0;
+
+// Feeder thread state (disjoint from mix_lock so decoding never blocks ps_audio_mix).
+static MixStream *g_streams[PS_MAX_STREAMS];
+static int g_stream_count = 0;
+static atomic_int g_feeder_stop = 0;
+static int g_feeder_started = 0;
+
+#ifdef _WIN32
+static CRITICAL_SECTION g_mix_cs;
+static CRITICAL_SECTION g_feed_cs;
+static HANDLE g_feed_ev = NULL;
+static HANDLE g_feeder_thread = NULL;
+static INIT_ONCE g_init_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK win_init_cb(PINIT_ONCE o, PVOID p, PVOID *ctx) {
+    (void)o; (void)p; (void)ctx;
+    InitializeCriticalSection(&g_mix_cs);
+    InitializeCriticalSection(&g_feed_cs);
+    g_feed_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    for (int i = 0; i < PS_AUDIO_CATS; ++i) g_cat_vol[i] = 1.0f;
+    return TRUE;
+}
+static void mix_ensure_init(void) {
+    InitOnceExecuteOnce(&g_init_once, win_init_cb, NULL, NULL);
+}
+static void mix_lock(void) { mix_ensure_init(); EnterCriticalSection(&g_mix_cs); }
+static void mix_unlock(void) { LeaveCriticalSection(&g_mix_cs); }
+static void feed_lock(void) { mix_ensure_init(); EnterCriticalSection(&g_feed_cs); }
+static void feed_unlock(void) { LeaveCriticalSection(&g_feed_cs); }
+static void feed_signal_nonrt(void) { if (g_feed_ev) SetEvent(g_feed_ev); }
+#else
+static pthread_mutex_t g_mix_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_feed_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_feed_cv = PTHREAD_COND_INITIALIZER;
+static pthread_t g_feeder_thread;
+static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
+
+static void posix_init_cb(void) {
+    for (int i = 0; i < PS_AUDIO_CATS; ++i) g_cat_vol[i] = 1.0f;
+}
+static void mix_ensure_init(void) {
+    pthread_once(&g_init_once, posix_init_cb);
+}
+static void mix_lock(void) { mix_ensure_init(); pthread_mutex_lock(&g_mix_mu); }
+static void mix_unlock(void) { pthread_mutex_unlock(&g_mix_mu); }
+static void feed_lock(void) { mix_ensure_init(); pthread_mutex_lock(&g_feed_mu); }
+static void feed_unlock(void) { pthread_mutex_unlock(&g_feed_mu); }
+static void feed_signal_nonrt(void) {
+    pthread_mutex_lock(&g_feed_mu);
+    pthread_cond_signal(&g_feed_cv);
+    pthread_mutex_unlock(&g_feed_mu);
+}
+#endif
+
+static void stream_destroy(MixStream *s) {
+    if (!s) return;
+    if (s->dec) ps_dec_close(s->dec);
+    free(s);
+}
+
+// Refill up to `max_frames` decoded source frames into stream's SPSC ring.
+// Called ONLY by the producer (caller during prefill, feeder thread in realtime mode,
+// or synchronous fallback when realtime mode is off). Never holds mix_lock.
+static uint32_t stream_refill_producer(MixStream *s, uint32_t max_frames) {
+    if (!s || !s->dec || atomic_load_explicit(&s->dec_eof, memory_order_relaxed)) return 0;
+
+    uint32_t ch = s->src_ch;
+    uint32_t wr = atomic_load_explicit(&s->wr_idx, memory_order_relaxed);
+    uint32_t rd = atomic_load_explicit(&s->rd_idx, memory_order_acquire);
+    uint32_t used = wr - rd;
+    if (used >= PS_RING_FRAMES) return 0;
+
+    uint32_t space = PS_RING_FRAMES - used;
+    if (space > max_frames) space = max_frames;
+
+    float tmp[512 * 2];
+    uint32_t produced = 0;
+    while (produced < space) {
+        uint32_t want = space - produced;
+        if (want > 512) want = 512;
+
+        if (s->looping && s->has_loop_points && s->loop_end > s->loop_start) {
+            if (s->dec_total_fed >= s->loop_end) {
+                if (!ps_dec_seek(s->dec, s->loop_start)) {
+                    atomic_store_explicit(&s->dec_eof, 1, memory_order_release);
+                    break;
+                }
+                s->dec_total_fed = s->loop_start;
+            }
+            uint32_t until_loop = s->loop_end - s->dec_total_fed;
+            if (want > until_loop) want = until_loop;
+        }
+
+        uint32_t got = ps_dec_read(s->dec, tmp, want);
+        if (got == 0) {
+            if (s->looping) {
+                uint32_t target = (s->has_loop_points && s->loop_end > s->loop_start) ? s->loop_start : 0;
+                if (!ps_dec_seek(s->dec, target)) {
+                    atomic_store_explicit(&s->dec_eof, 1, memory_order_release);
+                    break;
+                }
+                s->dec_total_fed = target;
+                got = ps_dec_read(s->dec, tmp, want);
+                if (got == 0) {
+                    atomic_store_explicit(&s->dec_eof, 1, memory_order_release);
+                    break;
+                }
+            } else {
+                atomic_store_explicit(&s->dec_eof, 1, memory_order_release);
+                break;
+            }
+        }
+
+        uint32_t pos = wr & PS_RING_MASK;
+        uint32_t first = PS_RING_FRAMES - pos;
+        if (first > got) first = got;
+        memcpy(s->ring + (size_t)pos * ch, tmp, (size_t)first * ch * sizeof(float));
+        if (got > first) {
+            memcpy(s->ring, tmp + (size_t)first * ch, (size_t)(got - first) * ch * sizeof(float));
+        }
+
+        wr += got;
+        s->dec_total_fed += got;
+        produced += got;
+        atomic_store_explicit(&s->wr_idx, wr, memory_order_release);
+    }
+    return produced;
+}
+
+static void feeder_pump_once(void) {
+    atomic_store_explicit(&g_feed_needed, 0, memory_order_relaxed);
+    MixStream *to_free[PS_MAX_STREAMS];
+    int free_n = 0;
+
+    feed_lock();
+    int w = 0;
+    for (int i = 0; i < g_stream_count; ++i) {
+        MixStream *s = g_streams[i];
+        if (!s) continue;
+        if (atomic_load_explicit(&s->retired, memory_order_acquire)) {
+            to_free[free_n++] = s;
+            continue;
+        }
+        g_streams[w++] = s;
+        if (!atomic_load_explicit(&s->dec_eof, memory_order_relaxed)) {
+            uint32_t wr = atomic_load_explicit(&s->wr_idx, memory_order_relaxed);
+            uint32_t rd = atomic_load_explicit(&s->rd_idx, memory_order_acquire);
+            uint32_t used = wr - rd;
+            if (used < PS_RING_HIGH_WATER) {
+                stream_refill_producer(s, PS_RING_HIGH_WATER - used);
+            }
+        }
+    }
+    g_stream_count = w;
+    feed_unlock();
+
+    for (int i = 0; i < free_n; ++i) stream_destroy(to_free[i]);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI feeder_thread_fn(LPVOID arg) {
+    (void)arg;
+    while (!atomic_load_explicit(&g_feeder_stop, memory_order_acquire)) {
+        feeder_pump_once();
+        if (!atomic_load_explicit(&g_feed_needed, memory_order_acquire)) {
+            WaitForSingleObject(g_feed_ev, 5);
+        }
+    }
+    feeder_pump_once();
+    return 0;
+}
+#else
+static void *feeder_thread_fn(void *arg) {
+    (void)arg;
+    while (!atomic_load_explicit(&g_feeder_stop, memory_order_acquire)) {
+        feeder_pump_once();
+        if (!atomic_load_explicit(&g_feed_needed, memory_order_acquire)) {
+            pthread_mutex_lock(&g_feed_mu);
+            if (!atomic_load_explicit(&g_feeder_stop, memory_order_acquire) &&
+                !atomic_load_explicit(&g_feed_needed, memory_order_acquire)) {
+#ifdef __APPLE__
+                struct timespec rel = {0, 5000000L}; // 5 ms relative (immune to wall-clock jumps)
+                pthread_cond_timedwait_relative_np(&g_feed_cv, &g_feed_mu, &rel);
+#else
+                struct timeval tv;
+                gettimeofday(&tv, NULL);
+                struct timespec ts;
+                ts.tv_sec = tv.tv_sec;
+                ts.tv_nsec = (long)tv.tv_usec * 1000L + 5000000L;
+                if (ts.tv_nsec >= 1000000000L) {
+                    ts.tv_sec += 1;
+                    ts.tv_nsec -= 1000000000L;
+                }
+                pthread_cond_timedwait(&g_feed_cv, &g_feed_mu, &ts);
+#endif
+            }
+            pthread_mutex_unlock(&g_feed_mu);
+        }
+    }
+    feeder_pump_once();
+    return NULL;
+}
+#endif
+
+static void feeder_ensure_started(void) {
+    feed_lock();
+    if (!g_feeder_started) {
+        atomic_store_explicit(&g_feeder_stop, 0, memory_order_release);
+#ifdef _WIN32
+        g_feeder_thread = CreateThread(NULL, 0, feeder_thread_fn, NULL, 0, NULL);
+        if (g_feeder_thread) g_feeder_started = 1;
+#else
+        if (pthread_create(&g_feeder_thread, NULL, feeder_thread_fn, NULL) == 0) {
+            g_feeder_started = 1;
+        }
+#endif
+    }
+    feed_unlock();
+}
+
+static void feeder_stop_and_join(void) {
+    int was_started = 0;
+#ifdef _WIN32
+    HANDLE th = NULL;
+    feed_lock();
+    was_started = g_feeder_started;
+    g_feeder_started = 0;
+    th = g_feeder_thread;
+    g_feeder_thread = NULL;
+    atomic_store_explicit(&g_feeder_stop, 1, memory_order_release);
+    feed_unlock();
+    if (was_started && th) {
+        feed_signal_nonrt();
+        WaitForSingleObject(th, 2000);
+        CloseHandle(th);
+    }
+#else
+    pthread_t th;
+    feed_lock();
+    was_started = g_feeder_started;
+    g_feeder_started = 0;
+    th = g_feeder_thread;
+    atomic_store_explicit(&g_feeder_stop, 1, memory_order_release);
+    pthread_cond_signal(&g_feed_cv);
+    feed_unlock();
+    if (was_started) {
+        pthread_join(th, NULL);
+    }
+#endif
+    // Reap any remaining retired streams synchronously now that the feeder has stopped.
+    feeder_pump_once();
+}
+
+static int feeder_register_stream(MixStream *s) {
+    int ok = 0;
+    feed_lock();
+    // Opportunistically compact retired slots if full.
+    if (g_stream_count >= PS_MAX_STREAMS && !g_feeder_started) {
+        int w = 0;
+        for (int i = 0; i < g_stream_count; ++i) {
+            if (g_streams[i] && atomic_load_explicit(&g_streams[i]->retired, memory_order_acquire)) {
+                stream_destroy(g_streams[i]);
+            } else if (g_streams[i]) {
+                g_streams[w++] = g_streams[i];
+            }
+        }
+        g_stream_count = w;
+    }
+    if (g_stream_count < PS_MAX_STREAMS) {
+        g_streams[g_stream_count++] = s;
+        ok = 1;
+    }
+    feed_unlock();
+    if (ok) feed_signal_nonrt();
+    return ok;
+}
+
+static MixVoice *find_voice_locked(uint32_t handle) {
+    if (!handle) return NULL;
+    uint32_t slot = handle & 0xFFu;
+    if (slot >= PS_AUDIO_MAX_VOICES) return NULL;
+    return atomic_load_explicit(&g_voices[slot].handle, memory_order_relaxed) == handle ? &g_voices[slot] : NULL;
+}
+
+static void recalc_active_locked(void) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < PS_AUDIO_MAX_VOICES; ++i) {
+        if (atomic_load_explicit(&g_voices[i].handle, memory_order_relaxed) &&
+            !atomic_load_explicit(&g_voices[i].eof, memory_order_relaxed)) {
+            ++n;
+        }
+    }
+    atomic_store_explicit(&g_active_count, n, memory_order_relaxed);
+}
+
+static float clampf(float x, float lo, float hi) {
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+
+static float soft_limit(float x) {
+    float a = fabsf(x);
+    if (a <= 0.90f) return x;
+    float excess = a - 0.90f;
+    float y = 0.90f + 0.10f * tanhf(excess * 10.0f);
+    return x < 0.0f ? -y : y;
+}
+
+static void compute_voice_gains(const MixVoice *v, float *out_l, float *out_r) {
+    uint8_t cat = v->category < PS_AUDIO_CATS ? v->category : 0;
+    if (v->muted || v->paused || g_cat_mute[cat] || g_cat_pause[cat]) {
+        *out_l = 0.0f;
+        *out_r = 0.0f;
+        return;
+    }
+    float gain = v->volume * g_cat_vol[cat] * g_master_vol;
+    if (gain <= 0.00001f) {
+        *out_l = 0.0f;
+        *out_r = 0.0f;
+        return;
+    }
+
+    if (!v->is_3d) {
+        *out_l = gain;
+        *out_r = gain;
+        return;
+    }
+
+    float dx = v->pos[0] - g_lis_pos[0];
+    float dy = v->pos[1] - g_lis_pos[1];
+    float dz = v->pos[2] - g_lis_pos[2];
+    float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+
+    float min_d = v->min_dist > 0.01f ? v->min_dist : 1.0f;
+    float max_d = v->max_dist > min_d ? v->max_dist : 10000.0f;
+    float atten = 1.0f;
+    if (dist > min_d) {
+        float clamped = dist < max_d ? dist : max_d;
+        atten = min_d / clamped;
+        if (dist > max_d) atten *= clampf(1.0f - (dist - max_d) / (max_d * 0.25f + 1.0f), 0.0f, 1.0f);
+    }
+
+    // FMOD left-handed basis: right = normalize(cross(up, forward))
+    float rx = g_lis_up[1] * g_lis_fwd[2] - g_lis_up[2] * g_lis_fwd[1];
+    float ry = g_lis_up[2] * g_lis_fwd[0] - g_lis_up[0] * g_lis_fwd[2];
+    float rz = g_lis_up[0] * g_lis_fwd[1] - g_lis_up[1] * g_lis_fwd[0];
+    float rlen = sqrtf(rx * rx + ry * ry + rz * rz);
+
+    float pan = 0.0f;
+    if (dist > 0.001f && rlen > 0.001f) {
+        pan = (dx * rx + dy * ry + dz * rz) / (dist * rlen);
+        pan = clampf(pan, -1.0f, 1.0f);
+    }
+
+    float angle = (pan + 1.0f) * 0.78539816339f; // [0 .. pi/2]
+    float g = gain * atten;
+    *out_l = g * cosf(angle);
+    *out_r = g * sinf(angle);
+}
+
+// Pull pre-decoded PCM from the voice's lock-free SPSC ring into src_buf.
+// In realtime mode: ZERO I/O, ZERO decoder calls, ZERO allocations.
+static uint32_t voice_refill_src(MixVoice *v, int realtime) {
+    MixStream *s = v->stream;
+    if (!s) return 0;
+
+    uint32_t ch = v->src_ch;
+    uint32_t drop = (uint32_t)v->src_pos;
+    if (drop > 0) {
+        uint32_t consumed = drop >= v->src_avail ? v->src_avail : drop;
+        v->played_frames += consumed;
+        if (v->looping && v->has_loop_points && v->loop_end > v->loop_start) {
+            if (v->played_frames >= v->loop_end) {
+                uint64_t span = (uint64_t)(v->loop_end - v->loop_start);
+                v->played_frames = v->loop_start + ((v->played_frames - v->loop_start) % span);
+            }
+        } else if (v->looping && v->total_samples > 0 && v->played_frames >= v->total_samples) {
+            v->played_frames %= v->total_samples;
+        }
+        if (drop >= v->src_avail) {
+            v->src_pos -= (double)v->src_avail;
+            v->src_avail = 0;
+        } else {
+            uint32_t rem = v->src_avail - drop;
+            memmove(v->src_buf, v->src_buf + (size_t)drop * ch, (size_t)rem * ch * sizeof(float));
+            v->src_avail = rem;
+            v->src_pos -= (double)drop;
+        }
+    }
+
+    uint32_t space = PS_VOICE_SRC_CAP - v->src_avail;
+    if (space == 0) return v->src_avail;
+
+    uint32_t wr = atomic_load_explicit(&s->wr_idx, memory_order_acquire);
+    uint32_t rd = atomic_load_explicit(&s->rd_idx, memory_order_relaxed);
+    uint32_t avail = wr - rd;
+
+    if (!realtime && avail < space && !atomic_load_explicit(&s->dec_eof, memory_order_acquire)) {
+        // Offline / unit-test mode: refill synchronously on demand.
+        stream_refill_producer(s, PS_RING_PREFILL);
+        wr = atomic_load_explicit(&s->wr_idx, memory_order_acquire);
+        avail = wr - rd;
+    }
+
+    uint32_t take = avail < space ? avail : space;
+    if (take > 0) {
+        uint32_t pos = rd & PS_RING_MASK;
+        uint32_t first = PS_RING_FRAMES - pos;
+        if (first > take) first = take;
+        memcpy(v->src_buf + (size_t)v->src_avail * ch, s->ring + (size_t)pos * ch, (size_t)first * ch * sizeof(float));
+        if (take > first) {
+            memcpy(v->src_buf + (size_t)(v->src_avail + first) * ch, s->ring, (size_t)(take - first) * ch * sizeof(float));
+        }
+        rd += take;
+        v->src_avail += take;
+        atomic_store_explicit(&s->rd_idx, rd, memory_order_release);
+        avail -= take;
+    }
+
+    if (realtime && avail < PS_RING_LOW_WATER && !atomic_load_explicit(&s->dec_eof, memory_order_acquire)) {
+        atomic_store_explicit(&g_feed_needed, 1, memory_order_release);
+    }
+
+    if (v->src_avail == 0 && avail == 0 && atomic_load_explicit(&s->dec_eof, memory_order_acquire)) {
+        atomic_store_explicit(&v->eof, 1, memory_order_release);
+    }
+    return v->src_avail;
+}
+
+void ps_audio_init(void) {
+    mix_ensure_init();
+}
+
+void ps_audio_set_realtime(int enabled) {
+    mix_ensure_init();
+    atomic_store_explicit(&g_realtime_mode, enabled != 0, memory_order_release);
+    if (enabled) {
+        feeder_ensure_started();
+    } else {
+        feeder_stop_and_join();
+    }
+}
+
+void ps_audio_shutdown(void) {
+    ps_audio_stop_all();
+    atomic_store_explicit(&g_realtime_mode, 0, memory_order_release);
+    feeder_stop_and_join();
+}
+
+uint32_t ps_audio_play(Fsb5Bank *bank, uint32_t sample_index, const PsAudioPlayParams *params) {
+    if (!bank) return 0;
+    mix_ensure_init();
+
+    // Open decoder and prefill SPSC ring completely outside mix_lock so the
+    // real-time audio callback never stalls on file opens, Vorbis setup, or I/O.
+    PsAudioDecoder *dec = ps_dec_open(bank, sample_index);
+    if (!dec) return 0;
+
+    uint32_t ls = 0, le = 0;
+    int has_loop = ps_dec_has_loop(dec, &ls, &le);
+    const Fsb5Sample *samp_info = fsb5_get_sample(bank, sample_index);
+    uint32_t total_samples = samp_info ? samp_info->num_samples : 0;
+    int looping = params ? (params->looping != 0) : has_loop;
+
+    MixStream *stream = (MixStream *)calloc(1, sizeof(MixStream));
+    if (!stream) {
+        ps_dec_close(dec);
+        return 0;
+    }
+    stream->dec = dec;
+    stream->src_ch = ps_dec_channels(dec);
+    stream->loop_start = ls;
+    stream->loop_end = le;
+    stream->has_loop_points = has_loop;
+    stream->looping = looping;
+
+    // Synchronously prefill ~85 ms so playback begins immediately with zero glitch.
+    stream_refill_producer(stream, PS_RING_PREFILL);
+
+    int realtime = atomic_load_explicit(&g_realtime_mode, memory_order_acquire);
+    if (realtime) {
+        feeder_ensure_started();
+        if (!feeder_register_stream(stream)) {
+            stream_destroy(stream);
+            return 0;
+        }
+    }
+
+    MixStream *evicted = NULL;
+    uint32_t handle = 0;
+
+    mix_lock();
+    int slot = -1;
+    // 1) Prefer an empty or already-EOF slot.
+    for (int i = 0; i < PS_AUDIO_MAX_VOICES; ++i) {
+        if (!atomic_load_explicit(&g_voices[i].handle, memory_order_relaxed) ||
+            atomic_load_explicit(&g_voices[i].eof, memory_order_relaxed)) {
+            slot = i;
+            break;
+        }
+    }
+    // 2) Otherwise steal the oldest non-looping voice.
+    if (slot < 0) {
+        uint64_t best_seq = ~0ULL;
+        for (int i = 0; i < PS_AUDIO_MAX_VOICES; ++i) {
+            if (!g_voices[i].looping && g_voices[i].start_seq < best_seq) {
+                best_seq = g_voices[i].start_seq;
+                slot = i;
+            }
+        }
+    }
+    // 3) Last resort: steal oldest slot 0..N.
+    if (slot < 0) {
+        uint64_t best_seq = ~0ULL;
+        for (int i = 0; i < PS_AUDIO_MAX_VOICES; ++i) {
+            if (g_voices[i].start_seq < best_seq) {
+                best_seq = g_voices[i].start_seq;
+                slot = i;
+            }
+        }
+    }
+
+    if (slot >= 0) {
+        evicted = g_voices[slot].stream;
+        uint32_t gen = g_gen++;
+        if (gen == 0 || gen > 0x00FFFFFFu) { gen = 1; g_gen = 2; }
+        handle = (gen << 8) | (uint32_t)slot;
+
+        MixVoice *v = &g_voices[slot];
+        atomic_store_explicit(&v->handle, 0, memory_order_release);
+        memset(v, 0, sizeof(*v));
+        v->stream = stream;
+        v->src_rate = ps_dec_sample_rate(dec);
+        v->src_ch = stream->src_ch;
+        v->total_samples = total_samples;
+        v->loop_start = ls;
+        v->loop_end = le;
+        v->has_loop_points = has_loop;
+        v->looping = looping;
+        v->volume = params && params->volume >= 0.0f ? params->volume : 1.0f;
+        v->pitch = params && params->pitch > 0.01f ? clampf(params->pitch, 0.125f, 4.0f) : 1.0f;
+        v->is_3d = params ? params->is_3d : 0;
+        v->min_dist = (params && params->min_dist > 0.0f) ? params->min_dist : 1.0f;
+        v->max_dist = (params && params->max_dist > 0.0f) ? params->max_dist : 10000.0f;
+        if (params) memcpy(v->pos, params->pos, sizeof(v->pos));
+        v->category = (params && params->category < PS_AUDIO_CATS) ? params->category : 0;
+        v->start_seq = g_start_seq++;
+        compute_voice_gains(v, &v->prev_gain_l, &v->prev_gain_r);
+        atomic_store_explicit(&v->eof, 0, memory_order_relaxed);
+        // Release-publish handle LAST so lock-free readers observe initialized eof == 0.
+        atomic_store_explicit(&v->handle, handle, memory_order_release);
+        recalc_active_locked();
+        stream = NULL; // ownership transferred
+    }
+    mix_unlock();
+
+    if (evicted) {
+        if (realtime) {
+            atomic_store_explicit(&evicted->retired, 1, memory_order_release);
+            feed_signal_nonrt();
+        } else {
+            stream_destroy(evicted);
+        }
+    }
+    if (stream) {
+        if (realtime) {
+            atomic_store_explicit(&stream->retired, 1, memory_order_release);
+            feed_signal_nonrt();
+        } else {
+            stream_destroy(stream);
+        }
+    }
+    return handle;
+}
+
+void ps_audio_stop(uint32_t handle) {
+    if (!handle) return;
+    MixStream *to_retire = NULL;
+    mix_lock();
+    MixVoice *v = find_voice_locked(handle);
+    if (v) {
+        to_retire = v->stream;
+        atomic_store_explicit(&v->handle, 0, memory_order_release);
+        memset(v, 0, sizeof(*v));
+        recalc_active_locked();
+    }
+    mix_unlock();
+
+    if (to_retire) {
+        if (atomic_load_explicit(&g_realtime_mode, memory_order_acquire)) {
+            atomic_store_explicit(&to_retire->retired, 1, memory_order_release);
+            feed_signal_nonrt();
+        } else {
+            stream_destroy(to_retire);
+        }
+    }
+}
+
+void ps_audio_stop_all(void) {
+    MixStream *to_retire[PS_AUDIO_MAX_VOICES];
+    int n = 0;
+    mix_lock();
+    for (int i = 0; i < PS_AUDIO_MAX_VOICES; ++i) {
+        if (g_voices[i].stream) to_retire[n++] = g_voices[i].stream;
+        atomic_store_explicit(&g_voices[i].handle, 0, memory_order_release);
+        memset(&g_voices[i], 0, sizeof(g_voices[i]));
+    }
+    atomic_store_explicit(&g_active_count, 0, memory_order_relaxed);
+    mix_unlock();
+
+    int realtime = atomic_load_explicit(&g_realtime_mode, memory_order_acquire);
+    for (int i = 0; i < n; ++i) {
+        if (realtime) {
+            atomic_store_explicit(&to_retire[i]->retired, 1, memory_order_release);
+        } else {
+            stream_destroy(to_retire[i]);
+        }
+    }
+    if (realtime && n > 0) feed_signal_nonrt();
+}
+
+void ps_audio_voice_set_paused(uint32_t handle, int paused) {
+    mix_lock();
+    MixVoice *v = find_voice_locked(handle);
+    if (v) v->paused = paused != 0;
+    mix_unlock();
+}
+
+void ps_audio_voice_set_volume(uint32_t handle, float volume) {
+    mix_lock();
+    MixVoice *v = find_voice_locked(handle);
+    if (v) v->volume = clampf(volume, 0.0f, 4.0f);
+    mix_unlock();
+}
+
+void ps_audio_voice_set_pitch(uint32_t handle, float pitch) {
+    mix_lock();
+    MixVoice *v = find_voice_locked(handle);
+    if (v) v->pitch = clampf(pitch, 0.125f, 4.0f);
+    mix_unlock();
+}
+
+void ps_audio_voice_set_mute(uint32_t handle, int muted) {
+    mix_lock();
+    MixVoice *v = find_voice_locked(handle);
+    if (v) v->muted = muted != 0;
+    mix_unlock();
+}
+
+void ps_audio_voice_set_3d(uint32_t handle, const float pos[3]) {
+    if (!pos) return;
+    mix_lock();
+    MixVoice *v = find_voice_locked(handle);
+    if (v) {
+        v->is_3d = 1;
+        memcpy(v->pos, pos, 12);
+    }
+    mix_unlock();
+}
+
+void ps_audio_voice_set_category(uint32_t handle, uint8_t category) {
+    mix_lock();
+    MixVoice *v = find_voice_locked(handle);
+    if (v && category < PS_AUDIO_CATS) v->category = category;
+    mix_unlock();
+}
+
+int ps_audio_voice_is_finished(uint32_t handle) {
+    if (!handle) return 1;
+    uint32_t slot = handle & 0xFFu;
+    if (slot >= PS_AUDIO_MAX_VOICES) return 1;
+    uint32_t h = atomic_load_explicit(&g_voices[slot].handle, memory_order_acquire);
+    if (h != handle) return 1;
+    return atomic_load_explicit(&g_voices[slot].eof, memory_order_acquire) != 0;
+}
+
+int ps_audio_voice_is_playing(uint32_t handle) {
+    return !ps_audio_voice_is_finished(handle);
+}
+
+void ps_audio_set_listener(const float pos[3], const float forward[3], const float up[3]) {
+    mix_lock();
+    if (pos) memcpy(g_lis_pos, pos, 12);
+    if (forward) memcpy(g_lis_fwd, forward, 12);
+    if (up) memcpy(g_lis_up, up, 12);
+    mix_unlock();
+}
+
+void ps_audio_set_master_volume(float volume) {
+    mix_lock();
+    g_master_vol = clampf(volume, 0.0f, 4.0f);
+    mix_unlock();
+}
+
+void ps_audio_set_category_volume(uint8_t category, float volume) {
+    if (category >= PS_AUDIO_CATS) return;
+    mix_lock();
+    g_cat_vol[category] = clampf(volume, 0.0f, 4.0f);
+    mix_unlock();
+}
+
+void ps_audio_set_category_mute(uint8_t category, int muted) {
+    if (category >= PS_AUDIO_CATS) return;
+    mix_lock();
+    g_cat_mute[category] = (uint8_t)(muted != 0);
+    mix_unlock();
+}
+
+void ps_audio_set_category_paused(uint8_t category, int paused) {
+    if (category >= PS_AUDIO_CATS) return;
+    mix_lock();
+    g_cat_pause[category] = (uint8_t)(paused != 0);
+    mix_unlock();
+}
+
+void ps_audio_set_output_paused(int paused) {
+    atomic_store_explicit(&g_output_paused, paused != 0, memory_order_release);
+}
+
+void ps_audio_mix(float *out_lr, uint32_t frames) {
+    if (!out_lr || frames == 0) return;
+    memset(out_lr, 0, (size_t)frames * 2u * sizeof(float));
+    if (atomic_load_explicit(&g_output_paused, memory_order_acquire)) {
+        return;
+    }
+
+    int realtime = atomic_load_explicit(&g_realtime_mode, memory_order_acquire);
+    MixStream *finished_streams[PS_AUDIO_MAX_VOICES];
+    int finished_n = 0;
+
+    mix_lock();
+    uint32_t active = 0;
+    const float inv_frames = 1.0f / (float)frames;
+
+    for (uint32_t i = 0; i < PS_AUDIO_MAX_VOICES; ++i) {
+        MixVoice *v = &g_voices[i];
+        if (!atomic_load_explicit(&v->handle, memory_order_relaxed) ||
+            !v->stream ||
+            atomic_load_explicit(&v->eof, memory_order_relaxed)) {
+            continue;
+        }
+
+        uint8_t cat = v->category < PS_AUDIO_CATS ? v->category : 0;
+        if (v->paused || g_cat_pause[cat]) {
+            ++active;
+            continue;
+        }
+
+        float tgt_l = 0.0f, tgt_r = 0.0f;
+        compute_voice_gains(v, &tgt_l, &tgt_r);
+        float gl = v->prev_gain_l;
+        float gr = v->prev_gain_r;
+        float dgl = (tgt_l - gl) * inv_frames;
+        float dgr = (tgt_r - gr) * inv_frames;
+
+        double step = ((double)v->src_rate * (double)v->pitch) / (double)PS_AUDIO_SAMPLE_RATE;
+        if (step < 0.01) step = 0.01;
+        if (step > 8.0) step = 8.0;
+
+        uint32_t ch = v->src_ch;
+        for (uint32_t f = 0; f < frames; ++f) {
+            uint32_t idx = (uint32_t)v->src_pos;
+            if (idx + 1 >= v->src_avail) {
+                voice_refill_src(v, realtime);
+                idx = (uint32_t)v->src_pos;
+                if (idx >= v->src_avail) {
+                    // Either true EOF (v->eof already set) or brief realtime underrun (output silence).
+                    break;
+                }
+            }
+            uint32_t idx1 = (idx + 1 < v->src_avail) ? (idx + 1) : idx;
+            float frac = (float)(v->src_pos - (double)idx);
+
+            float sl, sr;
+            if (ch == 1) {
+                float s0 = v->src_buf[idx];
+                float s1 = v->src_buf[idx1];
+                sl = sr = s0 + (s1 - s0) * frac;
+            } else {
+                float l0 = v->src_buf[idx * 2];
+                float r0 = v->src_buf[idx * 2 + 1];
+                float l1 = v->src_buf[idx1 * 2];
+                float r1 = v->src_buf[idx1 * 2 + 1];
+                sl = l0 + (l1 - l0) * frac;
+                sr = r0 + (r1 - r0) * frac;
+            }
+
+            out_lr[f * 2]     += sl * gl;
+            out_lr[f * 2 + 1] += sr * gr;
+            gl += dgl;
+            gr += dgr;
+            v->src_pos += step;
+        }
+        v->prev_gain_l = tgt_l;
+        v->prev_gain_r = tgt_r;
+
+        if (atomic_load_explicit(&v->eof, memory_order_relaxed)) {
+            // Detach stream while keeping v->handle + v->eof = 1 so
+            // ps_audio_voice_is_finished(handle) still reports true.
+            finished_streams[finished_n++] = v->stream;
+            v->stream = NULL;
+        } else {
+            ++active;
+        }
+    }
+
+    atomic_store_explicit(&g_active_count, active, memory_order_relaxed);
+    mix_unlock();
+
+    // In realtime mode, only flag retired (zero free/close on audio callback thread);
+    // feeder thread reaps them asynchronously. In non-realtime mode, destroy directly.
+    for (int i = 0; i < finished_n; ++i) {
+        if (realtime) {
+            atomic_store_explicit(&finished_streams[i]->retired, 1, memory_order_release);
+        } else {
+            stream_destroy(finished_streams[i]);
+        }
+    }
+
+    for (uint32_t i = 0; i < frames * 2u; ++i) {
+        out_lr[i] = soft_limit(out_lr[i]);
+    }
+    atomic_fetch_add_explicit(&g_mixed_frames, frames, memory_order_relaxed);
+}
+
+uint32_t ps_audio_voice_position_ms(uint32_t handle) {
+    if (!handle) return 0;
+    uint32_t ms = 0;
+    mix_lock();
+    MixVoice *v = find_voice_locked(handle);
+    if (v && v->src_rate > 0) {
+        uint64_t played = v->played_frames + (uint64_t)(uint32_t)v->src_pos;
+        if (v->looping && v->has_loop_points && v->loop_end > v->loop_start && played >= v->loop_end) {
+            uint64_t span = (uint64_t)(v->loop_end - v->loop_start);
+            played = v->loop_start + ((played - v->loop_start) % span);
+        } else if (v->looping && v->total_samples > 0 && played >= v->total_samples) {
+            played %= v->total_samples;
+        }
+        ms = (uint32_t)((played * 1000ULL) / v->src_rate);
+    }
+    mix_unlock();
+    return ms;
+}
+
+uint32_t ps_audio_active_voice_count(void) {
+    return atomic_load_explicit(&g_active_count, memory_order_relaxed);
+}
+
+uint64_t ps_audio_mixed_frames(void) {
+    return atomic_load_explicit(&g_mixed_frames, memory_order_relaxed);
+}

@@ -1,0 +1,4 @@
+lief==0.17.6
+capstone==5.0.7
+unicorn==2.1.4
+segno==1.6.6

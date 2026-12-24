@@ -1,0 +1,1505 @@
+#include "dxbc_msl.h"
+#include "ps_mem.h"
+
+#include <stdarg.h>
+
+// ---- Freestanding string helpers (zero libc dependency) ----
+static int ps_memeq(const void *a, const void *b, size_t n) {
+    const uint8_t *x = (const uint8_t *)a;
+    const uint8_t *y = (const uint8_t *)b;
+    for (size_t i = 0; i < n; ++i) {
+        if (x[i] != y[i]) return 0;
+    }
+    return 1;
+}
+
+static int ps_streq(const char *a, const char *b) {
+    while (*a && *b) {
+        if (*a != *b) return 0;
+        ++a;
+        ++b;
+    }
+    return *a == *b;
+}
+
+// ---- Opcode IDs (D3D10/11 SM4/SM5) ----
+enum {
+    OP_ADD              = 0,
+    OP_AND              = 1,
+    OP_BREAK            = 2,
+    OP_BREAKC           = 3,
+    OP_CONTINUE         = 7,
+    OP_CONTINUEC        = 8,
+    OP_DERIV_RTX        = 11,
+    OP_DERIV_RTY        = 12,
+    OP_DISCARD          = 13,
+    OP_DIV              = 14,
+    OP_DP2              = 15,
+    OP_DP3              = 16,
+    OP_DP4              = 17,
+    OP_ELSE             = 18,
+    OP_ENDIF            = 21,
+    OP_ENDLOOP          = 22,
+    OP_EQ               = 24,
+    OP_EXP              = 25,
+    OP_FRC              = 26,
+    OP_FTOI             = 27,
+    OP_FTOU             = 28,
+    OP_GE               = 29,
+    OP_IADD             = 30,
+    OP_IF               = 31,
+    OP_IEQ              = 32,
+    OP_IGE              = 33,
+    OP_ILT              = 34,
+    OP_IMAD             = 35,
+    OP_IMAX             = 36,
+    OP_IMIN             = 37,
+    OP_IMUL             = 38,
+    OP_INE              = 39,
+    OP_INEG             = 40,
+    OP_ISHL             = 41,
+    OP_ISHR             = 42,
+    OP_ITOF             = 43,
+    OP_LD               = 45,
+    OP_LOG              = 47,
+    OP_LOOP             = 48,
+    OP_LT               = 49,
+    OP_MAD              = 50,
+    OP_MIN              = 51,
+    OP_MAX              = 52,
+    OP_CUSTOMDATA       = 53,
+    OP_MOV              = 54,
+    OP_MOVC             = 55,
+    OP_MUL              = 56,
+    OP_NE               = 57,
+    OP_NOP              = 58,
+    OP_NOT              = 59,
+    OP_OR               = 60,
+    OP_RET              = 62,
+    OP_RETC             = 63,
+    OP_ROUND_NE         = 64,
+    OP_ROUND_NI         = 65,
+    OP_ROUND_PI         = 66,
+    OP_ROUND_Z          = 67,
+    OP_RSQ              = 68,
+    OP_SAMPLE           = 69,
+    OP_SAMPLE_C         = 70,
+    OP_SAMPLE_C_LZ      = 71,
+    OP_SAMPLE_L         = 72,
+    OP_SAMPLE_D         = 73,
+    OP_SAMPLE_B         = 74,
+    OP_SQRT             = 75,
+    OP_SINCOS           = 77,
+    OP_ULT              = 79,
+    OP_UGE              = 80,
+    OP_UMUL             = 81,
+    OP_UMAD             = 82,
+    OP_UMAX             = 83,
+    OP_UMIN             = 84,
+    OP_USHR             = 85,
+    OP_UTOF             = 86,
+    OP_XOR              = 87,
+    OP_DCL_RESOURCE     = 88,
+    OP_DCL_CONSTANTBUF  = 89,
+    OP_DCL_SAMPLER      = 90,
+    OP_DCL_INDEX_RANGE  = 91,
+    OP_DCL_INPUT        = 95,
+    OP_DCL_INPUT_SGV    = 96,
+    OP_DCL_INPUT_SIV    = 97,
+    OP_DCL_INPUT_PS     = 98,
+    OP_DCL_INPUT_PS_SGV = 99,
+    OP_DCL_INPUT_PS_SIV = 100,
+    OP_DCL_OUTPUT       = 101,
+    OP_DCL_OUTPUT_SGV   = 102,
+    OP_DCL_OUTPUT_SIV   = 103,
+    OP_DCL_TEMPS        = 104,
+    OP_DCL_GLOBAL_FLAGS = 106,
+    OP_DERIV_RTX_COARSE = 122,
+    OP_DERIV_RTX_FINE   = 123,
+    OP_DERIV_RTY_COARSE = 124,
+    OP_DERIV_RTY_FINE   = 125,
+    OP_RCP              = 129,
+    OP_BFI              = 140
+};
+
+enum {
+    OPER_TEMP       = 0,
+    OPER_INPUT      = 1,
+    OPER_OUTPUT     = 2,
+    OPER_IMM32      = 4,
+    OPER_SAMPLER    = 6,
+    OPER_RESOURCE   = 7,
+    OPER_CBUFFER    = 8,
+    OPER_ODEPTH     = 12,
+    OPER_NULL       = 13
+};
+
+enum {
+    SV_NONE          = 0,
+    SV_POSITION      = 1,
+    SV_CLIP_DISTANCE = 2,
+    SV_VERTEX_ID     = 6,
+    SV_IS_FRONT_FACE = 9
+};
+
+static uint32_t rd_u32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+// ---- Freestanding string builder (supports %s, %c, %d, %u, %x, %08x, %zu, %%) ----
+typedef struct StrBuf {
+    char  *data;
+    size_t cap;
+    size_t len;
+    int    overflow;
+} StrBuf;
+
+static void sb_init(StrBuf *sb, char *buf, size_t cap) {
+    sb->data = buf;
+    sb->cap = cap;
+    sb->len = 0;
+    sb->overflow = 0;
+    if (buf && cap) buf[0] = '\0';
+}
+
+static void sb_putc(StrBuf *sb, char c) {
+    if (sb->data && sb->len + 1 < sb->cap) {
+        sb->data[sb->len] = c;
+        sb->data[sb->len + 1] = '\0';
+    } else {
+        sb->overflow = 1;
+    }
+    sb->len++;
+}
+
+static void sb_puts(StrBuf *sb, const char *s) {
+    if (!s) return;
+    while (*s) sb_putc(sb, *s++);
+}
+
+static void sb_putu64(StrBuf *sb, uint64_t v) {
+    char tmp[24];
+    int n = 0;
+    if (v == 0) { sb_putc(sb, '0'); return; }
+    while (v) { tmp[n++] = (char)('0' + (v % 10u)); v /= 10u; }
+    while (n > 0) sb_putc(sb, tmp[--n]);
+}
+
+static void sb_puti32(StrBuf *sb, int32_t v) {
+    if (v < 0) {
+        sb_putc(sb, '-');
+        uint64_t uv = (uint64_t)(-(int64_t)v);
+        sb_putu64(sb, uv);
+    } else {
+        sb_putu64(sb, (uint64_t)v);
+    }
+}
+
+static void sb_puthex(StrBuf *sb, uint32_t v, int width) {
+    static const char HEX[] = "0123456789abcdef";
+    char tmp[8];
+    int n = 0;
+    if (v == 0 && width == 0) { sb_putc(sb, '0'); return; }
+    while (v || n < width) {
+        tmp[n++] = HEX[v & 0xfu];
+        v >>= 4;
+    }
+    while (n > 0) sb_putc(sb, tmp[--n]);
+}
+
+static void sb_vappendf(StrBuf *sb, const char *fmt, va_list ap) {
+    while (*fmt) {
+        if (*fmt != '%') { sb_putc(sb, *fmt++); continue; }
+        ++fmt;
+        int pad_hex = 0;
+        if (fmt[0] == '0' && fmt[1] == '8' && fmt[2] == 'x') {
+            pad_hex = 8;
+            fmt += 2;
+        }
+        if (*fmt == '%') {
+            sb_putc(sb, '%');
+        } else if (*fmt == 's') {
+            sb_puts(sb, va_arg(ap, const char *));
+        } else if (*fmt == 'c') {
+            sb_putc(sb, (char)va_arg(ap, int));
+        } else if (*fmt == 'd') {
+            sb_puti32(sb, va_arg(ap, int32_t));
+        } else if (*fmt == 'u') {
+            sb_putu64(sb, (uint64_t)va_arg(ap, uint32_t));
+        } else if (*fmt == 'x') {
+            sb_puthex(sb, va_arg(ap, uint32_t), pad_hex);
+        } else if (*fmt == 'z' && fmt[1] == 'u') {
+            ++fmt;
+            sb_putu64(sb, (uint64_t)va_arg(ap, size_t));
+        }
+        if (*fmt) ++fmt;
+    }
+}
+
+static void sb_appendf(StrBuf *sb, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    sb_vappendf(sb, fmt, ap);
+    va_end(ap);
+}
+
+static void buf_fmt(char *dst, size_t cap, const char *fmt, ...) {
+    StrBuf sb;
+    sb_init(&sb, dst, cap);
+    va_list ap;
+    va_start(ap, fmt);
+    sb_vappendf(&sb, fmt, ap);
+    va_end(ap);
+}
+
+static void set_err(char *err, size_t cap, const char *fmt, ...) {
+    if (!err || !cap) return;
+    StrBuf sb;
+    sb_init(&sb, err, cap);
+    va_list ap;
+    va_start(ap, fmt);
+    sb_vappendf(&sb, fmt, ap);
+    va_end(ap);
+}
+
+// ---- Decoded operand ----
+typedef struct Operand {
+    uint32_t type;
+    uint32_t num_comp;
+    uint32_t sel_mode;
+    uint8_t  mask;
+    uint8_t  swz[4];
+    uint8_t  neg;
+    uint8_t  abs_mod;
+    uint32_t idx_dim;
+    uint32_t idx_val[2];
+    uint8_t  has_rel[2];
+    uint32_t rel_reg[2];
+    uint8_t  rel_lane[2];
+    uint32_t imm[4];
+} Operand;
+
+static int decode_operand(const uint32_t *w, size_t total, size_t *pos, Operand *out) {
+    if (*pos >= total) return -1;
+    ps_zero(out, sizeof(*out));
+    uint32_t tok = w[(*pos)++];
+    out->num_comp = tok & 3u;
+    out->sel_mode = (tok >> 2) & 3u;
+    out->type = (tok >> 12) & 0xffu;
+    out->idx_dim = (tok >> 20) & 3u;
+
+    if (out->num_comp == 2u) {
+        if (out->sel_mode == 0u) {
+            out->mask = (uint8_t)((tok >> 4) & 0xfu);
+            for (int i = 0; i < 4; ++i) out->swz[i] = (uint8_t)i;
+        } else if (out->sel_mode == 1u) {
+            for (int i = 0; i < 4; ++i) out->swz[i] = (uint8_t)((tok >> (4 + 2 * i)) & 3u);
+        } else if (out->sel_mode == 2u) {
+            uint8_t c = (uint8_t)((tok >> 4) & 3u);
+            for (int i = 0; i < 4; ++i) out->swz[i] = c;
+        }
+    } else if (out->num_comp == 1u || out->type == OPER_ODEPTH) {
+        out->mask = 1u;
+    }
+
+    uint32_t ext = (tok >> 31) & 1u;
+    while (ext) {
+        if (*pos >= total) return -1;
+        uint32_t et = w[(*pos)++];
+        if ((et & 0x3fu) == 1u) {
+            uint32_t mod = (et >> 6) & 0xffu;
+            if (mod & 1u) out->neg = 1;
+            if (mod & 2u) out->abs_mod = 1;
+        }
+        ext = (et >> 31) & 1u;
+    }
+
+    if (out->type == OPER_IMM32) {
+        uint32_t n = (out->num_comp == 1u) ? 1u : ((out->num_comp == 2u) ? 4u : 0u);
+        if (*pos + n > total) return -1;
+        for (uint32_t i = 0; i < n; ++i) out->imm[i] = w[(*pos)++];
+        if (n == 1u) out->imm[1] = out->imm[2] = out->imm[3] = out->imm[0];
+        return 0;
+    }
+
+    if (out->idx_dim > 2u) return -1;
+    for (uint32_t d = 0; d < out->idx_dim; ++d) {
+        uint32_t rep = (tok >> (22u + 3u * d)) & 7u;
+        if (rep == 0u) {
+            if (*pos >= total) return -1;
+            out->idx_val[d] = w[(*pos)++];
+        } else if (rep == 2u || rep == 3u) {
+            if (rep == 3u) {
+                if (*pos >= total) return -1;
+                out->idx_val[d] = w[(*pos)++];
+            }
+            Operand rel;
+            if (decode_operand(w, total, pos, &rel) != 0) return -1;
+            if (rel.type != OPER_TEMP) return -1;
+            out->has_rel[d] = 1;
+            out->rel_reg[d] = rel.idx_val[0];
+            out->rel_lane[d] = rel.swz[0];
+        } else {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+// ---- Signature parsing ----
+typedef struct SigEntry {
+    char     name[32];
+    uint32_t sem_idx;
+    uint32_t sysval;
+    uint32_t comp_type;
+    uint32_t reg;
+    uint8_t  mask;
+    uint8_t  rw_mask;
+} SigEntry;
+
+static int parse_sig(const uint8_t *sig, size_t len, SigEntry *out, uint32_t max_out, uint32_t *count_out) {
+    if (!sig || len < 8) return -1;
+    uint32_t cnt = rd_u32(sig);
+    uint32_t start = rd_u32(sig + 4);
+    if (start != 8 || cnt > max_out || start + (size_t)cnt * 24u > len) return -1;
+    for (uint32_t i = 0; i < cnt; ++i) {
+        const uint8_t *e = sig + start + (size_t)i * 24u;
+        uint32_t noff = rd_u32(e);
+        if (noff >= len) return -1;
+        SigEntry *s = &out[i];
+        ps_zero(s, sizeof(*s));
+        size_t j = 0;
+        while (noff + j < len && sig[noff + j] != 0 && j + 1 < sizeof(s->name)) {
+            s->name[j] = (char)sig[noff + j];
+            ++j;
+        }
+        s->name[j] = '\0';
+        s->sem_idx   = rd_u32(e + 4);
+        s->sysval    = rd_u32(e + 8);
+        s->comp_type = rd_u32(e + 12);
+        s->reg       = rd_u32(e + 16);
+        uint32_t mrw = rd_u32(e + 20);
+        s->mask      = (uint8_t)(mrw & 0xfu);
+        s->rw_mask   = (uint8_t)((mrw >> 8) & 0xfu);
+    }
+    *count_out = cnt;
+    return 0;
+}
+
+static const char LANES[4] = { 'x', 'y', 'z', 'w' };
+
+static int mask_to_lanes(uint8_t mask, char *out) {
+    int n = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (mask & (1u << i)) out[n++] = LANES[i];
+    }
+    out[n] = '\0';
+    return n;
+}
+
+static const char *vec_type(const char *base, int n) {
+    if (n <= 1) return base;
+    if (ps_streq(base, "float")) return n == 2 ? "float2" : (n == 3 ? "float3" : "float4");
+    if (ps_streq(base, "int"))   return n == 2 ? "int2"   : (n == 3 ? "int3"   : "int4");
+    if (ps_streq(base, "uint"))  return n == 2 ? "uint2"  : (n == 3 ? "uint3"  : "uint4");
+    return base;
+}
+
+static void fmt_float_word(uint32_t word, char *buf, size_t cap) {
+    // Readable literals for the most common exact values; bit-exact hex cast for all others.
+    switch (word) {
+        case 0x00000000u: buf_fmt(buf, cap, "0.0f");  return;
+        case 0x3f800000u: buf_fmt(buf, cap, "1.0f");  return;
+        case 0xbf800000u: buf_fmt(buf, cap, "-1.0f"); return;
+        case 0x3f000000u: buf_fmt(buf, cap, "0.5f");  return;
+        case 0xbf000000u: buf_fmt(buf, cap, "-0.5f"); return;
+        case 0x40000000u: buf_fmt(buf, cap, "2.0f");  return;
+        case 0xc0000000u: buf_fmt(buf, cap, "-2.0f"); return;
+        default:
+            buf_fmt(buf, cap, "as_type<float>(0x%08xu)", word);
+            return;
+    }
+}
+
+typedef enum ValKind {
+    VAL_FLOAT = 0,
+    VAL_INT   = 1,
+    VAL_UINT  = 2
+} ValKind;
+
+static void fmt_src(const Operand *op, uint8_t active_mask, ValKind kind,
+                    char *out, size_t cap) {
+    int lanes_idx[4];
+    int n = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (active_mask & (1u << i)) lanes_idx[n++] = i;
+    }
+    if (n == 0) { buf_fmt(out, cap, "0"); return; }
+
+    if (op->type == OPER_IMM32) {
+        char parts[4][40];
+        for (int k = 0; k < n; ++k) {
+            uint32_t w = op->imm[lanes_idx[k]];
+            if (kind == VAL_FLOAT) {
+                if (op->abs_mod) w &= 0x7fffffffu;
+                if (op->neg) w ^= 0x80000000u;
+                fmt_float_word(w, parts[k], sizeof(parts[k]));
+            } else if (kind == VAL_INT) {
+                int32_t iv = (int32_t)w;
+                if (op->neg) iv = (int32_t)(0u - (uint32_t)iv);
+                if ((uint32_t)iv == 0x80000000u) buf_fmt(parts[k], sizeof(parts[k]), "int(0x80000000u)");
+                else buf_fmt(parts[k], sizeof(parts[k]), "%d", iv);
+            } else {
+                buf_fmt(parts[k], sizeof(parts[k]), "0x%xu", w);
+            }
+        }
+        if (n == 1) {
+            buf_fmt(out, cap, "%s", parts[0]);
+        } else {
+            const char *vt = vec_type(kind == VAL_FLOAT ? "float" : (kind == VAL_INT ? "int" : "uint"), n);
+            if (n == 2) buf_fmt(out, cap, "%s(%s, %s)", vt, parts[0], parts[1]);
+            else if (n == 3) buf_fmt(out, cap, "%s(%s, %s, %s)", vt, parts[0], parts[1], parts[2]);
+            else buf_fmt(out, cap, "%s(%s, %s, %s, %s)", vt, parts[0], parts[1], parts[2], parts[3]);
+        }
+        return;
+    }
+
+    char base[96];
+    if (op->type == OPER_TEMP) {
+        buf_fmt(base, sizeof(base), "r%u", op->idx_val[0]);
+    } else if (op->type == OPER_INPUT) {
+        buf_fmt(base, sizeof(base), "v%u", op->idx_val[0]);
+    } else if (op->type == OPER_OUTPUT) {
+        buf_fmt(base, sizeof(base), "o%u", op->idx_val[0]);
+    } else if (op->type == OPER_CBUFFER) {
+        if (op->has_rel[1]) {
+            if (op->idx_val[1] != 0) {
+                buf_fmt(base, sizeof(base), "cb%u[as_type<int>(r%u.%c) + %u]",
+                        op->idx_val[0], op->rel_reg[1], LANES[op->rel_lane[1]], op->idx_val[1]);
+            } else {
+                buf_fmt(base, sizeof(base), "cb%u[as_type<int>(r%u.%c)]",
+                        op->idx_val[0], op->rel_reg[1], LANES[op->rel_lane[1]]);
+            }
+        } else {
+            buf_fmt(base, sizeof(base), "cb%u[%u]", op->idx_val[0], op->idx_val[1]);
+        }
+    } else {
+        buf_fmt(base, sizeof(base), "float4(0.0f)");
+    }
+
+    char swz[5];
+    for (int k = 0; k < n; ++k) swz[k] = LANES[op->swz[lanes_idx[k]]];
+    swz[n] = '\0';
+
+    char raw[128];
+    buf_fmt(raw, sizeof(raw), "%s.%s", base, swz);
+
+    if (kind == VAL_FLOAT) {
+        if (op->abs_mod && op->neg) buf_fmt(out, cap, "(-abs(%s))", raw);
+        else if (op->abs_mod) buf_fmt(out, cap, "abs(%s)", raw);
+        else if (op->neg) buf_fmt(out, cap, "(-%s)", raw);
+        else buf_fmt(out, cap, "%s", raw);
+    } else if (kind == VAL_INT) {
+        const char *vt = vec_type("int", n);
+        if (op->neg) buf_fmt(out, cap, "(-as_type<%s>(%s))", vt, raw);
+        else buf_fmt(out, cap, "as_type<%s>(%s)", vt, raw);
+    } else {
+        const char *vt = vec_type("uint", n);
+        buf_fmt(out, cap, "as_type<%s>(%s)", vt, raw);
+    }
+}
+
+static void fmt_dest(const Operand *op, char *out, size_t cap) {
+    if (op->type == OPER_ODEPTH) {
+        buf_fmt(out, cap, "oDepth");
+        return;
+    }
+    char lanes[5];
+    mask_to_lanes(op->mask, lanes);
+    if (op->type == OPER_TEMP) buf_fmt(out, cap, "r%u.%s", op->idx_val[0], lanes);
+    else if (op->type == OPER_OUTPUT) buf_fmt(out, cap, "o%u.%s", op->idx_val[0], lanes);
+    else buf_fmt(out, cap, "_invalid");
+}
+
+static void fmt_indent(StrBuf *sb, int depth) {
+    for (int i = 0; i < depth; ++i) sb_puts(sb, "    ");
+}
+
+static void emit_assign(StrBuf *sb, int indent, const Operand *dst, int sat, const char *expr) {
+    char dstr[32];
+    fmt_dest(dst, dstr, sizeof(dstr));
+    fmt_indent(sb, indent);
+    if (sat) sb_appendf(sb, "%s = saturate(%s);\n", dstr, expr);
+    else     sb_appendf(sb, "%s = %s;\n", dstr, expr);
+}
+
+int PSDxbcToMsl(
+    const void *dxbc,
+    size_t dxbc_len,
+    const char *entry_name,
+    char *msl_out,
+    size_t msl_cap,
+    size_t *msl_len_out,
+    PSDxbcShaderInfo *info_out,
+    char *err_out,
+    size_t err_cap)
+{
+    if (!dxbc || dxbc_len < 32) {
+        set_err(err_out, err_cap, "Invalid DXBC buffer");
+        return -1;
+    }
+    const uint8_t *b = (const uint8_t *)dxbc;
+    if (!ps_memeq(b, "DXBC", 4)) {
+        set_err(err_out, err_cap, "Missing DXBC magic");
+        return -1;
+    }
+    uint32_t version = rd_u32(b + 20);
+    uint32_t total_sz = rd_u32(b + 24);
+    uint32_t chunk_cnt = rd_u32(b + 28);
+    if (version != 1u || total_sz > dxbc_len || chunk_cnt == 0u || chunk_cnt > 64u ||
+        32u + (size_t)chunk_cnt * 4u > total_sz) {
+        set_err(err_out, err_cap, "Corrupt DXBC header");
+        return -1;
+    }
+
+    const uint8_t *isgn = NULL, *osgn = NULL, *shex = NULL;
+    size_t isgn_len = 0, osgn_len = 0, shex_len = 0;
+
+    for (uint32_t i = 0; i < chunk_cnt; ++i) {
+        uint32_t off = rd_u32(b + 32u + (size_t)i * 4u);
+        if (off + 8u > total_sz) {
+            set_err(err_out, err_cap, "Truncated DXBC chunk");
+            return -1;
+        }
+        uint32_t clen = rd_u32(b + off + 4u);
+        if ((size_t)off + 8u + clen > total_sz) {
+            set_err(err_out, err_cap, "DXBC chunk exceeds container size");
+            return -1;
+        }
+        if (ps_memeq(b + off, "ISGN", 4)) { isgn = b + off + 8u; isgn_len = clen; }
+        else if (ps_memeq(b + off, "OSGN", 4)) { osgn = b + off + 8u; osgn_len = clen; }
+        else if (ps_memeq(b + off, "SHEX", 4) || ps_memeq(b + off, "SHDR", 4)) {
+            shex = b + off + 8u; shex_len = clen;
+        }
+    }
+
+    if (!isgn || !osgn || !shex || shex_len < 8 || (shex_len & 3u) != 0) {
+        set_err(err_out, err_cap, "Missing ISGN/OSGN/SHEX chunk");
+        return -1;
+    }
+
+    size_t word_cnt = shex_len / 4u;
+    uint32_t ver_tok = rd_u32(shex);
+    uint32_t prog_words = rd_u32(shex + 4);
+    if (prog_words != word_cnt) {
+        set_err(err_out, err_cap, "SHEX word count mismatch");
+        return -1;
+    }
+    uint32_t stage = ver_tok >> 16;
+    uint32_t major = (ver_tok >> 4) & 0xfu;
+    uint32_t minor = ver_tok & 0xfu;
+    if (stage != PS_DXBC_PIXEL && stage != PS_DXBC_VERTEX) {
+        set_err(err_out, err_cap, "Unsupported shader stage %u", stage);
+        return -1;
+    }
+
+    SigEntry in_sig[32], out_sig[32];
+    uint32_t in_cnt = 0, out_cnt = 0;
+    if (parse_sig(isgn, isgn_len, in_sig, 32, &in_cnt) != 0 ||
+        parse_sig(osgn, osgn_len, out_sig, 32, &out_cnt) != 0) {
+        set_err(err_out, err_cap, "Failed to parse ISGN/OSGN");
+        return -1;
+    }
+
+    uint32_t words[4096];
+    if (word_cnt > 4096u) {
+        set_err(err_out, err_cap, "Shader exceeds 4096 words (%zu)", word_cnt);
+        return -1;
+    }
+    for (size_t i = 0; i < word_cnt; ++i) words[i] = rd_u32(shex + i * 4u);
+
+    PSDxbcShaderInfo info;
+    ps_zero(&info, sizeof(info));
+    info.stage = stage;
+    info.major = major;
+    info.minor = minor;
+
+    int uses_bfi = 0;
+    uint32_t in_reg_mask = 0;
+    uint32_t out_reg_mask = 0;
+    int pos_in_reg = -1;
+    int ff_in_reg = -1;
+    int vid_in_reg = -1;
+    int pos_out_reg = -1;
+    int clip_out_reg = -1;
+    int single_uv_reg = -1;
+    uint32_t occupied_zw = 0;
+
+    for (uint32_t i = 0; i < in_cnt; ++i) {
+        uint32_t r = in_sig[i].reg;
+        // The depth and velocity passes retain unused elements of the full
+        // mesh signature. Keep the original attribute indices for live ones.
+        if (stage == PS_DXBC_VERTEX && !in_sig[i].rw_mask) continue;
+        if (r < 32) {
+            if (in_sig[i].sysval == SV_POSITION) {
+                pos_in_reg = (int)r;
+                if (in_sig[i].rw_mask) info.uses_position_in = 1;
+            } else if (in_sig[i].sysval == SV_IS_FRONT_FACE) {
+                ff_in_reg = (int)r;
+                if (in_sig[i].rw_mask) info.uses_front_face = 1;
+            } else if (in_sig[i].sysval == SV_VERTEX_ID) {
+                vid_in_reg = (int)r;
+                info.uses_vertex_id = 1;
+            } else if (in_sig[i].sysval == SV_CLIP_DISTANCE) {
+                if (in_sig[i].rw_mask != 0) {
+                    set_err(err_out, err_cap, "PS reading SV_ClipDistance is not supported");
+                    return -1;
+                }
+            } else {
+                in_reg_mask |= (1u << r);
+                if (stage == PS_DXBC_VERTEX && info.vs_input_count < 16) {
+                    PSDxbcInputAttr *a = &info.vs_inputs[info.vs_input_count++];
+                    ps_copy(a->name, in_sig[i].name, sizeof(a->name));
+                    a->semantic_index = in_sig[i].sem_idx;
+                    a->reg = r;
+                    a->sysval = in_sig[i].sysval;
+                    a->comp_type = in_sig[i].comp_type;
+                    a->mask = in_sig[i].mask;
+                    a->rw_mask = in_sig[i].rw_mask;
+                }
+            }
+        }
+    }
+
+    for (uint32_t i = 0; i < out_cnt; ++i) {
+        uint32_t r = out_sig[i].reg;
+        if (stage == PS_DXBC_VERTEX) {
+            if (r < 32) {
+                out_reg_mask |= (1u << r);
+                // Scholar packs a pair of diffuse UVs in TEXCOORD4. The
+                // single-UV variant used with SkyDomeMul exports only xy.
+                // Only fill lanes absent from the entire packed signature.
+                if (out_sig[i].mask & 12u) occupied_zw |= 1u << r;
+                if (r == 5 && out_sig[i].sem_idx == 4 && out_sig[i].mask == 3 &&
+                    !(out_sig[i].rw_mask & 3u) && ps_streq(out_sig[i].name, "TEXCOORD"))
+                    single_uv_reg = (int)r;
+                if (out_sig[i].sysval == SV_POSITION) pos_out_reg = (int)r;
+                else if (out_sig[i].sysval == SV_CLIP_DISTANCE) {
+                    clip_out_reg = (int)r;
+                    info.writes_clip_dist = 1;
+                }
+            }
+        } else {
+            if (r == 0xffffffffu || ps_streq(out_sig[i].name, "SV_Depth") ||
+                ps_streq(out_sig[i].name, "SV_DEPTH")) {
+                info.writes_depth = 1;
+            } else if (r < 8) {
+                info.rtv_mask |= (1u << r);
+                out_reg_mask |= (1u << r);
+            }
+        }
+    }
+
+    // Pass 1: Scan declarations & sample_c / bfi
+    size_t p = 2;
+    while (p < word_cnt) {
+        uint32_t tok = words[p];
+        uint32_t op = tok & 0x7ffu;
+        uint32_t len = 0;
+        if (op == OP_CUSTOMDATA) {
+            if (p + 1 >= word_cnt) { set_err(err_out, err_cap, "Truncated customdata"); return -1; }
+            len = words[p + 1];
+            if (len < 2 || p + len > word_cnt) { set_err(err_out, err_cap, "Invalid customdata length"); return -1; }
+            p += len;
+            continue;
+        }
+        len = (tok >> 24) & 0x7fu;
+        if (len == 0 || p + len > word_cnt) {
+            set_err(err_out, err_cap, "Invalid instruction length at word %zu", p);
+            return -1;
+        }
+        size_t q = p + 1;
+        if (tok & 0x80000000u) {
+            while (q < p + len) {
+                uint32_t et = words[q++];
+                if (!(et & 0x80000000u)) break;
+            }
+        }
+        if (op == OP_DCL_TEMPS) {
+            if (q < p + len) info.temp_count = words[q];
+        } else if (op == OP_DCL_CONSTANTBUF) {
+            Operand cb;
+            if (decode_operand(words, p + len, &q, &cb) == 0 && cb.type == OPER_CBUFFER && cb.idx_val[0] < 16) {
+                info.cb_mask |= (1u << cb.idx_val[0]);
+                info.cb_vec4_count[cb.idx_val[0]] = cb.idx_val[1];
+            }
+        } else if (op == OP_DCL_RESOURCE) {
+            uint32_t dim = (tok >> 11) & 0x1fu;
+            Operand t;
+            if (decode_operand(words, p + len, &q, &t) == 0 && t.type == OPER_RESOURCE && t.idx_val[0] < 32) {
+                info.srv_mask |= (1u << t.idx_val[0]);
+                info.srv_dim[t.idx_val[0]] = (uint8_t)dim;
+            }
+        } else if (op == OP_DCL_SAMPLER) {
+            uint32_t mode = (tok >> 11) & 0xfu;
+            Operand s;
+            if (decode_operand(words, p + len, &q, &s) == 0 && s.type == OPER_SAMPLER && s.idx_val[0] < 16) {
+                info.sampler_mask |= (1u << s.idx_val[0]);
+                if (mode == 1u) info.cmp_sampler_mask |= (1u << s.idx_val[0]);
+            }
+        } else if (op == OP_DCL_INPUT_PS_SGV) {
+            Operand inp;
+            if (decode_operand(words, p + len, &q, &inp) == 0 && q < p + len && words[q] == SV_IS_FRONT_FACE) {
+                ff_in_reg = (int)inp.idx_val[0];
+                info.uses_front_face = 1;
+            }
+        } else if (op == OP_DCL_INPUT_PS_SIV) {
+            Operand inp;
+            if (decode_operand(words, p + len, &q, &inp) == 0 && q < p + len && words[q] == SV_POSITION) {
+                pos_in_reg = (int)inp.idx_val[0];
+                info.uses_position_in = 1;
+            }
+        } else if (op == OP_DCL_INPUT_SGV) {
+            Operand inp;
+            if (decode_operand(words, p + len, &q, &inp) == 0 && q < p + len && words[q] == SV_VERTEX_ID) {
+                vid_in_reg = (int)inp.idx_val[0];
+                info.uses_vertex_id = 1;
+            }
+        } else if (op == OP_SAMPLE_C || op == OP_SAMPLE_C_LZ) {
+            Operand dst, coord, res;
+            if (decode_operand(words, p + len, &q, &dst) == 0 &&
+                decode_operand(words, p + len, &q, &coord) == 0 &&
+                decode_operand(words, p + len, &q, &res) == 0 &&
+                res.type == OPER_RESOURCE && res.idx_val[0] < 32) {
+                info.depth_srv_mask |= (1u << res.idx_val[0]);
+            }
+        } else if (op == OP_BFI) {
+            uses_bfi = 1;
+        }
+        p += len;
+    }
+
+    const char *fn_name = (entry_name && entry_name[0]) ? entry_name :
+                          (stage == PS_DXBC_VERTEX ? "vsMain" : "psMain");
+
+    StrBuf sb;
+    sb_init(&sb, msl_out, msl_cap);
+
+    sb_puts(&sb, "#include <metal_stdlib>\nusing namespace metal;\n\n");
+    if (uses_bfi) {
+        sb_puts(&sb,
+            "static inline uint ps_bfi(uint width, uint offset, uint ins, uint base) {\n"
+            "    uint w = width & 31u;\n"
+            "    uint o = offset & 31u;\n"
+            "    if (w == 0u) return base;\n"
+            "    uint mask = ((1u << w) - 1u) << o;\n"
+            "    return ((ins << o) & mask) | (base & ~mask);\n"
+            "}\n\n");
+    }
+
+    if (stage == PS_DXBC_VERTEX) {
+        if (info.vs_input_count > 0) {
+            sb_puts(&sb, "struct VSIn {\n");
+            for (uint32_t i = 0; i < info.vs_input_count; ++i) {
+                const PSDxbcInputAttr *a = &info.vs_inputs[i];
+                const char *t = (a->comp_type == PS_DXBC_COMP_UINT32) ? "uint4" :
+                                (a->comp_type == PS_DXBC_COMP_SINT32) ? "int4" : "float4";
+                sb_appendf(&sb, "    %s a%u [[attribute(%u)]];\n", t, a->reg, a->reg);
+            }
+            sb_puts(&sb, "};\n\n");
+        }
+        sb_puts(&sb, "struct VSOut {\n");
+        for (uint32_t r = 0; r < 32; ++r) {
+            if (!(out_reg_mask & (1u << r))) continue;
+            if ((int)r == pos_out_reg) {
+                sb_appendf(&sb, "    float4 o%u [[position]];\n", r);
+            } else if ((int)r == clip_out_reg) {
+                sb_appendf(&sb, "    float clip%u [[clip_distance]];\n", r);
+            } else {
+                sb_appendf(&sb, "    float4 o%u [[user(locn%u)]];\n", r, r);
+            }
+        }
+        sb_puts(&sb, "};\n\n");
+    } else {
+        int has_stage_in = (in_reg_mask != 0) || (pos_in_reg >= 0);
+        if (has_stage_in) {
+            sb_puts(&sb, "struct PSIn {\n");
+            if (pos_in_reg >= 0) {
+                sb_appendf(&sb, "    float4 v%d [[position]];\n", pos_in_reg);
+            }
+            for (uint32_t r = 0; r < 32; ++r) {
+                if (!(in_reg_mask & (1u << r))) continue;
+                sb_appendf(&sb, "    float4 v%u [[user(locn%u)]];\n", r, r);
+            }
+            sb_puts(&sb, "};\n\n");
+        }
+        sb_puts(&sb, "struct PSOut {\n");
+        for (uint32_t r = 0; r < 8; ++r) {
+            if (info.rtv_mask & (1u << r)) {
+                sb_appendf(&sb, "    float4 o%u [[color(%u)]];\n", r, r);
+            }
+        }
+        if (info.writes_depth) {
+            sb_puts(&sb, "    float depth [[depth(any)]];\n");
+        }
+        sb_puts(&sb, "};\n\n");
+    }
+
+    sb_appendf(&sb, "%s %s %s(",
+               stage == PS_DXBC_VERTEX ? "vertex" : "fragment",
+               stage == PS_DXBC_VERTEX ? "VSOut" : "PSOut",
+               fn_name);
+    int arg_n = 0;
+    if (stage == PS_DXBC_VERTEX) {
+        if (info.vs_input_count > 0) {
+            sb_puts(&sb, "\n    VSIn stage [[stage_in]]");
+            arg_n++;
+        }
+        if (info.uses_vertex_id) {
+            sb_appendf(&sb, "%s\n    uint sv_vid [[vertex_id]]", arg_n ? "," : "");
+            arg_n++;
+        }
+    } else {
+        if (in_reg_mask != 0 || pos_in_reg >= 0) {
+            sb_puts(&sb, "\n    PSIn stage [[stage_in]]");
+            arg_n++;
+        }
+        if (info.uses_front_face) {
+            sb_appendf(&sb, "%s\n    bool sv_ff [[front_facing]]", arg_n ? "," : "");
+            arg_n++;
+        }
+    }
+
+    for (uint32_t i = 0; i < 16; ++i) {
+        if (info.cb_mask & (1u << i)) {
+            sb_appendf(&sb, "%s\n    constant float4 *cb%u [[buffer(%u)]]", arg_n ? "," : "", i, i);
+            arg_n++;
+        }
+    }
+    for (uint32_t i = 0; i < 32; ++i) {
+        if (!(info.srv_mask & (1u << i))) continue;
+        const char *tt = "texture2d<float>";
+        if (info.depth_srv_mask & (1u << i)) {
+            tt = "depth2d<float>";
+        } else {
+            switch (info.srv_dim[i]) {
+                case PS_DXBC_DIM_TEXTURE2D:      tt = "texture2d<float>"; break;
+                case PS_DXBC_DIM_TEXTURECUBE:    tt = "texturecube<float>"; break;
+                case PS_DXBC_DIM_TEXTURE3D:      tt = "texture3d<float>"; break;
+                case PS_DXBC_DIM_TEXTURE1DARRAY: tt = "texture1d_array<float>"; break;
+                case PS_DXBC_DIM_TEXTURE1D:      tt = "texture1d<float>"; break;
+                case PS_DXBC_DIM_TEXTURE2DARRAY: tt = "texture2d_array<float>"; break;
+                default:
+                    set_err(err_out, err_cap, "Unsupported resource dim %u on t%u", info.srv_dim[i], i);
+                    return -1;
+            }
+        }
+        sb_appendf(&sb, "%s\n    %s t%u [[texture(%u)]]", arg_n ? "," : "", tt, i, i);
+        arg_n++;
+    }
+    for (uint32_t i = 0; i < 16; ++i) {
+        if (info.sampler_mask & (1u << i)) {
+            sb_appendf(&sb, "%s\n    sampler s%u [[sampler(%u)]]", arg_n ? "," : "", i, i);
+            arg_n++;
+        }
+    }
+    sb_puts(&sb, ") {\n");
+
+    for (uint32_t i = 0; i < info.temp_count; ++i) {
+        sb_appendf(&sb, "    float4 r%u = float4(0.0f);\n", i);
+    }
+    if (stage == PS_DXBC_VERTEX) {
+        for (uint32_t i = 0; i < info.vs_input_count; ++i) {
+            const PSDxbcInputAttr *a = &info.vs_inputs[i];
+            if (a->comp_type == PS_DXBC_COMP_UINT32 || a->comp_type == PS_DXBC_COMP_SINT32) {
+                sb_appendf(&sb, "    float4 v%u = as_type<float4>(stage.a%u);\n", a->reg, a->reg);
+            } else {
+                sb_appendf(&sb, "    float4 v%u = stage.a%u;\n", a->reg, a->reg);
+            }
+        }
+        if (info.uses_vertex_id && vid_in_reg >= 0) {
+            sb_appendf(&sb, "    float4 v%d = as_type<float4>(uint4(sv_vid, 0u, 0u, 0u));\n", vid_in_reg);
+        }
+        for (uint32_t r = 0; r < 32; ++r) {
+            if (out_reg_mask & (1u << r)) {
+                sb_appendf(&sb, "    float4 o%u = float4(0.0f);\n", r);
+            }
+        }
+    } else {
+        if (pos_in_reg >= 0) {
+            sb_appendf(&sb, "    float4 v%d = stage.v%d;\n", pos_in_reg, pos_in_reg);
+        }
+        for (uint32_t r = 0; r < 32; ++r) {
+            if (in_reg_mask & (1u << r)) {
+                sb_appendf(&sb, "    float4 v%u = stage.v%u;\n", r, r);
+            }
+        }
+        if (info.uses_front_face && ff_in_reg >= 0) {
+            sb_appendf(&sb, "    float4 v%d = as_type<float4>(uint4(sv_ff ? 0xffffffffu : 0u));\n", ff_in_reg);
+        }
+        for (uint32_t r = 0; r < 8; ++r) {
+            if (info.rtv_mask & (1u << r)) {
+                sb_appendf(&sb, "    float4 o%u = float4(0.0f);\n", r);
+            }
+        }
+        if (info.writes_depth) {
+            sb_puts(&sb, "    float oDepth = 0.0f;\n");
+        }
+    }
+
+    // Pass 2: Emit Body
+    int indent = 1;
+    p = 2;
+    while (p < word_cnt) {
+        uint32_t tok = words[p];
+        uint32_t op = tok & 0x7ffu;
+        if (op == OP_CUSTOMDATA) {
+            p += words[p + 1];
+            continue;
+        }
+        uint32_t len = (tok >> 24) & 0x7fu;
+        size_t end_p = p + len;
+        size_t q = p + 1;
+        if (tok & 0x80000000u) {
+            while (q < end_p) {
+                uint32_t et = words[q++];
+                if (!(et & 0x80000000u)) break;
+            }
+        }
+        p = end_p;
+
+        if (op == OP_NOP || (op >= 88u && op <= 106u)) continue;
+
+        info.instruction_count++;
+        int sat = (tok & 0x2000u) != 0;
+        int test_nz = ((tok >> 18) & 1u) != 0;
+
+        Operand a[6];
+        int argc = 0;
+        while (q < end_p) {
+            if (argc >= 6 || decode_operand(words, end_p, &q, &a[argc]) != 0) {
+                set_err(err_out, err_cap, "Operand decode failed on op %u", op);
+                return -1;
+            }
+            argc++;
+        }
+
+        char s0[160], s1[160], s2[160], s3[160], expr[512];
+
+        switch (op) {
+            case OP_RET: {
+                if (stage == PS_DXBC_VERTEX) {
+                    fmt_indent(&sb, indent); sb_puts(&sb, "VSOut _res;\n");
+                    for (uint32_t r = 0; r < 32; ++r) {
+                        if (!(out_reg_mask & (1u << r))) continue;
+                        fmt_indent(&sb, indent);
+                        if ((int)r == clip_out_reg)
+                            sb_appendf(&sb, "_res.clip%u = o%u.x;\n", r, r);
+                        else if ((int)r == single_uv_reg && !(occupied_zw & (1u << r)))
+                            sb_appendf(&sb, "_res.o%u = o%u.xyxy;\n", r, r);
+                        else
+                            sb_appendf(&sb, "_res.o%u = o%u;\n", r, r);
+                    }
+                    fmt_indent(&sb, indent); sb_puts(&sb, "return _res;\n");
+                } else {
+                    fmt_indent(&sb, indent); sb_puts(&sb, "PSOut _res;\n");
+                    for (uint32_t r = 0; r < 8; ++r) {
+                        if (info.rtv_mask & (1u << r)) {
+                            fmt_indent(&sb, indent);
+                            sb_appendf(&sb, "_res.o%u = o%u;\n", r, r);
+                        }
+                    }
+                    if (info.writes_depth) {
+                        fmt_indent(&sb, indent);
+                        sb_puts(&sb, "_res.depth = oDepth;\n");
+                    }
+                    fmt_indent(&sb, indent); sb_puts(&sb, "return _res;\n");
+                }
+                break;
+            }
+
+            case OP_MOV: {
+                fmt_src(&a[1], a[0].mask, VAL_FLOAT, s0, sizeof(s0));
+                emit_assign(&sb, indent, &a[0], sat, s0);
+                break;
+            }
+
+            case OP_MOVC: {
+                char lanes[5];
+                int n = mask_to_lanes(a[0].mask, lanes);
+                fmt_src(&a[1], a[0].mask, VAL_UINT,  s0, sizeof(s0));
+                fmt_src(&a[2], a[0].mask, VAL_FLOAT, s1, sizeof(s1));
+                fmt_src(&a[3], a[0].mask, VAL_FLOAT, s2, sizeof(s2));
+                if (n == 1) buf_fmt(expr, sizeof(expr), "((%s != 0u) ? %s : %s)", s0, s1, s2);
+                else buf_fmt(expr, sizeof(expr), "select(%s, %s, %s != %s(0u))", s2, s1, s0, vec_type("uint", n));
+                emit_assign(&sb, indent, &a[0], sat, expr);
+                break;
+            }
+
+            case OP_ADD:
+            case OP_MUL:
+            case OP_DIV: {
+                const char *sym = (op == OP_ADD) ? "+" : (op == OP_MUL ? "*" : "/");
+                fmt_src(&a[1], a[0].mask, VAL_FLOAT, s0, sizeof(s0));
+                fmt_src(&a[2], a[0].mask, VAL_FLOAT, s1, sizeof(s1));
+                buf_fmt(expr, sizeof(expr), "(%s %s %s)", s0, sym, s1);
+                emit_assign(&sb, indent, &a[0], sat, expr);
+                break;
+            }
+
+            case OP_MAD: {
+                fmt_src(&a[1], a[0].mask, VAL_FLOAT, s0, sizeof(s0));
+                fmt_src(&a[2], a[0].mask, VAL_FLOAT, s1, sizeof(s1));
+                fmt_src(&a[3], a[0].mask, VAL_FLOAT, s2, sizeof(s2));
+                buf_fmt(expr, sizeof(expr), "(%s * %s + %s)", s0, s1, s2);
+                emit_assign(&sb, indent, &a[0], sat, expr);
+                break;
+            }
+
+            case OP_MIN:
+            case OP_MAX: {
+                const char *fn = (op == OP_MIN) ? "min" : "max";
+                fmt_src(&a[1], a[0].mask, VAL_FLOAT, s0, sizeof(s0));
+                fmt_src(&a[2], a[0].mask, VAL_FLOAT, s1, sizeof(s1));
+                buf_fmt(expr, sizeof(expr), "%s(%s, %s)", fn, s0, s1);
+                emit_assign(&sb, indent, &a[0], sat, expr);
+                break;
+            }
+
+            case OP_DP2:
+            case OP_DP3:
+            case OP_DP4: {
+                uint8_t dmask = (op == OP_DP2) ? 0x3u : (op == OP_DP3 ? 0x7u : 0xfu);
+                char lanes[5];
+                int n = mask_to_lanes(a[0].mask, lanes);
+                fmt_src(&a[1], dmask, VAL_FLOAT, s0, sizeof(s0));
+                fmt_src(&a[2], dmask, VAL_FLOAT, s1, sizeof(s1));
+                if (n == 1) buf_fmt(expr, sizeof(expr), "dot(%s, %s)", s0, s1);
+                else buf_fmt(expr, sizeof(expr), "%s(dot(%s, %s))", vec_type("float", n), s0, s1);
+                emit_assign(&sb, indent, &a[0], sat, expr);
+                break;
+            }
+
+            case OP_RSQ:
+            case OP_SQRT:
+            case OP_LOG:
+            case OP_EXP:
+            case OP_FRC:
+            case OP_ROUND_NE:
+            case OP_ROUND_NI:
+            case OP_ROUND_PI:
+            case OP_ROUND_Z:
+            case OP_DERIV_RTX:
+            case OP_DERIV_RTX_COARSE:
+            case OP_DERIV_RTX_FINE:
+            case OP_DERIV_RTY:
+            case OP_DERIV_RTY_COARSE:
+            case OP_DERIV_RTY_FINE:
+            case OP_RCP: {
+                const char *fn = "rsqrt";
+                switch (op) {
+                    case OP_RSQ: fn = "rsqrt"; break;
+                    case OP_SQRT: fn = "sqrt"; break;
+                    case OP_LOG: fn = "log2"; break;
+                    case OP_EXP: fn = "exp2"; break;
+                    case OP_FRC: fn = "fract"; break;
+                    case OP_ROUND_NE: fn = "rint"; break;
+                    case OP_ROUND_NI: fn = "floor"; break;
+                    case OP_ROUND_PI: fn = "ceil"; break;
+                    case OP_ROUND_Z: fn = "trunc"; break;
+                    case OP_DERIV_RTX:
+                    case OP_DERIV_RTX_COARSE:
+                    case OP_DERIV_RTX_FINE: fn = "dfdx"; break;
+                    case OP_DERIV_RTY:
+                    case OP_DERIV_RTY_COARSE:
+                    case OP_DERIV_RTY_FINE: fn = "dfdy"; break;
+                    case OP_RCP: fn = NULL; break;
+                }
+                fmt_src(&a[1], a[0].mask, VAL_FLOAT, s0, sizeof(s0));
+                if (fn) buf_fmt(expr, sizeof(expr), "%s(%s)", fn, s0);
+                else buf_fmt(expr, sizeof(expr), "(1.0f / %s)", s0);
+                emit_assign(&sb, indent, &a[0], sat, expr);
+                break;
+            }
+
+            case OP_SINCOS: {
+                int has_sin = (a[0].type != OPER_NULL);
+                int has_cos = (a[1].type != OPER_NULL);
+                uint8_t m = has_sin ? a[0].mask : a[1].mask;
+                char lanes[5];
+                int n = mask_to_lanes(m, lanes);
+                fmt_src(&a[2], m, VAL_FLOAT, s0, sizeof(s0));
+                if (has_sin && has_cos) {
+                    fmt_indent(&sb, indent);
+                    sb_appendf(&sb, "{ %s _sc = %s;\n", vec_type("float", n), s0);
+                    emit_assign(&sb, indent + 1, &a[0], sat, "sin(_sc)");
+                    emit_assign(&sb, indent + 1, &a[1], sat, "cos(_sc)");
+                    fmt_indent(&sb, indent); sb_puts(&sb, "}\n");
+                } else if (has_sin) {
+                    buf_fmt(expr, sizeof(expr), "sin(%s)", s0);
+                    emit_assign(&sb, indent, &a[0], sat, expr);
+                } else if (has_cos) {
+                    buf_fmt(expr, sizeof(expr), "cos(%s)", s0);
+                    emit_assign(&sb, indent, &a[1], sat, expr);
+                }
+                break;
+            }
+
+            case OP_LT:
+            case OP_GE:
+            case OP_EQ:
+            case OP_NE: {
+                const char *cmp = (op == OP_LT) ? "<" : (op == OP_GE ? ">=" : (op == OP_EQ ? "==" : "!="));
+                char lanes[5];
+                int n = mask_to_lanes(a[0].mask, lanes);
+                fmt_src(&a[1], a[0].mask, VAL_FLOAT, s0, sizeof(s0));
+                fmt_src(&a[2], a[0].mask, VAL_FLOAT, s1, sizeof(s1));
+                if (n == 1)
+                    buf_fmt(expr, sizeof(expr), "as_type<float>((%s %s %s) ? 0xffffffffu : 0u)", s0, cmp, s1);
+                else
+                    buf_fmt(expr, sizeof(expr), "as_type<%s>(select(%s(0u), %s(0xffffffffu), %s %s %s))",
+                            vec_type("float", n), vec_type("uint", n), vec_type("uint", n), s0, cmp, s1);
+                emit_assign(&sb, indent, &a[0], 0, expr);
+                break;
+            }
+
+            case OP_IEQ:
+            case OP_IGE:
+            case OP_ILT:
+            case OP_INE:
+            case OP_ULT:
+            case OP_UGE: {
+                int uns = (op == OP_ULT || op == OP_UGE);
+                const char *cmp = (op == OP_IEQ) ? "==" :
+                                  (op == OP_INE) ? "!=" :
+                                  (op == OP_ILT || op == OP_ULT) ? "<" : ">=";
+                char lanes[5];
+                int n = mask_to_lanes(a[0].mask, lanes);
+                fmt_src(&a[1], a[0].mask, uns ? VAL_UINT : VAL_INT, s0, sizeof(s0));
+                fmt_src(&a[2], a[0].mask, uns ? VAL_UINT : VAL_INT, s1, sizeof(s1));
+                if (n == 1)
+                    buf_fmt(expr, sizeof(expr), "as_type<float>((%s %s %s) ? 0xffffffffu : 0u)", s0, cmp, s1);
+                else
+                    buf_fmt(expr, sizeof(expr), "as_type<%s>(select(%s(0u), %s(0xffffffffu), %s %s %s))",
+                            vec_type("float", n), vec_type("uint", n), vec_type("uint", n), s0, cmp, s1);
+                emit_assign(&sb, indent, &a[0], 0, expr);
+                break;
+            }
+
+            case OP_FTOI:
+            case OP_FTOU: {
+                char lanes[5];
+                int n = mask_to_lanes(a[0].mask, lanes);
+                fmt_src(&a[1], a[0].mask, VAL_FLOAT, s0, sizeof(s0));
+                buf_fmt(expr, sizeof(expr), "as_type<%s>(%s(%s))",
+                        vec_type("float", n),
+                        vec_type(op == OP_FTOI ? "int" : "uint", n), s0);
+                emit_assign(&sb, indent, &a[0], 0, expr);
+                break;
+            }
+
+            case OP_ITOF:
+            case OP_UTOF: {
+                char lanes[5];
+                int n = mask_to_lanes(a[0].mask, lanes);
+                fmt_src(&a[1], a[0].mask, op == OP_ITOF ? VAL_INT : VAL_UINT, s0, sizeof(s0));
+                buf_fmt(expr, sizeof(expr), "%s(%s)", vec_type("float", n), s0);
+                emit_assign(&sb, indent, &a[0], sat, expr);
+                break;
+            }
+
+            case OP_IADD:
+            case OP_IMAX:
+            case OP_IMIN:
+            case OP_UMAX:
+            case OP_UMIN: {
+                int uns = (op == OP_UMAX || op == OP_UMIN);
+                char lanes[5];
+                int n = mask_to_lanes(a[0].mask, lanes);
+                fmt_src(&a[1], a[0].mask, uns ? VAL_UINT : VAL_INT, s0, sizeof(s0));
+                fmt_src(&a[2], a[0].mask, uns ? VAL_UINT : VAL_INT, s1, sizeof(s1));
+                if (op == OP_IADD)
+                    buf_fmt(expr, sizeof(expr), "as_type<%s>(%s + %s)", vec_type("float", n), s0, s1);
+                else
+                    buf_fmt(expr, sizeof(expr), "as_type<%s>(%s(%s, %s))",
+                            vec_type("float", n), (op == OP_IMAX || op == OP_UMAX) ? "max" : "min", s0, s1);
+                emit_assign(&sb, indent, &a[0], 0, expr);
+                break;
+            }
+
+            case OP_INEG: {
+                char lanes[5];
+                int n = mask_to_lanes(a[0].mask, lanes);
+                fmt_src(&a[1], a[0].mask, VAL_INT, s0, sizeof(s0));
+                buf_fmt(expr, sizeof(expr), "as_type<%s>(-%s)", vec_type("float", n), s0);
+                emit_assign(&sb, indent, &a[0], 0, expr);
+                break;
+            }
+
+            case OP_IMAD:
+            case OP_UMAD: {
+                ValKind vk = (op == OP_UMAD) ? VAL_UINT : VAL_INT;
+                char lanes[5];
+                int n = mask_to_lanes(a[0].mask, lanes);
+                fmt_src(&a[1], a[0].mask, vk, s0, sizeof(s0));
+                fmt_src(&a[2], a[0].mask, vk, s1, sizeof(s1));
+                fmt_src(&a[3], a[0].mask, vk, s2, sizeof(s2));
+                buf_fmt(expr, sizeof(expr), "as_type<%s>(%s * %s + %s)", vec_type("float", n), s0, s1, s2);
+                emit_assign(&sb, indent, &a[0], 0, expr);
+                break;
+            }
+
+            case OP_IMUL:
+            case OP_UMUL: {
+                ValKind vk = (op == OP_UMUL) ? VAL_UINT : VAL_INT;
+                int has_hi = (a[0].type != OPER_NULL);
+                int has_lo = (a[1].type != OPER_NULL);
+                uint8_t m = has_lo ? a[1].mask : a[0].mask;
+                char lanes[5];
+                int n = mask_to_lanes(m, lanes);
+                fmt_src(&a[2], m, vk, s0, sizeof(s0));
+                fmt_src(&a[3], m, vk, s1, sizeof(s1));
+                if (has_hi && has_lo) {
+                    const char *it = vec_type(vk == VAL_UINT ? "uint" : "int", n);
+                    fmt_indent(&sb, indent);
+                    sb_appendf(&sb, "{ %s _ma = %s; %s _mb = %s;\n", it, s0, it, s1);
+                    buf_fmt(expr, sizeof(expr), "as_type<%s>(mulhi(_ma, _mb))", vec_type("float", n));
+                    emit_assign(&sb, indent + 1, &a[0], 0, expr);
+                    buf_fmt(expr, sizeof(expr), "as_type<%s>(_ma * _mb)", vec_type("float", n));
+                    emit_assign(&sb, indent + 1, &a[1], 0, expr);
+                    fmt_indent(&sb, indent); sb_puts(&sb, "}\n");
+                } else if (has_lo) {
+                    buf_fmt(expr, sizeof(expr), "as_type<%s>(%s * %s)", vec_type("float", n), s0, s1);
+                    emit_assign(&sb, indent, &a[1], 0, expr);
+                } else if (has_hi) {
+                    buf_fmt(expr, sizeof(expr), "as_type<%s>(mulhi(%s, %s))", vec_type("float", n), s0, s1);
+                    emit_assign(&sb, indent, &a[0], 0, expr);
+                }
+                break;
+            }
+
+            case OP_AND:
+            case OP_OR:
+            case OP_XOR: {
+                const char *sym = (op == OP_AND) ? "&" : (op == OP_OR ? "|" : "^");
+                char lanes[5];
+                int n = mask_to_lanes(a[0].mask, lanes);
+                fmt_src(&a[1], a[0].mask, VAL_UINT, s0, sizeof(s0));
+                fmt_src(&a[2], a[0].mask, VAL_UINT, s1, sizeof(s1));
+                buf_fmt(expr, sizeof(expr), "as_type<%s>(%s %s %s)", vec_type("float", n), s0, sym, s1);
+                emit_assign(&sb, indent, &a[0], 0, expr);
+                break;
+            }
+
+            case OP_NOT: {
+                char lanes[5];
+                int n = mask_to_lanes(a[0].mask, lanes);
+                fmt_src(&a[1], a[0].mask, VAL_UINT, s0, sizeof(s0));
+                buf_fmt(expr, sizeof(expr), "as_type<%s>(~%s)", vec_type("float", n), s0);
+                emit_assign(&sb, indent, &a[0], 0, expr);
+                break;
+            }
+
+            case OP_ISHL:
+            case OP_ISHR:
+            case OP_USHR: {
+                char lanes[5];
+                int n = mask_to_lanes(a[0].mask, lanes);
+                fmt_src(&a[1], a[0].mask, op == OP_ISHR ? VAL_INT : VAL_UINT, s0, sizeof(s0));
+                fmt_src(&a[2], a[0].mask, VAL_UINT, s1, sizeof(s1));
+                if (op == OP_ISHL)
+                    buf_fmt(expr, sizeof(expr), "as_type<%s>(%s << (%s & %s(31u)))",
+                            vec_type("float", n), s0, s1, vec_type("uint", n));
+                else
+                    buf_fmt(expr, sizeof(expr), "as_type<%s>(%s >> (%s & %s(31u)))",
+                            vec_type("float", n), s0, s1, vec_type("uint", n));
+                emit_assign(&sb, indent, &a[0], 0, expr);
+                break;
+            }
+
+            case OP_BFI: {
+                char lanes[5];
+                int n = mask_to_lanes(a[0].mask, lanes);
+                if (n == 1) {
+                    fmt_src(&a[1], a[0].mask, VAL_UINT, s0, sizeof(s0));
+                    fmt_src(&a[2], a[0].mask, VAL_UINT, s1, sizeof(s1));
+                    fmt_src(&a[3], a[0].mask, VAL_UINT, s2, sizeof(s2));
+                    fmt_src(&a[4], a[0].mask, VAL_UINT, s3, sizeof(s3));
+                    buf_fmt(expr, sizeof(expr), "as_type<float>(ps_bfi(%s, %s, %s, %s))", s0, s1, s2, s3);
+                    emit_assign(&sb, indent, &a[0], 0, expr);
+                } else {
+                    for (int lane = 0; lane < 4; ++lane) {
+                        uint8_t lm = (uint8_t)(1u << lane);
+                        if (!(a[0].mask & lm)) continue;
+                        Operand d = a[0]; d.mask = lm;
+                        fmt_src(&a[1], lm, VAL_UINT, s0, sizeof(s0));
+                        fmt_src(&a[2], lm, VAL_UINT, s1, sizeof(s1));
+                        fmt_src(&a[3], lm, VAL_UINT, s2, sizeof(s2));
+                        fmt_src(&a[4], lm, VAL_UINT, s3, sizeof(s3));
+                        buf_fmt(expr, sizeof(expr), "as_type<float>(ps_bfi(%s, %s, %s, %s))", s0, s1, s2, s3);
+                        emit_assign(&sb, indent, &d, 0, expr);
+                    }
+                }
+                break;
+            }
+
+            case OP_DISCARD: {
+                fmt_src(&a[0], 1u, VAL_UINT, s0, sizeof(s0));
+                fmt_indent(&sb, indent);
+                sb_appendf(&sb, "if (%s %s 0u) discard_fragment();\n", s0, test_nz ? "!=" : "==");
+                break;
+            }
+
+            case OP_IF: {
+                fmt_src(&a[0], 1u, VAL_UINT, s0, sizeof(s0));
+                fmt_indent(&sb, indent);
+                sb_appendf(&sb, "if (%s %s 0u) {\n", s0, test_nz ? "!=" : "==");
+                indent++;
+                break;
+            }
+            case OP_ELSE: {
+                if (indent > 1) indent--;
+                fmt_indent(&sb, indent);
+                sb_puts(&sb, "} else {\n");
+                indent++;
+                break;
+            }
+            case OP_ENDIF: {
+                if (indent > 1) indent--;
+                fmt_indent(&sb, indent);
+                sb_puts(&sb, "}\n");
+                break;
+            }
+            case OP_LOOP: {
+                fmt_indent(&sb, indent);
+                sb_puts(&sb, "while (true) {\n");
+                indent++;
+                break;
+            }
+            case OP_ENDLOOP: {
+                if (indent > 1) indent--;
+                fmt_indent(&sb, indent);
+                sb_puts(&sb, "}\n");
+                break;
+            }
+            case OP_BREAK: {
+                fmt_indent(&sb, indent);
+                sb_puts(&sb, "break;\n");
+                break;
+            }
+            case OP_BREAKC: {
+                fmt_src(&a[0], 1u, VAL_UINT, s0, sizeof(s0));
+                fmt_indent(&sb, indent);
+                sb_appendf(&sb, "if (%s %s 0u) break;\n", s0, test_nz ? "!=" : "==");
+                break;
+            }
+            case OP_CONTINUE: {
+                fmt_indent(&sb, indent);
+                sb_puts(&sb, "continue;\n");
+                break;
+            }
+            case OP_CONTINUEC: {
+                fmt_src(&a[0], 1u, VAL_UINT, s0, sizeof(s0));
+                fmt_indent(&sb, indent);
+                sb_appendf(&sb, "if (%s %s 0u) continue;\n", s0, test_nz ? "!=" : "==");
+                break;
+            }
+
+            case OP_SAMPLE:
+            case OP_SAMPLE_L:
+            case OP_SAMPLE_B:
+            case OP_SAMPLE_C:
+            case OP_SAMPLE_C_LZ: {
+                uint32_t tid = a[2].idx_val[0];
+                uint32_t sid = a[3].idx_val[0];
+                uint8_t dim = (tid < 32) ? info.srv_dim[tid] : PS_DXBC_DIM_TEXTURE2D;
+                int is_cmp = (op == OP_SAMPLE_C || op == OP_SAMPLE_C_LZ);
+                int has_lod = (op == OP_SAMPLE_L);
+                int has_bias = (op == OP_SAMPLE_B);
+
+                char rswz[5];
+                int rn = 0;
+                for (int lane = 0; lane < 4; ++lane) {
+                    if (a[0].mask & (1u << lane)) rswz[rn++] = LANES[a[2].swz[lane]];
+                }
+                rswz[rn] = '\0';
+
+                char call[320];
+                if (is_cmp) {
+                    fmt_src(&a[1], 0x3u, VAL_FLOAT, s0, sizeof(s0));
+                    fmt_src(&a[4], 0x1u, VAL_FLOAT, s1, sizeof(s1));
+                    if (op == OP_SAMPLE_C_LZ)
+                        buf_fmt(call, sizeof(call), "float4(t%u.sample_compare(s%u, %s, %s, level(0)))", tid, sid, s0, s1);
+                    else
+                        buf_fmt(call, sizeof(call), "float4(t%u.sample_compare(s%u, %s, %s))", tid, sid, s0, s1);
+                } else if (dim == PS_DXBC_DIM_TEXTURE1DARRAY) {
+                    fmt_src(&a[1], 0x1u, VAL_FLOAT, s0, sizeof(s0));
+                    fmt_src(&a[1], 0x2u, VAL_FLOAT, s1, sizeof(s1));
+                    buf_fmt(call, sizeof(call), "t%u.sample(s%u, %s, uint(rint(%s)))", tid, sid, s0, s1);
+                } else if (dim == PS_DXBC_DIM_TEXTURECUBE || dim == PS_DXBC_DIM_TEXTURE3D) {
+                    fmt_src(&a[1], 0x7u, VAL_FLOAT, s0, sizeof(s0));
+                    if (has_lod) {
+                        fmt_src(&a[4], 0x1u, VAL_FLOAT, s1, sizeof(s1));
+                        buf_fmt(call, sizeof(call), "t%u.sample(s%u, %s, level(%s))", tid, sid, s0, s1);
+                    } else if (has_bias) {
+                        fmt_src(&a[4], 0x1u, VAL_FLOAT, s1, sizeof(s1));
+                        buf_fmt(call, sizeof(call), "t%u.sample(s%u, %s, bias(%s))", tid, sid, s0, s1);
+                    } else {
+                        buf_fmt(call, sizeof(call), "t%u.sample(s%u, %s)", tid, sid, s0);
+                    }
+                } else {
+                    fmt_src(&a[1], 0x3u, VAL_FLOAT, s0, sizeof(s0));
+                    if (has_lod) {
+                        fmt_src(&a[4], 0x1u, VAL_FLOAT, s1, sizeof(s1));
+                        buf_fmt(call, sizeof(call), "t%u.sample(s%u, %s, level(%s))", tid, sid, s0, s1);
+                    } else if (has_bias) {
+                        fmt_src(&a[4], 0x1u, VAL_FLOAT, s1, sizeof(s1));
+                        buf_fmt(call, sizeof(call), "t%u.sample(s%u, %s, bias(%s))", tid, sid, s0, s1);
+                    } else if (stage == PS_DXBC_VERTEX) {
+                        buf_fmt(call, sizeof(call), "t%u.sample(s%u, %s, level(0.0f))", tid, sid, s0);
+                    } else {
+                        buf_fmt(call, sizeof(call), "t%u.sample(s%u, %s)", tid, sid, s0);
+                    }
+                }
+
+                // D3D reads zero from a NULL SRV (including implicit unbinds).
+                // Test before sampling and swizzle the four-lane result.
+                buf_fmt(expr, sizeof(expr), "(is_null_texture(t%u) ? float4(0.0f) : %s).%s", tid, call, rswz);
+                emit_assign(&sb, indent, &a[0], sat, expr);
+                break;
+            }
+
+            case OP_LD: {
+                uint32_t tid = a[2].idx_val[0];
+                char rswz[5];
+                int rn = 0;
+                for (int lane = 0; lane < 4; ++lane) {
+                    if (a[0].mask & (1u << lane)) rswz[rn++] = LANES[a[2].swz[lane]];
+                }
+                rswz[rn] = '\0';
+                fmt_src(&a[1], 0x3u, VAL_INT, s0, sizeof(s0));
+                fmt_src(&a[1], 0x8u, VAL_INT, s1, sizeof(s1));
+                char call[320];
+                buf_fmt(call, sizeof(call), "t%u.read(uint2(%s), uint(%s))", tid, s0, s1);
+                buf_fmt(expr, sizeof(expr), "(is_null_texture(t%u) ? float4(0.0f) : %s).%s", tid, call, rswz);
+                emit_assign(&sb, indent, &a[0], sat, expr);
+                break;
+            }
+
+            default:
+                set_err(err_out, err_cap, "Unsupported DXBC opcode %u", op);
+                return -1;
+        }
+    }
+
+    sb_puts(&sb, "}\n");
+
+    if (info_out) *info_out = info;
+    if (msl_len_out) *msl_len_out = sb.len;
+    if (sb.overflow) {
+        set_err(err_out, err_cap, "MSL output buffer too small (need %zu bytes)", sb.len + 1);
+        return -2;
+    }
+    return 0;
+}

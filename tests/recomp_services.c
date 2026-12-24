@@ -1,0 +1,1044 @@
+// Exercise the real Win64 ABI in a temporary directory, without a game or Steam session.
+#include "../src/recomp/recomp_win32.c"
+#include "../src/recomp/recomp_fmod.c"
+#include "../src/graphics/texture_bc.h"
+#include "../src/graphics/metal_blend.h"
+#include "../src/graphics/frame_timing.h"
+#include "../src/graphics/metal_cache.h"
+#include "../src/graphics/render_size.h"
+#include <assert.h>
+
+// Synthetic branch targets let us test dispatch without a mapped game image.
+static void count_jump(CPU *c) { ++c->rax; }
+const GFunc gfuncs[]={{0x140000100ULL,count_jump},{0x140000125ULL,count_jump}};
+const GSection gsections[1]={0};
+const GImport gimports[1]={0};
+const int ngfuncs=2, ngsections=0, ngimports=0;
+const uint64_t gimage_base=0x140000000ULL, gimage_size=0x1000, gentry=0;
+const uint64_t gtls_start=0,gtls_end=0,gtls_index=0;
+#define PTR(x) ((uint64_t)(uintptr_t)(x))
+#define ROAM L"C:\\Users\\Player\\AppData\\Roaming\\"
+#define PROFILE ROAM L"DarkSoulsII\\00000001"
+#define K(f) I_kernel32_dll_##f(&c)
+#define W(f) I_ws2_32_dll_##f(&c)
+
+void call_ind_tail(CPU *c);
+void rt_arxan_ret_tail(CPU *c);
+void rt_arxan_ret(CPU *c,uint64_t target);
+
+static void test_shared_return(void) {
+    uint64_t stack[4]={0};
+    CPU c={0};
+    c.resume_at=c.ret_target=gfuncs[1].addr;
+    c.resume_rsp=c.rsp=PTR(stack+1);
+    // At the original depth the caller resumes the continuation itself.
+    call_ind_tail(&c);
+    call_ind_slow(&c,c.ret_target);
+    rt_arxan_ret_tail(&c);
+    rt_arxan_ret(&c,c.ret_target);
+    assert(!c.rax && c.rsp==PTR(stack+1));
+    // A branch to that address from a nested frame must still execute.
+    c.rsp-=8;
+    call_ind_tail(&c);
+    call_ind_slow(&c,c.ret_target);
+    rt_arxan_ret_tail(&c);
+    rt_arxan_ret(&c,c.ret_target);
+    assert(c.rax==4 && c.rsp==PTR(stack));
+    c.rsp=c.resume_rsp;
+    c.ret_target=gfuncs[0].addr;
+    call_ind_tail(&c);
+    assert(c.rax==5 && c.resume_at==gfuncs[1].addr);
+}
+
+typedef struct { uint64_t hs[2]; unsigned count,all; } WaitArgs;
+static DWORD WINAPI run_wait(void *p) {
+    WaitArgs *args=p;
+    return wait_handles_impl(args->count,args->hs,args->all,3000,GetCurrentThreadId(),0);
+}
+
+static void await_waiters(unsigned expected) {
+    DWORD start=GetTickCount();
+    for (;;) {
+        unsigned count=0;
+        ps_mutex_lock(&g_sync_lock);
+        for (PendingWait *w=pending_waits; w; w=w->next)
+            if (w->result==0x102u) ++count;
+        ps_mutex_unlock(&g_sync_lock);
+        if (count==expected) return;
+        assert(GetTickCount()-start<2000);
+        Sleep(1);
+    }
+}
+
+static void test_pulse(int manual) {
+    CPU c={0};
+    c.rdx=manual; K(CreateEventW); uint64_t ev=c.rax;
+    c.rcx=ev; K(PulseEvent); assert(c.rax);
+    assert(wait_handles_impl(1,&ev,0,0,1,0)==WAIT_TIMEOUT);
+    c.rdx=1; K(CreateEventW); uint64_t other=c.rax;
+    WaitArgs args={{other,ev},2,0};
+    HANDLE threads[2];
+    for (int i=0;i<2;++i) {
+        threads[i]=CreateThread(NULL,0,run_wait,&args,0,NULL);
+        assert(threads[i]);
+    }
+    await_waiters(2);
+    c.rcx=ev; K(PulseEvent); assert(c.rax);
+    await_waiters(manual ? 0 : 1);
+    if (!manual) K(PulseEvent);
+    assert(WaitForMultipleObjects(2,threads,TRUE,3000)==WAIT_OBJECT_0);
+    for (int i=0;i<2;++i) {
+        DWORD code;
+        assert(GetExitCodeThread(threads[i],&code) && code==1);
+        CloseHandle(threads[i]);
+    }
+    args.all=1;
+    HANDLE all=CreateThread(NULL,0,run_wait,&args,0,NULL);
+    await_waiters(1);
+    c.rcx=ev; K(PulseEvent);
+    c.rcx=other; K(SetEvent);
+    c.rcx=ev; K(PulseEvent);
+    DWORD code;
+    assert(WaitForSingleObject(all,3000)==WAIT_OBJECT_0 && GetExitCodeThread(all,&code) && code==0);
+    CloseHandle(all);
+    assert(wait_handles_impl(1,&ev,0,0,1,0)==WAIT_TIMEOUT);
+    c.rcx=ev; K(CloseHandle);
+    c.rcx=other; K(CloseHandle);
+}
+
+static void test_targeted_waits(void) {
+    CPU c={0};
+    c.rdx=0; c.r8=3; K(CreateSemaphoreW); uint64_t sem=c.rax;
+    c.rdx=1; c.r8=0; K(CreateEventW); uint64_t gate=c.rax;
+    c.rdx=0; K(CreateEventW); uint64_t unrelated=c.rax;
+    WaitArgs args[5]={{{sem,gate},2,1},{{sem},1,0},{{sem},1,0},{{sem},1,0},{{unrelated},1,0}};
+    HANDLE threads[5];
+    for (unsigned i=0;i<5;i++) {
+        threads[i]=CreateThread(NULL,0,run_wait,&args[i],0,NULL);
+        assert(threads[i]);
+        await_waiters(i+1);
+    }
+
+    // A blocked wait-all must not take permits from ready waiters.
+    c.rcx=sem; c.rdx=2; c.r8=0; K(ReleaseSemaphore);
+    assert(WaitForMultipleObjects(2,threads+1,TRUE,2000)==WAIT_OBJECT_0);
+    await_waiters(3);
+    assert(wait_handles_impl(1,&sem,0,1,1,0)==WAIT_TIMEOUT);
+    c.rcx=gate; K(SetEvent);
+    c.rcx=sem; K(ReleaseSemaphore);
+    assert(WaitForSingleObject(threads[0],2000)==WAIT_OBJECT_0);
+    assert(WaitForSingleObject(threads[3],2000)==WAIT_OBJECT_0);
+    await_waiters(1);
+    c.rcx=unrelated; K(SetEvent); K(ResetEvent);
+    assert(WaitForMultipleObjects(5,threads,TRUE,2000)==WAIT_OBJECT_0);
+    for (unsigned i=0;i<5;i++) {
+        DWORD code;
+        assert(GetExitCodeThread(threads[i],&code) && code==0);
+        CloseHandle(threads[i]);
+    }
+    assert(!pending_waits && wait_tail==&pending_waits);
+    c.rcx=sem; K(CloseHandle);
+    c.rcx=gate; K(CloseHandle);
+    c.rcx=unrelated; K(CloseHandle);
+}
+
+static void test_metal_cache(void) {
+    static PSPsoCache c;
+    PSPsoKey k = {.vs=1, .blend=3, .rtv_fmt={80}};
+    uint32_t strides[15] = {32, 64, 16};
+    PSPsoSetInputs(&k, 2, 5, strides);
+    for (unsigned i=1; i<=512; ++i) {
+        k.ps = 10+i;
+        assert(!PSPsoFind(&c, &k));
+        assert(PSPsoInsert(&c, &k) == i);
+    }
+    strides[1] = 128; // stream 1 is left over from an unrelated layout
+    PSPsoSetInputs(&k, 2, 5, strides);
+    for (unsigned pass=0; pass<10; ++pass) {
+        for (unsigned i=1; i<=512; ++i) {
+            k.ps = 10+i;
+            assert(PSPsoFind(&c, &k) == i);
+        }
+    }
+    assert(c.builds==512 && !c.evictions && c.hits==5120);
+    PSPsoKey other = k;
+    other.strides[2] = 48;
+    assert(PSPsoBucket(&other)==PSPsoBucket(&k) && !PSPsoFind(&c, &other));
+    unsigned collision = PSPsoInsert(&c, &other);
+    assert(PSPsoFind(&c, &k)==512 && PSPsoFind(&c, &other)==collision);
+    assert(PSPsoUses(&c.slots[512], 2) && !PSPsoUses(&c.slots[512], 99));
+    PSPsoRemove(&c, 512);
+    assert(!PSPsoFind(&c, &k) && PSPsoFind(&c, &other)==collision);
+    assert(PSPsoInsert(&c, &k)==512);
+    for (unsigned i=c.count+1; i<=PS_PSO_CACHE_MAX; ++i) {
+        k.ps = 10+i;
+        assert(PSPsoInsert(&c, &k)==i);
+    }
+    k.ps = 11;
+    assert(PSPsoFind(&c, &k)==1);
+    k.ps = 12345;
+    assert(PSPsoInsert(&c, &k)==2 && c.evictions==1);
+    k.ps = 12;
+    assert(!PSPsoFind(&c, &k));
+    k.ps = 11;
+    assert(PSPsoFind(&c, &k)==1 && c.count==PS_PSO_CACHE_MAX);
+    for (unsigned i=1; i<=c.used; ++i) PSPsoRemove(&c, i);
+    assert(!c.count && !c.newest && !c.oldest && !PSPsoFind(&c, &k));
+
+    PSBufferPool p={0};
+    assert(!PSBufferReturn(&p,0) && !PSBufferReturn(&p,PS_BUF_SINGLE_MAX+1));
+    for (unsigned i=1; i<=PS_BUF_POOL_MAX; ++i) assert(PSBufferReturn(&p, ((i & 511u) + 1u) * 16u)==i);
+    assert(!PSBufferReturn(&p, 16) && !PSBufferTake(&p, 15));
+    for (unsigned i=1; i<=PS_BUF_POOL_MAX; ++i) assert(PSBufferTake(&p, ((i & 511u) + 1u) * 16u)!=0);
+    assert(!p.bytes && !PSBufferTake(&p, 16));
+    for (unsigned i=0; i<PS_BUF_POOL_BYTES/PS_BUF_SINGLE_MAX; ++i)
+        assert(PSBufferReturn(&p, PS_BUF_SINGLE_MAX));
+    assert(!PSBufferReturn(&p, 16) && PSBufferTake(&p, PS_BUF_SINGLE_MAX));
+    assert(PSBufferReturn(&p, 16));
+
+    PSEncoderBindings b={0};
+    assert(PSBindChanged(&b,&b.cb[0][1],2) && !PSBindChanged(&b,&b.cb[0][1],2));
+    assert(PSBindChanged(&b,&b.cb[1][1],2)); // other shader stage
+    assert(PSBindChanged(&b,&b.cb[0][1],3)); // renamed storage
+    assert(PSBindChanged(&b,&b.cb[0][1],1)); // restore default
+    assert(PSVertexBindChanged(&b,0,9,16) && !PSVertexBindChanged(&b,0,9,16));
+    assert(PSVertexBindChanged(&b,0,9,32) && b.skipped==2);
+}
+
+static void test_frame_timing(void) {
+    PSTimingSeries t={0};
+    assert(!PSTimingSummarize(&t).mean);
+    PSTimingTick(&t,10.0);
+    PSTimingTick(&t,9.0);
+    PSTimingTick(&t,10.0);
+    PSTimingTick(&t,10.050);
+    assert(t.count==1 && PSTimingSummarize(&t).over25==1);
+    for (unsigned i=0;i<PS_TIMING_WINDOW;i++)
+        PSTimingAdd(&t,i<12 ? 0.033 : 0.016);
+    PSTimingSummary s=PSTimingSummarize(&t);
+    assert(t.count==240 && s.over25==12 && s.p95==16 && s.max==33);
+    assert(s.mean>16.84 && s.mean<16.86);
+
+    PSFrameTiming frames={0};
+    PSTimingSubmit(&frames, 1, (PSFrameCost){.draws=1});
+    PSTimingSubmit(&frames, 1.5, (PSFrameCost){.draws=800});
+    PSTimingSubmit(&frames, 1.5, (PSFrameCost){.draws=5});
+    assert(frames.submitted.count==1 && PSTimingWorst(&frames).draws==800);
+    frames.submitted.previous=0;
+    PSTimingSubmit(&frames, 30, (PSFrameCost){.draws=999});
+    assert(frames.submitted.count==1 && PSTimingWorst(&frames).draws==800);
+    for (unsigned i=1; i<=PS_TIMING_WINDOW; ++i)
+        PSTimingSubmit(&frames, 30+i*0.016+(i>=20 ? 0.1 : 0), (PSFrameCost){.draws=i});
+    assert(PSTimingWorst(&frames).draws==20);
+    assert(frames.bursts==2 && frames.hitches[1].peak.draws==800);
+
+    // Let a streaming burst straddle the ring wrap. Its longest frame has
+    // no reads itself, but follows archive traffic and texture creation.
+    PSFrameTiming travel={0};
+    double now=1;
+    PSTimingSubmit(&travel,now,(PSFrameCost){0});
+    for (unsigned i=1;i<=240;++i)
+        PSTimingSubmit(&travel,now+=0.016,(PSFrameCost){
+            .archiveBytes=i==120 ? 999 : i==240 ? 65536 : 0,.textures=i==239 ? 3u : 0u});
+    PSTimingSubmit(&travel,now+=0.04,(PSFrameCost){.scene=1,.archiveBytes=32});
+    PSTimingSubmit(&travel,now+=0.08,(PSFrameCost){.scene=1,.draws=123,.newBuffers=7});
+    PSTimingSubmit(&travel,now+=0.05,(PSFrameCost){.scene=1,.draws=345});
+    assert(travel.bursts==1 && travel.hitches[0].slowFrames==3);
+    assert(travel.scenePeak.frame==243 && travel.scenePeak.peak.draws==123);
+    assert(travel.scenePeak.priorBytes==65568 && travel.scenePeak.priorTextures==3);
+    assert(!travel.scenePeak.peak.archiveBytes && travel.hitches[0].peak.newBuffers==7);
+    for (unsigned i=0;i<5;++i) {
+        for (unsigned j=0;j<70;++j) PSTimingSubmit(&travel,now+=0.016,(PSFrameCost){0});
+        PSTimingSubmit(&travel,now+=0.10,(PSFrameCost){.scene=1,.draws=500+i});
+    }
+    assert(travel.bursts==6 && travel.hitches[0].peak.draws==504);
+    assert(travel.hitches[3].peak.draws==501 && travel.scenePeak.frame==243);
+    PSTimingSubmit(&travel,now+=0.016,(PSFrameCost){.archiveBytes=1024});
+    travel.submitted.previous=0;
+    PSTimingSubmit(&travel,now+=120,(PSFrameCost){.archiveBytes=4096});
+    PSTimingSubmit(&travel,now+=0.12,(PSFrameCost){.scene=1});
+    assert(travel.bursts==7 && !travel.hitches[0].priorBytes && travel.scenePeak.frame==243);
+}
+
+static void test_cursor(void) {
+    CPU c={0};
+    PSRecompThreadState state={0};
+    int32_t point[2]={0};
+    c.thread=&state;
+    c.rcx=PTR(point);
+    I_user32_dll_GetCursorPos(&c);
+    assert(c.rax && point[0]==640 && point[1]==360);
+    point[0]=-9; point[1]=900;
+    c.rcx=MAIN_HWND; c.rdx=PTR(point);
+    I_user32_dll_ClientToScreen(&c);
+    assert(c.rax && point[0]==-9 && point[1]==900);
+    I_user32_dll_ScreenToClient(&c);
+    assert(c.rax && point[0]==-9 && point[1]==900);
+    c.rcx=(uint32_t)point[0]; c.rdx=point[1];
+    I_user32_dll_SetCursorPos(&c);
+    assert(c.rax);
+    c.rcx=PTR(point);
+    I_user32_dll_GetCursorPos(&c);
+    assert(c.rax && point[0]==0 && point[1]==719);
+    c.rcx=101; c.rdx=67;
+    I_user32_dll_SetCursorPos(&c);
+    c.rcx=PTR(point);
+    I_user32_dll_GetCursorPos(&c);
+    assert(c.rax && point[0]==101 && point[1]==67);
+    c.rcx=0; c.rdx=PTR(point);
+    I_user32_dll_ClientToScreen(&c);
+    assert(!c.rax && state.last_error==1400);
+    c.rcx=MAIN_HWND; c.rdx=0;
+    I_user32_dll_ClientToScreen(&c);
+    assert(!c.rax && state.last_error==87);
+    c.rcx=640; c.rdx=360;
+    I_user32_dll_SetCursorPos(&c);
+}
+
+static void test_render_size(void) {
+    PSRenderSize fit = PSChooseRenderSize(1206,2622,1,PS_FIT,PS_NATIVE);
+    PSRenderSize wide = PSChooseRenderSize(2622,1206,1,PS_WIDE,PS_NATIVE);
+    PSRenderSize half = PSChooseRenderSize(1206,2622,1,PS_WIDE,PS_HALF);
+    PSRenderSize fill = PSChooseRenderSize(1206,2622,1,PS_FILL,PS_NATIVE);
+    PSRenderSize portrait = PSChooseRenderSize(2622,1206,0,PS_WIDE,PS_HALF);
+    assert(fit.width == 2144 && fit.height == 1206);
+    assert(wide.width == 2622 && wide.height == 1206);
+    assert(half.width == 1311 && half.height == 603);
+    assert(fill.width == 2622 && fill.height == 1475);
+    assert(portrait.mode == PS_FIT && portrait.width == 800 && portrait.height == 450);
+    assert(PSChooseRenderSize(1206,2622,1,PS_FIT,PS_TWO_THIRDS).height == 804);
+    assert(PSChooseRenderSize(1206,2622,1,PS_WIDE,PS_THREE_QUARTERS).width == 1967);
+    assert(PSChooseRenderSize(0,0,1,PS_WIDE,PS_NATIVE).height == 720);
+    assert(PSChooseRenderSize(1206,2622,1,PS_FIT,99).width == 1280);
+    assert(PSChooseRenderSize(2048,1536,1,PS_WIDE,PS_NATIVE).mode == PS_FIT);
+
+    CPU c={0};
+    uint32_t rect[4]={0}, point[2]={0};
+    uint8_t windowed=0;
+    g_d3d_rt_ptr->display_width = wide.width;
+    g_d3d_rt_ptr->display_height = wide.height;
+    center_cursor();
+    c.rcx=PTR(point);
+    I_user32_dll_GetCursorPos(&c);
+    assert(point[0]==1311 && point[1]==603);
+    c.rcx=MAIN_HWND; c.rdx=PTR(rect);
+    I_user32_dll_GetClientRect(&c);
+    assert(rect[2]==2622 && rect[3]==1206);
+    c.rcx=0; I_user32_dll_GetSystemMetrics(&c); assert(c.rax==2622);
+    c.rcx=1; I_user32_dll_GetSystemMetrics(&c); assert(c.rax==1206);
+    c.rdx=PTR(point); c.r8=PTR(point+1); c.r9=PTR(&windowed);
+    scholar_window_size(&c);
+    assert(c.rax && windowed && point[0]==2622 && point[1]==1206);
+    g_d3d_rt_ptr->display_width = 1280;
+    g_d3d_rt_ptr->display_height = 720;
+    center_cursor();
+}
+
+static unsigned locale_calls;
+static void check_locale(CPU *c) {
+    assert(!wcscmp((WCHAR *)(uintptr_t)c->rcx,L"00000409"));
+    ++locale_calls;
+    c->rax=0;
+}
+
+static void test_file_offsets(void) {
+    CPU c={0};
+    PSRecompThreadState state={0};
+    uint64_t stack[8]={0};
+    c.thread=&state; c.rsp=PTR(stack);
+    WCHAR name[260],second[260];
+    c.rcx=PTR(L"C:\\Temp\\"); c.rdx=PTR(L"abcdef"); c.r9=PTR(name);
+    K(GetTempFileNameW);
+    assert(c.rax && !wcsncmp(name,L"C:\\Temp\\abc",11));
+    c.r9=PTR(second); K(GetTempFileNameW);
+    assert(c.rax && wcscmp(name,second));
+    c.rcx=PTR(second); K(DeleteFileW); assert(c.rax);
+    c.rcx=PTR(L"C:\\Temp"); c.rdx=PTR(L"abc"); c.r8=0x9abc;
+    K(GetTempFileNameW); assert(c.rax==0x9abc && !wcscmp(second,L"C:\\Temp\\abc9ABC.tmp"));
+    c.rcx=PTR(second); K(GetFileAttributesW); assert(c.rax==0xffffffffu);
+    c.rcx=PTR(L"C:\\Game"); c.r8=0; K(GetTempFileNameW); assert(!c.rax);
+    c.rcx=0; c.rdx=0; c.r8=0; c.r9=0;
+    K(CreateEventW); uint64_t ev=c.rax;
+    stack[5]=OPEN_EXISTING; stack[6]=FILE_FLAG_OVERLAPPED;
+    c.rcx=PTR(name); c.rdx=GENERIC_READ|GENERIC_WRITE; K(CreateFileW);
+    uint64_t file=c.rax; assert(file!=~0ULL);
+    OVERLAPPED ov={0}; ov.hEvent=(HANDLE)(uintptr_t)ev;
+    uint32_t n=0;
+    stack[5]=PTR(&ov);
+    c.rcx=file; c.rdx=PTR("CD"); c.r8=2; c.r9=PTR(&n);
+    ov.Offset=2; K(WriteFile); assert(c.rax && n==2 && !ov.Internal && ov.InternalHigh==2);
+    assert(wait_handles_impl(1,&ev,0,0,1,0)==0);
+    ov.Offset=0; c.rdx=PTR("AB"); K(WriteFile); assert(c.rax);
+    ov.Offset=ov.OffsetHigh=0xffffffffu; c.rdx=PTR("EF"); K(WriteFile); assert(c.rax);
+    c.rdx=PTR(&ov); c.r8=PTR(&n); c.r9=0; n=0;
+    K(GetOverlappedResult); assert(c.rax && n==2);
+    c.rdx=0; c.r8=0; c.r9=FILE_CURRENT; K(SetFilePointer); assert(!c.rax);
+    char data[6]={0};
+    ov.Offset=ov.OffsetHigh=0; c.rdx=PTR(data); c.r8=sizeof data; c.r9=PTR(&n);
+    K(ReadFile); assert(c.rax && n==6 && !memcmp(data,"ABCDEF",6));
+    K(CloseHandle); c.rcx=ev; K(CloseHandle);
+    c.rcx=PTR(name); K(DeleteFileW); assert(c.rax);
+}
+
+static void test_archive_reads(void) {
+    enum { chunk=65536 };
+    uint64_t offset=0;
+    GuestHandle plan={.archive=1,.size=8*chunk+64};
+    assert(!archive_hint(&plan,chunk,&offset));
+    assert(archive_hint(&plan,chunk,&offset)==4*chunk && offset==2*chunk);
+    assert(!archive_hint(&plan,chunk,&offset));
+    assert(!archive_hint(&plan,chunk,&offset));
+    assert(archive_hint(&plan,chunk,&offset)==2*chunk+64 && offset==6*chunk);
+    assert(seek_guest_file(&plan,42,SEEK_SET)==42);
+    assert(!archive_hint(&plan,chunk,&offset) && !plan.advised_end);
+    plan.advice_disabled=1;
+    assert(!archive_hint(&plan,chunk,&offset));
+    assert(seek_guest_file(&plan,INT64_MAX,SEEK_SET)==INT64_MAX);
+    assert(seek_guest_file(&plan,1,SEEK_CUR)==-1 && plan.cursor==INT64_MAX);
+    assert(seek_guest_file(&plan,INT64_MIN,SEEK_CUR)==-1 && plan.cursor==INT64_MAX);
+
+    FILE *fixture=fopen("Game/test.BDT","wb");
+    assert(fixture);
+    for (unsigned i=0;i<2*chunk+5;++i) fputc((int)(i%251),fixture);
+    assert(!fclose(fixture));
+    CPU c={0};
+    PSRecompThreadState state={0};
+    uint64_t stack[8]={0};
+    c.thread=&state; c.rsp=PTR(stack);
+    stack[5]=OPEN_EXISTING;
+    c.rcx=PTR(L"C:\\Game\\test.BDT"); c.rdx=GENERIC_READ;
+    K(CreateFileW);
+    c.rcx=c.rax;
+    assert(c.rcx!=~0ULL && get_handle(c.rcx)->archive);
+    PSRecompPerfStats before,after;
+    PSRecompGetPerfStats(&before);
+    static unsigned char data[chunk];
+    uint32_t n=0;
+    stack[5]=0; c.rdx=PTR(data); c.r8=chunk; c.r9=PTR(&n);
+    for (unsigned i=0;i<2;++i) {
+        K(ReadFile); assert(c.rax && n==chunk);
+        for (unsigned j=0;j<n;++j) assert(data[j]==(i*chunk+j)%251);
+    }
+    OVERLAPPED ov={0}; ov.Offset=5;
+    stack[5]=PTR(&ov); c.r8=11;
+    K(ReadFile); assert(c.rax && n==11 && !ov.Internal && ov.InternalHigh==11 && data[0]==5);
+    stack[5]=0;
+    K(ReadFile); assert(c.rax && n==5 && data[0]==(2*chunk)%251);
+    K(ReadFile); assert(c.rax && n==0);
+    uint64_t pos=0;
+    c.rdx=(uint64_t)-4; c.r8=PTR(&pos); c.r9=FILE_END;
+    K(SetFilePointerEx); assert(c.rax && pos==2*chunk+1);
+    c.rdx=(uint32_t)-2; c.r8=0; c.r9=FILE_CURRENT;
+    K(SetFilePointer); assert(c.rax==2*chunk-1);
+    c.rdx=PTR(data); c.r8=12; c.r9=PTR(&n);
+    K(ReadFile); assert(c.rax && n==6 && data[0]==(2*chunk-1)%251);
+    uint32_t hi=1;
+    c.rdx=7; c.r8=PTR(&hi); c.r9=FILE_BEGIN;
+    K(SetFilePointer); assert(c.rax==7 && hi==1);
+    c.rdx=0; c.r8=PTR(&pos); c.r9=FILE_CURRENT;
+    K(SetFilePointerEx); assert(c.rax && pos==0x100000007ULL);
+    PSRecompGetPerfStats(&after);
+    assert(after.archive_bytes-before.archive_bytes==2*chunk+22);
+    assert(after.read_bytes-before.read_bytes==2*chunk+22);
+    assert(after.io_reads-before.io_reads==6);
+    K(CloseHandle); assert(c.rax);
+    assert(!remove("Game/test.BDT"));
+}
+
+static unsigned finished;
+static uint64_t expected_voice;
+static void check_finished(CPU *callback) {
+    assert(callback->rcx == expected_voice && callback->rdx == 4);
+    assert(!callback->r8 && !callback->r9 && arg5(callback) == 0x123456789ULL);
+    // Re-enter FMOD while finishing, using the same guest thread.
+    uint32_t flags = 0;
+    callback->rdx = PTR(&flags);
+    I_fmod_event64_dll__getState_Event_FMOD__QEAA_AW4FMOD_RESULT__PEAI_Z(callback);
+    assert(flags == FM_STATE_READY);
+    ++finished;
+}
+
+static void test_bank_transition(void) {
+    // Guest frees its old map buffer after unload. A retained stream can still
+    // be finishing on the feeder thread when the new map reuses the address.
+    uint8_t bytes[72] = "FSB5";
+    wr32(PTR(bytes+4), 1); wr32(PTR(bytes+8), 1); wr32(PTR(bytes+12), 8);
+    wr32(PTR(bytes+20), 4); wr32(PTR(bytes+24), FSB5_MODE_PCM16);
+    wr64(PTR(bytes+60), (2ULL << 34) | 18);
+    uint32_t info[2] = { sizeof info, sizeof bytes };
+    uint64_t stack[8] = {0}, sound = 0;
+    CPU c = {0};
+    c.rsp = PTR(stack);
+    for (unsigned i = 1; i <= 32; ++i) {
+        wr32(PTR(bytes+68), i);
+        c.rdx = PTR(bytes); c.r8 = FMOD_MODE_OPENMEMORY_POINT;
+        c.r9 = PTR(info); stack[5] = PTR(&sound);
+        fmod_create_sound_impl(&c);
+        assert(!c.rax && sound);
+        c.rdx = PTR("area.fsb"); c.r8 = 0; c.r9 = sound; stack[5] = 0;
+        for (int repeat = 0; repeat < 2; ++repeat)
+            I_fmod_event64_dll__preloadFSB_EventSystem_FMOD__QEAA_AW4FMOD_RESULT__PEBDHPEAVSound_2__N_Z(&c);
+        Fsb5Bank *stream = find_loaded_bank_by_key_locked("area");
+        assert(stream);
+        I_fmod_event64_dll__unloadFSB_EventSystem_FMOD__QEAA_AW4FMOD_RESULT__PEBDH_Z(&c);
+        c.rcx = sound;
+        I_fmodex64_dll__release_Sound_FMOD__QEAA_AW4FMOD_RESULT__XZ(&c);
+        wr32(PTR(bytes+68), 0);
+        uint32_t data = 0;
+        assert(fsb5_read_bytes(stream, 68, &data, sizeof data) == sizeof data && data == i);
+        fsb5_release(stream);
+    }
+}
+
+static void test_silent_events(void) {
+    uint64_t stack[128], project = 0, info = 0, voice = 0, other = 0, name = 0;
+    CPU c = {0};
+    c.rsp = PTR(stack + 128);
+    // Small synthetic FEV with one odd-sized chunk and two unrelated strings.
+    uint8_t data[96] = {0};
+    memcpy(data, "RIFF", 4);
+    wr32(PTR(data + 4), sizeof data - 8);
+    memcpy(data + 8, "FEV LIST", 8);
+    wr32(PTR(data + 16), sizeof data - 20);
+    memcpy(data + 20, "PROJPROP", 8);
+    wr32(PTR(data + 28), 9);
+    wr32(PTR(data + 32), 5);
+    memcpy(data + 36, "test", 5);
+    memcpy(data + 42, "STRR", 4);
+    wr32(PTR(data + 46), 46);
+    wr32(PTR(data + 50), 3);
+    wr32(PTR(data + 58), 6);
+    wr32(PTR(data + 62), 17);
+    memcpy(data + 66, "group\0m123456789\0/filter", 25);
+    PSFev parsed;
+    assert(!fev_parse(&parsed,data,sizeof data-1));
+    assert(fev_parse(&parsed,data,sizeof data));
+    assert(!fev_event_key(&parsed,0) && !fev_event_key(&parsed,2));
+    wr32(PTR(data+58),0xffffffff);
+    assert(!fev_event_key(&parsed,1));
+    wr32(PTR(data+58),6);
+    uint32_t load[8] = {32,0,0,0,0,sizeof data};
+    c.rdx=PTR(data); c.r8=PTR(load); c.r9=PTR(&project);
+    I_fmod_event64_dll__load_EventSystem_FMOD__QEAA_AW4FMOD_RESULT__PEBDPEAUFMOD_EVENT_LOADINFO__PEAPEAVEventProject_2__Z(&c);
+    assert(!c.rax && project);
+    memset(data,0,sizeof data);
+    uint32_t n=0;
+    CPU nested=c;
+    uint64_t args[]={project,PTR(&n)};
+    assert(!PSRecompGuestCall(&nested,rd64(rd64(project)+7*8),2,args) && n==1);
+    uint64_t lookup[]={project,0,FM_INFOONLY,PTR(&info)};
+    assert(!PSRecompGuestCall(&nested,rd64(rd64(project)+6*8),4,lookup) && info);
+    uint32_t fields[16]={0};
+    fields[5]=32;
+    c.rcx=info; c.rdx=0; c.r8=PTR(&name); c.r9=PTR(fields);
+    I_fmod_event64_dll__getInfo_Event_FMOD__QEAA_AW4FMOD_RESULT__PEAHPEAPEADPEAUFMOD_EVENT_INFO___Z(&c);
+    assert(!c.rax && !strcmp((char *)(uintptr_t)name,"m123456789") && fields[5]==0);
+    c.rdx=PTR(&n);
+    I_fmod_event64_dll__getState_Event_FMOD__QEAA_AW4FMOD_RESULT__PEAI_Z(&c);
+    assert(n & FM_STATE_INFOONLY);
+    c.rcx=fmod_obj(FMOD_OBJ_GROUP); c.rdx=name; c.r8=9; c.r9=PTR(&voice);
+    event_by_name(&c);
+    assert(voice && voice!=info);
+    c.r9=PTR(&other); event_by_name(&c);
+    assert(other && other!=voice);
+    c.rcx=voice; c.rdx=PSRecompHostFn(check_finished,"finished"); c.r8=0x123456789ULL;
+    I_fmod_event64_dll__setCallback_Event_FMOD__QEAA_AW4FMOD_RESULT__P6A_AW43_PEAUFMOD_EVENT__W4FMOD_EVENT_CALLBACKTYPE__PEAX22_Z2_Z(&c);
+    expected_voice=voice;
+    I_fmod_event64_dll__start_Event_FMOD__QEAA_AW4FMOD_RESULT__XZ(&c);
+    c.rdx=PTR(&n);
+    for (int i=0;i<20;i++) {
+        I_fmod_event64_dll__getState_Event_FMOD__QEAA_AW4FMOD_RESULT__PEAI_Z(&c);
+        assert(n & FM_STATE_PLAYING);
+    }
+    c.rcx=other;
+    I_fmod_event64_dll__getState_Event_FMOD__QEAA_AW4FMOD_RESULT__PEAI_Z(&c);
+    assert(n==FM_STATE_READY);
+    c.rcx=voice; c.rdx=1;
+    I_fmod_event64_dll__setPaused_Event_FMOD__QEAA_AW4FMOD_RESULT___N_Z(&c);
+    for (int i=0;i<20;i++) I_fmod_event64_dll__update_EventSystem_FMOD__QEAA_AW4FMOD_RESULT__XZ(&c);
+    assert(!finished);
+    c.rdx=0;
+    I_fmod_event64_dll__setPaused_Event_FMOD__QEAA_AW4FMOD_RESULT___N_Z(&c);
+    for (int i=0;i<20;i++) I_fmod_event64_dll__update_EventSystem_FMOD__QEAA_AW4FMOD_RESULT__XZ(&c);
+    assert(finished==1 && c.rsp==PTR(stack+128) && c.rcx==voice);
+    I_fmod_event64_dll__start_Event_FMOD__QEAA_AW4FMOD_RESULT__XZ(&c);
+    I_fmod_event64_dll__stop_Event_FMOD__QEAA_AW4FMOD_RESULT___N_Z(&c);
+    I_fmod_event64_dll__stop_Event_FMOD__QEAA_AW4FMOD_RESULT___N_Z(&c);
+    assert(finished==2);
+}
+
+typedef struct { uint8_t *buf; size_t pos, cap; } BufWr;
+static void bw_u16(BufWr *w, uint16_t v) { assert(w->pos+2<=w->cap); memcpy(w->buf+w->pos,&v,2); w->pos+=2; }
+static void bw_u32(BufWr *w, uint32_t v) { assert(w->pos+4<=w->cap); memcpy(w->buf+w->pos,&v,4); w->pos+=4; }
+static void bw_f32(BufWr *w, float v)    { assert(w->pos+4<=w->cap); memcpy(w->buf+w->pos,&v,4); w->pos+=4; }
+static void bw_zero(BufWr *w, size_t n)  { assert(w->pos+n<=w->cap); memset(w->buf+w->pos,0,n); w->pos+=n; }
+static void bw_lstr(BufWr *w, const char *s) {
+    uint32_t len = (uint32_t)strlen(s) + 1;
+    bw_u32(w, len);
+    assert(w->pos + len <= w->cap);
+    memcpy(w->buf + w->pos, s, len);
+    w->pos += len;
+}
+
+static void test_fev_lgcy(void) {
+    // Build a synthetic FEV1 LGCY container matching DS2 SotFS's binary layout.
+    uint8_t lgcy[1024];
+    BufWr w = {lgcy, 0, sizeof lgcy};
+    bw_u32(&w, 0x00450000); bw_u32(&w, 0);
+    bw_lstr(&w, "testproj");
+    bw_u32(&w, 1); bw_u32(&w, 0);                 // 1 wavebank + wb_ver
+    bw_u32(&w, 0x200); bw_zero(&w, 16);           // load-into-memory wavebank
+    bw_lstr(&w, "Bank0.FSB");
+    // Category tree: master -> SE
+    bw_lstr(&w, "master"); bw_f32(&w, 1.0f); bw_f32(&w, 0.0f); bw_u32(&w, 0); bw_u32(&w, 0); bw_u32(&w, 1);
+    bw_lstr(&w, "SE");     bw_f32(&w, 1.0f); bw_f32(&w, 0.0f); bw_u32(&w, 0); bw_u32(&w, 0); bw_u32(&w, 0);
+    // 1 top group -> 0 subgroups, 1 complex 3D event ("f000000001")
+    bw_u32(&w, 1);
+    bw_u32(&w, 0); bw_u32(&w, 0); bw_u32(&w, 0); bw_u32(&w, 1);
+    bw_u32(&w, 8); bw_u32(&w, 1);                 // ev_type=8 (complex), name_idx=1 ("f000000001")
+    size_t hdr_pos = w.pos;
+    bw_zero(&w, 160);
+    float vol = 0.8f, pitch = 0.0f, mind = 2.0f, maxd = 40.0f;
+    uint32_t prio = 5, maxpb = 4;
+    uint16_t mode3d = 0x10;
+    memcpy(lgcy + hdr_pos + 16, &vol, 4);
+    memcpy(lgcy + hdr_pos + 20, &pitch, 4);
+    memcpy(lgcy + hdr_pos + 32, &prio, 4);
+    memcpy(lgcy + hdr_pos + 36, &maxpb, 4);
+    memcpy(lgcy + hdr_pos + 44, &mode3d, 2);
+    memcpy(lgcy + hdr_pos + 48, &mind, 4);
+    memcpy(lgcy + hdr_pos + 52, &maxd, 4);
+    // 1 layer with 1 sounddef instance (sdef_idx=0, loop_mode=1 oneshot)
+    bw_u32(&w, 1);
+    bw_u16(&w, 0); bw_u16(&w, 0); bw_u16(&w, 0); bw_u16(&w, 1); bw_u16(&w, 0);
+    size_t si_pos = w.pos;
+    bw_zero(&w, 58);
+    uint16_t sidx = 0; uint32_t lmode = 1;
+    memcpy(lgcy + si_pos + 0, &sidx, 2);
+    memcpy(lgcy + si_pos + 14, &lmode, 4);
+    bw_u32(&w, 0);                                // 0 params
+    // 3 user properties: playDistance, stopDistance, returnType
+    bw_u32(&w, 3);
+    bw_lstr(&w, "playDistance"); bw_u32(&w, 1); bw_f32(&w, 25.0f);
+    bw_lstr(&w, "stopDistance"); bw_u32(&w, 1); bw_f32(&w, 30.0f);
+    bw_lstr(&w, "returnType");   bw_u32(&w, 0); bw_u32(&w, 2);
+    // 1 category: "SE"
+    bw_u32(&w, 1); bw_lstr(&w, "SE");
+    // 1 sdef_prop (74 bytes: vol=0.25, vol_rand=0.5, pitch=-0.05, pitch_rand=0.04) + 1 sdef
+    bw_u32(&w, 1);
+    size_t sp_pos = w.pos;
+    bw_zero(&w, 74);
+    float sp_vol = 0.25f, sp_vr = 0.5f, sp_pit = -0.05f, sp_pr = 0.04f;
+    memcpy(lgcy + sp_pos + 16, &sp_vol, 4);
+    memcpy(lgcy + sp_pos + 32, &sp_vr, 4);
+    memcpy(lgcy + sp_pos + 36, &sp_pit, 4);
+    memcpy(lgcy + sp_pos + 52, &sp_pr, 4);
+    bw_u32(&w, 1);
+    bw_u32(&w, 0); bw_u32(&w, 0); bw_u32(&w, 2);
+    bw_u32(&w, 0); bw_u32(&w, 100); bw_lstr(&w, "click0.wav"); bw_u32(&w, 0); bw_u32(&w, 7); bw_u32(&w, 500);
+    bw_u32(&w, 0); bw_u32(&w, 50);  bw_lstr(&w, "click1.wav"); bw_u32(&w, 0); bw_u32(&w, 8); bw_u32(&w, 600);
+    // 12-byte comp trailer
+    bw_u32(&w, 0); bw_u32(&w, 8); memcpy(lgcy + w.pos, "comp", 4); w.pos += 4;
+    size_t lgcy_len = w.pos;
+
+    // Wrap into RIFF/FEV /LIST/PROJ { PROP, STRR, LGCY }
+    uint8_t fev_buf[2048] = {0};
+    BufWr f = {fev_buf, 0, sizeof fev_buf};
+    memcpy(fev_buf + f.pos, "RIFF", 4); f.pos += 4;
+    size_t riff_sz_pos = f.pos; bw_u32(&f, 0);
+    memcpy(fev_buf + f.pos, "FEV LIST", 8); f.pos += 8;
+    size_t list_sz_pos = f.pos; bw_u32(&f, 0);
+    memcpy(fev_buf + f.pos, "PROJPROP", 8); f.pos += 8;
+    bw_u32(&f, 4 + 9); bw_lstr(&f, "testproj");
+    if (f.pos & 1) fev_buf[f.pos++] = 0;
+    // STRR: 2 strings ("grp", "f000000001")
+    memcpy(fev_buf + f.pos, "STRR", 4); f.pos += 4;
+    const char strs[] = "grp\0f000000001";
+    uint32_t strr_sz = 4 + 8 + (uint32_t)sizeof strs;
+    bw_u32(&f, strr_sz);
+    bw_u32(&f, 2); bw_u32(&f, 0); bw_u32(&f, 4);
+    memcpy(fev_buf + f.pos, strs, sizeof strs); f.pos += sizeof strs;
+    if (f.pos & 1) fev_buf[f.pos++] = 0;
+    // LGCY chunk
+    memcpy(fev_buf + f.pos, "LGCY", 4); f.pos += 4;
+    bw_u32(&f, (uint32_t)lgcy_len);
+    memcpy(fev_buf + f.pos, lgcy, lgcy_len); f.pos += lgcy_len;
+    if (f.pos & 1) fev_buf[f.pos++] = 0;
+    wr32(PTR(fev_buf + riff_sz_pos), (uint32_t)(f.pos - 8));
+    wr32(PTR(fev_buf + list_sz_pos), (uint32_t)(f.pos - list_sz_pos - 4));
+
+    // Direct parser verification
+    PSFev parsed;
+    assert(fev_parse(&parsed, fev_buf, f.pos) && parsed.lgcy && parsed.lgcy_size == lgcy_len);
+    PSFevGraph graph;
+    assert(fev_parse_lgcy(&graph, &parsed));
+    assert(graph.wb_count == 1 && !strcmp(graph.wavebanks[0], "bank0") && graph.wb_types[0] == 1);
+    assert(graph.cat_count == 2 && !strcmp(graph.cats[1].name, "SE"));
+    assert(graph.event_count == 1 && !strcmp(graph.events[0].name, "f000000001"));
+    assert(graph.events[0].mode == 0x10 && graph.events[0].oneshot == 1);
+    assert(graph.events[0].has_play_dist && graph.events[0].play_dist == 25.0f);
+    assert(graph.events[0].has_stop_dist && graph.events[0].stop_dist == 30.0f);
+    assert(graph.events[0].has_return_type && graph.events[0].return_type == 2);
+    assert(graph.sdef_count == 1 && graph.sdefs[0].entry_count == 2 && graph.entries[0].subsound_idx == 7);
+    assert(graph.sdefs[0].volume == 0.25f && graph.sdefs[0].vol_rand == 0.5f);
+    assert(graph.sdefs[0].pitch == -0.05f && graph.sdefs[0].pitch_rand == 0.04f);
+    fev_graph_free(&graph);
+
+    // Full FMOD EventSystem integration check
+    uint64_t stack[128] = {0}, project = 0, voice = 0, grp = 0, gvoice = 0;
+    CPU c = {0};
+    c.rsp = PTR(stack + 128);
+    uint32_t load[8] = {32, 0, 0, 0, 0, (uint32_t)f.pos};
+    c.rdx = PTR(fev_buf); c.r8 = PTR(load); c.r9 = PTR(&project);
+    I_fmod_event64_dll__load_EventSystem_FMOD__QEAA_AW4FMOD_RESULT__PEBDPEAUFMOD_EVENT_LOADINFO__PEAPEAVEventProject_2__Z(&c);
+    assert(!c.rax && project);
+
+    // Strict project/ prefix required on EventSystem::getEvent
+    c.rcx = fmod_obj(FMOD_OBJ_EVSYS); c.rdx = PTR("f000000001"); c.r8 = 0; c.r9 = PTR(&voice);
+    I_fmod_event64_dll__getEvent_EventSystem_FMOD__QEAA_AW4FMOD_RESULT__PEBDIPEAPEAVEvent_2__Z(&c);
+    assert(c.rax == 44 && !voice);
+
+    c.rdx = PTR("testproj/grp/f000000001"); c.r9 = PTR(&voice);
+    I_fmod_event64_dll__getEvent_EventSystem_FMOD__QEAA_AW4FMOD_RESULT__PEBDIPEAPEAVEvent_2__Z(&c);
+    assert(!c.rax && voice);
+
+    // User properties (case-insensitive) + missing property -> 44
+    float fval = 0.0f; int32_t ival = 0;
+    c.rcx = voice; c.rdx = PTR("PlayDistance"); c.r8 = PTR(&fval);
+    I_fmod_event64_dll__getProperty_Event_FMOD__QEAA_AW4FMOD_RESULT__PEBDPEAX_N_Z(&c);
+    assert(!c.rax && fval == 25.0f);
+    c.rdx = PTR("StopDistance"); c.r8 = PTR(&fval);
+    I_fmod_event64_dll__getProperty_Event_FMOD__QEAA_AW4FMOD_RESULT__PEBDPEAX_N_Z(&c);
+    assert(!c.rax && fval == 30.0f);
+    c.rdx = PTR("returnType"); c.r8 = PTR(&ival);
+    I_fmod_event64_dll__getProperty_Event_FMOD__QEAA_AW4FMOD_RESULT__PEBDPEAX_N_Z(&c);
+    assert(!c.rax && ival == 2);
+    c.rdx = PTR("NoSuchProp"); c.r8 = PTR(&fval);
+    I_fmod_event64_dll__getProperty_Event_FMOD__QEAA_AW4FMOD_RESULT__PEBDPEAX_N_Z(&c);
+    assert(c.rax == 44);
+
+    // Built-in properties by index (MODE, ONESHOT, MAX_PLAYBACKS, 3D distances)
+    uint32_t uval = 0;
+    c.rdx = 14; c.r8 = PTR(&uval);
+    I_fmod_event64_dll__getPropertyByIndex_Event_FMOD__QEAA_AW4FMOD_RESULT__HPEAX_N_Z(&c);
+    assert(!c.rax && uval == 0x10);
+    c.rdx = 35; c.r8 = PTR(&uval);
+    I_fmod_event64_dll__getPropertyByIndex_Event_FMOD__QEAA_AW4FMOD_RESULT__HPEAX_N_Z(&c);
+    assert(!c.rax && uval == 1);
+    c.rdx = 12; c.r8 = PTR(&uval);
+    I_fmod_event64_dll__getPropertyByIndex_Event_FMOD__QEAA_AW4FMOD_RESULT__HPEAX_N_Z(&c);
+    assert(!c.rax && uval == 4);
+    c.rdx = 17; c.r8 = PTR(&fval);
+    I_fmod_event64_dll__getPropertyByIndex_Event_FMOD__QEAA_AW4FMOD_RESULT__HPEAX_N_Z(&c);
+    assert(!c.rax && fval == 2.0f);
+    c.rdx = 18; c.r8 = PTR(&fval);
+    I_fmod_event64_dll__getPropertyByIndex_Event_FMOD__QEAA_AW4FMOD_RESULT__HPEAX_N_Z(&c);
+    assert(!c.rax && fval == 40.0f);
+
+    // Event::getInfo fills wavebankinfo (stride 288, +0x11c type=1) and lengthms
+    uint8_t wbinfo[288] = {0};
+    uint8_t evinfo[64] = {0};
+    wr32(PTR(evinfo + 20), 1);          // maxwavebanks = 1
+    wr64(PTR(evinfo + 24), PTR(wbinfo));
+    uint64_t evname = 0;
+    c.rcx = voice; c.rdx = 0; c.r8 = PTR(&evname); c.r9 = PTR(evinfo);
+    I_fmod_event64_dll__getInfo_Event_FMOD__QEAA_AW4FMOD_RESULT__PEAHPEAPEADPEAUFMOD_EVENT_INFO___Z(&c);
+    assert(!c.rax && rd32(PTR(evinfo + 8)) == 500 && rd32(PTR(evinfo + 20)) == 1);
+    assert(!strcmp((char *)wbinfo, "bank0") && rd32(PTR(wbinfo + 0x11c)) == 1);
+
+    // Event::getParentGroup -> per-project FMGroup -> EventGroup::getEvent("f000000001")
+    c.rcx = voice; c.rdx = PTR(&grp);
+    I_fmod_event64_dll__getParentGroup_Event_FMOD__QEAA_AW4FMOD_RESULT__PEAPEAVEventGroup_2__Z(&c);
+    assert(!c.rax && grp);
+    c.rcx = grp; c.rdx = PTR("f000000001"); c.r8 = 0; c.r9 = PTR(&gvoice);
+    event_by_name(&c);
+    assert(!c.rax && gvoice && gvoice != voice);
+
+    // Two instances of a limited event before the next update. An evicted
+    // voice still owes one callback but must no longer occupy a playback slot.
+    FMVoice *first = (FMVoice *)(uintptr_t)voice, *second = (FMVoice *)(uintptr_t)gvoice;
+    assert(first->key && first->key == second->key);
+    ((FMProject *)(uintptr_t)project)->graph.events[first->key->ev_idx].max_playbacks = 1;
+    expected_voice = voice;
+    first->callback = PSRecompHostFn(check_finished, "finished");
+    first->userdata = 0x123456789ULL;
+    unsigned before = finished;
+    c.rcx = voice;
+    I_fmod_event64_dll__start_Event_FMOD__QEAA_AW4FMOD_RESULT__XZ(&c);
+    assert(!c.rax && first->remaining);
+    c.rcx = gvoice;
+    I_fmod_event64_dll__start_Event_FMOD__QEAA_AW4FMOD_RESULT__XZ(&c);
+    assert(!c.rax && second->remaining && finished == before);
+    for (unsigned i=0; i<2; ++i)
+        I_fmod_event64_dll__update_EventSystem_FMOD__QEAA_AW4FMOD_RESULT__XZ(&c);
+    assert(finished == before + 1 && !first->remaining && second->remaining);
+
+    // Clean release
+    CPU nested = c;
+    uint64_t rel_args[1] = {project};
+    assert(!PSRecompGuestCall(&nested, rd64(rd64(project) + 0), 1, rel_args));
+}
+
+static unsigned kb_show_calls, kb_cb_calls;
+static int kb_last_pw;
+static uint32_t kb_last_max;
+static char kb_last_desc[64], kb_last_init[64];
+static uint8_t kb_last_submitted;
+static uint32_t kb_last_len;
+static uint64_t kb_expected_cb;
+
+static void test_kb_handler(const char *desc, const char *existing, uint32_t max_chars, int is_password) {
+    ++kb_show_calls;
+    kb_last_max = max_chars;
+    kb_last_pw = is_password;
+    snprintf(kb_last_desc, sizeof kb_last_desc, "%s", desc ? desc : "");
+    snprintf(kb_last_init, sizeof kb_last_init, "%s", existing ? existing : "");
+}
+
+static void check_kb_dismissed(CPU *cb) {
+    assert(cb->rcx == kb_expected_cb);
+    uint8_t *payload = (uint8_t *)(uintptr_t)cb->rdx;
+    assert(payload != NULL);
+    kb_last_submitted = payload[0];
+    kb_last_len = rd32(PTR(payload + 4));
+    ++kb_cb_calls;
+}
+
+static void test_steam_keyboard(void) {
+    uint64_t stack[128] = {0};
+    CPU c = {0};
+    c.rsp = PTR(stack + 128);
+    I_steam_api64_dll_SteamUtils(&c);
+    uint64_t utils = c.rax;
+    assert(utils != 0);
+    uint64_t vtbl = rd64(utils);
+
+    // Without a native keyboard handler, IsSteamInBigPictureMode (slot 17) reports 0.
+    uint64_t a1[1] = {utils};
+    assert(!PSRecompGuestCall(&c, rd64(vtbl + 17 * 8), 1, a1));
+
+    // Register native handler -> slot 17 reports 1.
+    PSRecompSetKeyboardHandler(test_kb_handler);
+    CPU q = c;
+    q.rcx = utils;
+    call_ind_slow(&q, rd64(vtbl + 17 * 8));
+    assert(q.rax == 1);
+
+    // Register synthetic Steam CCallback for ID 714 (GamepadTextInputDismissed_t).
+    uint64_t cb_vtbl[2] = {PSRecompHostFn(check_kb_dismissed, "kb_cb"), 0};
+    uint8_t cb_obj[32] = {0};
+    wr64(PTR(cb_obj), PTR(cb_vtbl));
+    kb_expected_cb = PTR(cb_obj);
+    c.rcx = PTR(cb_obj); c.rdx = 714;
+    I_steam_api64_dll_SteamAPI_RegisterCallback(&c);
+    assert((cb_obj[8] & 1) && rd32(PTR(cb_obj + 12)) == 714);
+
+    // ShowGamepadTextInput (slot 20): 6 args (this, mode, line_mode, desc, max_chars, existing)
+    uint64_t show_args[6] = {utils, 1, 0, PTR("Character Name"), 14, PTR("Cursed")};
+    assert(PSRecompGuestCall(&c, rd64(vtbl + 20 * 8), 6, show_args) == 1);
+    assert(kb_show_calls == 1 && kb_last_pw == 1 && kb_last_max == 14);
+    assert(!strcmp(kb_last_desc, "Character Name") && !strcmp(kb_last_init, "Cursed"));
+
+    // Confirm with "Bearer" -> SteamAPI_RunCallbacks dispatches callback 714.
+    PSRecompSubmitKeyboard(1, "Bearer");
+    I_steam_api64_dll_SteamAPI_RunCallbacks(&c);
+    assert(kb_cb_calls == 1 && kb_last_submitted == 1 && kb_last_len == 6);
+
+    // GetEnteredGamepadTextLength (slot 21) returns strlen (DS2 adds +1 itself).
+    q = c; q.rcx = utils;
+    call_ind_slow(&q, rd64(vtbl + 21 * 8));
+    assert(q.rax == 6);
+
+    // GetEnteredGamepadTextInput (slot 22) writes NUL-terminated text into strlen+1 buffer.
+    char out[16];
+    memset(out, 0x55, sizeof out);
+    q = c; q.rcx = utils; q.rdx = PTR(out); q.r8 = 7;
+    call_ind_slow(&q, rd64(vtbl + 22 * 8));
+    assert(q.rax == 1 && !strcmp(out, "Bearer"));
+
+    // Cancel flow delivers m_bSubmitted == 0.
+    PSRecompSubmitKeyboard(0, "");
+    I_steam_api64_dll_SteamAPI_RunCallbacks(&c);
+    assert(kb_cb_calls == 2 && kb_last_submitted == 0 && kb_last_len == 0);
+
+    // Unregister clears registered bit and stops further callbacks.
+    c.rcx = PTR(cb_obj);
+    I_steam_api64_dll_SteamAPI_UnregisterCallback(&c);
+    assert((cb_obj[8] & 1) == 0);
+    PSRecompSubmitKeyboard(1, "Ignored");
+    I_steam_api64_dll_SteamAPI_RunCallbacks(&c);
+    assert(kb_cb_calls == 2);
+
+    PSRecompSetKeyboardHandler(NULL);
+    q = c; q.rcx = utils;
+    call_ind_slow(&q, rd64(vtbl + 17 * 8));
+    assert(q.rax == 0);
+}
+
+int main(void) {
+    CPU c={0};
+    PSRecompThreadState state={0};
+    uint64_t stack[16]={0};
+    c.rsp=PTR(stack);
+    c.thread=&state;
+    PSRecompInit("Game",NULL);
+    test_shared_return();
+    test_cursor();
+    test_render_size();
+    test_silent_events();
+    test_bank_transition();
+    test_fev_lgcy();
+    test_steam_keyboard();
+    assert(!ps_mkdir("Game"));
+    assert(PSRecompSetSaveRoot("Saves"));
+    test_pulse(0);
+    test_pulse(1);
+    test_targeted_waits();
+    test_frame_timing();
+    test_metal_cache();
+    test_file_offsets();
+    test_archive_reads();
+    uint64_t nested_stack[64];
+    c.rsp=PTR(nested_stack+64);
+    c.rcx=PSRecompHostFn(check_locale,"EnumLocalesProc");
+    c.rdx=LCID_INSTALLED; K(EnumSystemLocalesW);
+    assert(c.rax && locale_calls==1 && c.rsp==PTR(nested_stack+64));
+    c.rdx=LCID_ALTERNATE_SORTS; K(EnumSystemLocalesW); assert(c.rax && locale_calls==1);
+    c.rdx=LCID_INSTALLED|LCID_SUPPORTED; K(EnumSystemLocalesW);
+    assert(!c.rax && state.last_error==ERROR_INVALID_FLAGS && locale_calls==1);
+    c.rsp=PTR(stack);
+    assert(PSMetalBlendFactor(7,0)==8 && PSMetalBlendFactor(8,0)==9);
+    assert(PSMetalBlendFactor(9,0)==6 && PSMetalBlendFactor(10,0)==7);
+    assert(PSMetalBlendFactor(14,0)==11 && PSMetalBlendFactor(14,1)==13);
+    c.rcx=PTR(ROAM L"DarkSoulsII"); K(CreateDirectoryW); assert(c.rax);
+    c.rcx=PTR(PROFILE); K(CreateDirectoryW); assert(c.rax);
+    K(CreateDirectoryW); assert(!c.rax && state.last_error==183);
+    c.rcx=PTR(PROFILE L"\\"); c.rdx=0;
+    stack[5]=3; stack[6]=0;
+    K(CreateFileW); assert(c.rax==~0ULL && state.last_error==5);
+    stack[6]=0x02000080;
+    K(CreateFileW); assert(c.rax!=~0ULL);
+    uint32_t metadata[13]={0};
+    c.rcx=c.rax; c.rdx=PTR(metadata);
+    K(GetFileInformationByHandle); assert(c.rax && metadata[0]==0x10 && metadata[9]==0);
+    K(ReadFile); assert(!c.rax);
+    K(CloseHandle); assert(c.rax);
+    stack[6]=0;
+    stack[5]=2;
+    c.rdx=0x40000000;
+    c.rcx=PTR(L"C:\\Game\\guard"); K(CreateFileW); assert(c.rax==~0ULL);
+    c.rcx=PTR(ROAM L"..\\guard"); K(CreateFileW); assert(c.rax==~0ULL);
+    c.rcx=PTR(PROFILE L"\\part.tmp"); K(CreateFileW); assert(c.rax && c.rax!=~0ULL);
+    uint32_t n=0;
+    stack[5]=0;
+    c.rcx=c.rax; c.rdx=PTR("abcd"); c.r8=4; c.r9=PTR(&n);
+    K(WriteFile); assert(c.rax && n==4);
+    K(FlushFileBuffers); assert(c.rax);
+    K(CloseHandle); assert(c.rax);
+    c.rcx=PTR(PROFILE L"\\part.tmp"); c.rdx=PTR(PROFILE L"\\slot.sl2");
+    K(MoveFileW); assert(c.rax);
+    WIN32_FIND_DATAW entry;
+    c.rcx=PTR(PROFILE L"\\*.sl2"); c.rdx=PTR(&entry);
+    K(FindFirstFileW); assert(c.rax!=~0ULL && entry.nFileSizeLow==4 && !wcscmp(entry.cFileName,L"slot.sl2"));
+    c.rcx=c.rax; K(FindNextFileW); assert(!c.rax && state.last_error==18);
+    K(FindClose); assert(c.rax);
+    stack[5]=3;
+    c.rcx=PTR(PROFILE L"\\slot.sl2"); c.rdx=0x80000000;
+    K(CreateFileW); assert(c.rax!=~0ULL);
+    char data[4]={0};
+    stack[5]=0;
+    c.rcx=c.rax; c.rdx=PTR(data); c.r8=4; c.r9=PTR(&n);
+    K(ReadFile); assert(c.rax && n==4 && !memcmp(data,"abcd",4));
+    K(WriteFile); assert(!c.rax && state.last_error==5);
+    K(CloseHandle); assert(c.rax);
+    c.rcx=PTR(PROFILE L"\\slot.sl2");
+    c.rdx=1; K(SetFileAttributesW); assert(c.rax);
+    K(GetFileAttributesW); assert(c.rax&1);
+    c.rdx=128; K(SetFileAttributesW); assert(c.rax);
+    K(DeleteFileW); assert(c.rax);
+    c.rcx=PTR(PROFILE); K(RemoveDirectoryW); assert(c.rax);
+
+    uint32_t sectors,bytes,available,total;
+    c.rcx=0; c.rdx=PTR(&sectors); c.r8=PTR(&bytes); c.r9=PTR(&available); stack[5]=PTR(&total);
+    K(GetDiskFreeSpaceW); assert(c.rax && sectors*bytes==4096 && total && available<=total);
+    stack[5]=0;
+    SYSTEMTIME input={2024,2,4,29,17,5,8,900},output;
+    FILETIME timestamp;
+    c.rcx=PTR(&input); c.rdx=PTR(&timestamp); K(SystemTimeToFileTime); assert(c.rax);
+    c.rcx=PTR(&timestamp); c.rdx=PTR(&output); K(FileTimeToSystemTime);
+    assert(c.rax && !memcmp(&input,&output,sizeof input));
+
+    W(_23); assert(c.rax==~0ULL); W(_111); assert(c.rax==10050);
+    W(_4); assert(c.rax==~0ULL); W(_111); assert(c.rax==10051);
+    uint64_t ptr=42;
+    c.r9=PTR(&ptr); W(getaddrinfo); assert(c.rax==11001 && !ptr);
+    W(WSACreateEvent); uint64_t event=c.rax;
+    c.rcx=1; c.rdx=PTR(&event); c.r8=0; c.r9=0;
+    W(WSAWaitForMultipleEvents); assert(c.rax==258);
+    c.rcx=event; W(WSASetEvent); assert(c.rax);
+    c.rcx=1; W(WSAWaitForMultipleEvents); assert(!c.rax);
+    c.rcx=event; W(WSACloseEvent); assert(c.rax);
+    ptr=42; stack[5]=PTR(&ptr); I_ole32_dll_CoCreateInstance(&c);
+    assert(!ptr && (uint32_t)c.rax==0x80040154);
+
+    unsigned char src[32]={0,248,0,0}, pixels[4*5+1]={0};
+    pixels[20]=37;
+    src[17]=248;
+    assert(PSDecodeBC(1,src,16,1,5,pixels) && pixels[0]==255 && pixels[16]==255 && pixels[20]==37);
+    assert(!PSDecodeBC(1,src,7,1,1,pixels));
+    src[0]=0; src[1]=0; src[4]=3;
+    assert(PSDecodeBC(1,src,8,1,1,pixels) && !pixels[3]);
+    src[0]=4; src[9]=248;
+    assert(PSDecodeBC(2,src,16,1,1,pixels) && pixels[3]==68);
+    src[0]=255; src[1]=0; src[2]=2;
+    assert(PSDecodeBC(3,src,16,1,1,pixels) && pixels[3]==218);
+
+    // XInput gamepad state round-trip
+    uint8_t xstate[16]={0};
+    c.rcx=0; c.rdx=PTR(xstate);
+    I_xinput1_3_dll__2(&c); assert(c.rax==1167); // disconnected by default
+    PSRecompGamepadState pad={.connected=1,.buttons=0x1010,.left_trigger=200,.right_trigger=255,.thumb_lx=12345,.thumb_ly=-23456};
+    PSRecompSetGamepad(&pad);
+    c.rcx=0; c.rdx=PTR(xstate);
+    I_xinput1_3_dll__2(&c);
+    assert(c.rax==0 && rd32(PTR(xstate))>=1 && rd16(PTR(xstate+4))==0x1010 && xstate[6]==200 && xstate[7]==255);
+    assert((int16_t)rd16(PTR(xstate+8))==12345 && (int16_t)rd16(PTR(xstate+10))==-23456);
+    c.rcx=0; c.rdx=0; I_xinput1_3_dll__3(&c); assert(c.rax==0);
+    c.rcx=1; c.rdx=PTR(xstate); I_xinput1_3_dll__2(&c); assert(c.rax==1167); // only player 0
+    PSRecompSetGamepad(NULL);
+    c.rcx=0; c.rdx=PTR(xstate); I_xinput1_3_dll__2(&c); assert(c.rax==1167);
+
+    // Held critical section unwind tracking
+    uint8_t guest_cs[40]={0};
+    c.rcx=PTR(guest_cs); K(InitializeCriticalSection);
+    c.rcx=PTR(guest_cs); K(EnterCriticalSection);
+    assert(state.held_cs_count == 1);
+    c.rcx=PTR(guest_cs); K(TryEnterCriticalSection);
+    assert(c.rax == 1 && state.held_cs_count == 2);
+    PSRecompReleaseHeldCS(&state);
+    assert(state.held_cs_count == 0);
+    c.rcx=PTR(guest_cs); K(DeleteCriticalSection);
+
+    // Session reset & memory reclamation (heap tracking + FMOD + Win32 re-init)
+    uint64_t h1 = heap_alloc_impl(128, 1), h2 = heap_alloc_impl(256, 1);
+    assert(h1 && h2 && heap_size_impl(h1) == 128 && heap_size_impl(h2) == 256);
+    assert(heap_free_impl(h1) == 1);
+    assert(g_heap_head != NULL);
+    assert(PSRecompStopWorkers(100) == 1);
+    assert(g_d3d_com_mapped && g_d3d_obj_mem && g_d3d_vtbl_mem);
+    PSRecompFmodReset();
+    PSRecompWin32Reset();
+    assert(g_heap_head == NULL);
+    assert(!g_d3d_com_mapped && !g_d3d_obj_mem && !g_d3d_vtbl_mem);
+    assert(!g_d3d_bridge.obj_base && !g_d3d_bridge.vtbl_base);
+    PSRecompWin32Init();
+    assert(g_d3d_com_mapped && g_d3d_obj_mem && g_d3d_vtbl_mem);
+    assert(g_d3d_bridge.obj_base == PTR(g_d3d_obj_mem));
+    assert(g_d3d_bridge.vtbl_base == PTR(g_d3d_vtbl_mem));
+    uint64_t h3 = heap_alloc_impl(64, 1);
+    assert(h3 && heap_size_impl(h3) == 64 && heap_free_impl(h3) == 1 && g_heap_head == NULL);
+    PSRecompWin32Reset();
+    assert(!g_d3d_com_mapped && !g_d3d_obj_mem && !g_d3d_vtbl_mem);
+
+    puts("PASS  Silent FMOD callbacks, profile directories, file isolation, offline sockets, event waits, missing COM, XInput and BC1-3");
+}

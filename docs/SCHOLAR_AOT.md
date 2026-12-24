@@ -1,0 +1,41 @@
+# Running Scholar on an iPhone
+
+See [Build on Windows](../README.md#build-on-windows) for the first build. Keep the PC installation intact. Generated C, object files and the ARM64 archive live under `build/recomp/`.
+
+## Picking a display mode
+
+Start in landscape. In **Options → Display**, choose a viewport and render resolution before launch. The game allocates its scene targets at startup. The launcher reports the requested dimensions, actual backbuffer and Metal drawable separately.
+
+| Viewport | Native size on a 2622 × 1206 display | What you see |
+| --- | --- | --- |
+| 16:9 Fit | 2144 × 1206 | The entire frame with margins on the sides |
+| Fill | 2622 × 1475 | A centered 16:9 image cropped at the top and bottom |
+| Wide β | 2622 × 1206 | The game renders a wider view. The opening movie keeps its original aspect ratio. |
+
+At **50%** each dimension is halved, so the renderer shades roughly a quarter as many pixels. On this display Wide β at 50% requests 1311 × 603. Try this first, then raise the scale if your phone sustains a comfortable frame rate.
+
+## Device results
+
+The following measurements came from one development session on iOS 27.3, Test 129 (`50722039`). This was the gameplay baseline for the source preview. A rebuild from the preview can have a different identifier.
+
+| Measurement | Observed value |
+| --- | --- |
+| Viewport | Wide β at 50%, 1311 × 603 |
+| Session duration | About 5 minutes 23 seconds, including a background pause |
+| Frames displayed | 18,683 |
+| Last 240 display intervals | 56.3 FPS, 7 intervals over 25 ms |
+| Display interval, 95th percentile / maximum in that window | 20.8 / 33.3 ms |
+| GPU errors / D3D errors | 0 / 0 |
+| Sampled peak memory | 780.3 MiB |
+| After closing the game and resetting | 81.0 MiB |
+
+A 30-second stretch recorded about 1,800 displayed frames. The last 240 intervals cover only the end of the run. Loading and scene changes can still cause longer pauses. These numbers describe one configuration and do not predict performance on every phone.
+
+## Implementation notes
+
+- The guest window callback supplies the selected dimensions before scene targets are created. DXGI, Win32 client metrics and the cursor share those dimensions.
+- [recomp_ui.py](../tools/recomp_ui.py) stages the affected translation units. [scholar_ui.h](../src/graphics/scholar_ui.h) keeps menus centered, anchors status elements and allows full-width effects. Child transforms, text and clipping follow the parent layer.
+- Metal keeps its pipeline cache within the session. Closing the game drains submissions and compiler work before releasing resources.
+- Set `PEAKSOULS_TEST_RESOLUTION` to a size such as `1311x603` to exercise this resolution in the Windows runner. The integration checks in [test_recomp_services.py](../tests/test_recomp_services.py) also need a built Windows runner and `PEAKSOULS_TEST_GAME` pointing to the matching game folder.
+
+For a new issue, include the requested and actual dimensions, the build ID and what was on screen. For an ultrawide issue, a comparison with 16:9 Fit at the same location is especially useful.

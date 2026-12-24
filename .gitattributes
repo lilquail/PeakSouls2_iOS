@@ -1,0 +1,5 @@
+# The build ID includes the source bytes. Keep them stable across platforms.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.ipa binary

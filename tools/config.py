@@ -1,0 +1,72 @@
+"""Shared paths, source manifests, and toolchain discovery for PeakSouls tooling & tests.
+
+Uses only the Python standard library so peak.py bootstrapping remains dependency-free.
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import shutil
+
+ROOT = Path(__file__).resolve().parents[1]
+BUILD = ROOT / "build"
+CACHE_DIR = BUILD / ".cache"
+FW = ROOT / "third_party" / "recomp-framework"
+FW_RT = FW / "win64" / "runtime"
+GEN_DIR = BUILD / "recomp" / "gen"
+DARWIN_HDRS = BUILD / "aot-deps" / "ziglang" / "lib" / "libc" / "include" / "any-macos-any"
+AOT_ARCHIVE = BUILD / "recomp" / "ios" / "libscholar_arm64.a"
+
+SRC_DRM = ROOT / "src" / "drm"
+SRC_GRAPHICS = ROOT / "src" / "graphics"
+SRC_AUDIO = ROOT / "src" / "audio"
+SRC_RECOMP = ROOT / "src" / "recomp"
+SRC_IOS = ROOT / "src" / "ios"
+
+APP_NAME = "PeakSoulsProbe"
+TARGET_IOS = "arm64-apple-ios18.0"
+DEFAULT_GAME_DIR = Path(os.environ.get("PEAKSOULS_GAME") or
+                        r"C:\Program Files (x86)\Steam\steamapps\common\Dark Souls II Scholar of the First Sin\Game")
+
+# Central source manifests shared across build_ios.py, build_recomp.py, and test runners.
+DRM_SRCS = tuple(SRC_DRM / f"{n}.c" for n in ("entry", "winmodule", "scholar", "gamefiles", "steam_guard", "steam_auth"))
+IOS_SHELL_SRCS = tuple(SRC_IOS / f"{n}.m" for n in ("SteamLogin", "GameFolder", "Launch", "Gamepad", "StartupReport", "SettingsSheet", "App"))
+RECOMP_COMMON_SRCS = tuple(SRC_RECOMP / f"recomp_{n}.c" for n in ("core", "win32", "fmod"))
+RECOMP_WIN_SRCS = (*RECOMP_COMMON_SRCS, SRC_RECOMP / "recomp_main.c")
+RECOMP_IOS_SRCS = (*RECOMP_COMMON_SRCS, SRC_RECOMP / "recomp_ios.c")
+AUDIO_SRCS = tuple(SRC_AUDIO / f"{n}.c" for n in ("fsb5", "audio_decode", "audio_mixer"))
+GFX_SRCS = tuple(SRC_GRAPHICS / f"{n}.c" for n in ("dxbc_msl", "d3d11_runtime", "d3d11_com_bridge"))
+METAL_SRC = SRC_IOS / "MetalD3D11.m"
+AUDIO_OUT_SRC = SRC_IOS / "AudioOut.m"
+WATCH_SRC_DIRS = (SRC_IOS, SRC_DRM, SRC_GRAPHICS, SRC_AUDIO, SRC_RECOMP)
+
+
+def find_clang(require_lld: bool = False) -> Path | None:
+    """Locate clang.exe honoring PEAKSOULS_LLVM, Program Files, VS2022, and PATH."""
+    candidates: list[Path] = []
+    env_llvm = os.environ.get("PEAKSOULS_LLVM")
+    if env_llvm:
+        candidates.append(Path(env_llvm) / "clang.exe")
+    prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+    candidates.extend((
+        Path(prog_files) / "LLVM" / "bin" / "clang.exe",
+        Path(r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin\clang.exe"),
+    ))
+    which = shutil.which("clang")
+    if which:
+        candidates.append(Path(which))
+
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        resolved = cand.resolve()
+        if require_lld and not resolved.with_name("ld64.lld.exe").is_file():
+            continue
+        return resolved
+    return None
+
+
+def find_fxc() -> Path | None:
+    """Locate the newest installed Windows SDK x64 fxc.exe shader compiler."""
+    kits = sorted(Path(r"C:\Program Files (x86)\Windows Kits\10\bin").glob("10.*/x64/fxc.exe"))
+    return kits[-1] if kits else None

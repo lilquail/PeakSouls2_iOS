@@ -1,0 +1,132 @@
+#ifndef PEAKSOULS_FRAME_TIMING_H
+#define PEAKSOULS_FRAME_TIMING_H
+#include <stdint.h>
+
+// Only sort a snapshot when formatting a report.
+enum { PS_TIMING_WINDOW = 240, PS_HITCH_HISTORY = 4 };
+typedef struct {
+    float ms[PS_TIMING_WINDOW];
+    unsigned next, count;
+    double previous;
+} PSTimingSeries;
+
+typedef struct {
+    double d3d, pipelines, shaders, buffers, waits, drawable;
+    double cpuThread, cpuWait, cpuCs, cpuIo, cpuFmod;
+    double d3dLock, mainIo, archive, creation;
+    uint64_t readBytes, archiveBytes;
+    unsigned reads, writes, textures, newBuffers, scene;
+    unsigned draws, builds, evictions, allocations, reuses, fences;
+} PSFrameCost;
+
+typedef struct {
+    PSFrameCost peak;
+    double gap;
+    uint64_t priorBytes;
+    unsigned frame, slowFrames, priorTextures;
+} PSHitch;
+
+typedef struct {
+    PSTimingSeries displayed, submitted, drawable, gpuBatch;
+    PSFrameCost costs[PS_TIMING_WINDOW];
+    PSHitch hitches[PS_HITCH_HISTORY]; // most recent burst first
+    PSHitch scenePeak;
+    double lastSlow;
+    unsigned frame, recent, bursts;
+} PSFrameTiming;
+
+typedef struct {
+    double mean, p95, max;
+    unsigned over25;
+} PSTimingSummary;
+
+static inline void PSTimingAdd(PSTimingSeries *s, double seconds) {
+    if (!(seconds >= 0)) return;
+    s->ms[s->next] = (float)(seconds * 1000.0);
+    s->next = (s->next + 1) % PS_TIMING_WINDOW;
+    if (s->count < PS_TIMING_WINDOW) ++s->count;
+}
+
+static inline void PSTimingTick(PSTimingSeries *s, double now) {
+    if (!(now > s->previous)) return;
+    if (s->previous > 0) PSTimingAdd(s, now - s->previous);
+    s->previous = now;
+}
+
+// One loading burst can stall several consecutive frames. Retain its worst
+// frame plus up to half a second of preceding traffic, even after the rolling
+// series wraps. Only scan history when replacing a peak.
+static inline void PSTimingHitch(PSFrameTiming *t, double now, PSFrameCost cost) {
+    const PSTimingSeries *s = &t->submitted;
+    double gap = now - s->previous;
+    if (gap < 0.030) return;
+    if (!t->lastSlow || s->previous - t->lastSlow >= 1.0) {
+        for (unsigned i = PS_HITCH_HISTORY - 1; i; --i) t->hitches[i] = t->hitches[i-1];
+        t->hitches[0] = (PSHitch){0};
+        ++t->bursts;
+    }
+    t->lastSlow = now;
+    PSHitch *h = t->hitches;
+    ++h->slowFrames;
+    // Only track archive activity near frames with world occlusion queries.
+    // Preserve the worst gap near archive reads even if the history fills.
+    int candidate = cost.scene && gap > t->scenePeak.gap;
+    if (!candidate && gap <= h->gap) return;
+    PSHitch sample = {.gap=gap, .peak=cost, .frame=t->frame, .slowFrames=h->slowFrames};
+    double age = 0;
+    for (unsigned i=1; i<=t->recent && age<500; ++i) {
+        unsigned j = (s->next + PS_TIMING_WINDOW - i) % PS_TIMING_WINDOW;
+        sample.priorBytes += t->costs[j].archiveBytes;
+        sample.priorTextures += t->costs[j].textures;
+        age += s->ms[j];
+    }
+    if (candidate && (sample.priorBytes || cost.archiveBytes)) t->scenePeak = sample;
+    if (gap > h->gap) *h = sample;
+}
+
+// Store work with the gap it belongs to. Other series can advance at different
+// rates, especially when the GPU executes several batches per present.
+static inline void PSTimingSubmit(PSFrameTiming *t, double now, PSFrameCost cost) {
+    PSTimingSeries *s = &t->submitted;
+    if (!(now > s->previous)) return;
+    ++t->frame;
+    if (s->previous > 0) {
+        PSTimingHitch(t, now, cost);
+        t->costs[s->next] = cost;
+        if (t->recent < PS_TIMING_WINDOW) ++t->recent;
+    } else {
+        t->lastSlow = 0;
+        t->recent = 0;
+    }
+    PSTimingTick(s, now);
+}
+
+static inline PSFrameCost PSTimingWorst(const PSFrameTiming *t) {
+    unsigned worst = 0;
+    for (unsigned i = 1; i < t->submitted.count; ++i)
+        if (t->submitted.ms[i] > t->submitted.ms[worst]) worst = i;
+    return t->costs[worst];
+}
+
+static inline PSTimingSummary PSTimingSummarize(const PSTimingSeries *s) {
+    PSTimingSummary out = {0};
+    if (!s->count) return out;
+    float sorted[PS_TIMING_WINDOW];
+    for (unsigned i = 0; i < s->count; ++i) {
+        float value = s->ms[i];
+        out.mean += value;
+        out.over25 += value > 25;
+        unsigned j = i;
+        while (j && sorted[j - 1] > value) {
+            sorted[j] = sorted[j - 1];
+            --j;
+        }
+        sorted[j] = value;
+    }
+    out.mean /= s->count;
+    out.p95 = sorted[(95 * s->count - 1) / 100];
+    out.max = sorted[s->count - 1];
+    return out;
+}
+
+#endif
