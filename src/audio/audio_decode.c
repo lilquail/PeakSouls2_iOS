@@ -181,6 +181,7 @@ enum {
     PS_DEC_PCM_CAP = 2304,     // >= max Vorbis block (2048) and MP3 frame (1152)
     PS_DEC_VORB_PKT_MAX = 16384,
     PS_DEC_MP3_BUF_CAP = 8192,
+    PS_DEC_IO_BUF = 4096,
 };
 
 struct PsAudioDecoder {
@@ -193,6 +194,11 @@ struct PsAudioDecoder {
     uint64_t byte_pos;      // relative to info.data_offset
     uint32_t frame_pos;     // decoded PCM frames emitted so far
     int eof;
+
+    // Read-ahead buffer for sequential packet reads (eliminates 2x pread per Vorbis packet)
+    uint8_t  io_buf[PS_DEC_IO_BUF];
+    uint64_t io_base;
+    uint32_t io_len;
 
     // Staging PCM buffer (interleaved float32)
     float pcm[PS_DEC_PCM_CAP * 2];
@@ -262,6 +268,29 @@ static int vorbis_init_decoder(PsAudioDecoder *dec) {
     return 1;
 }
 
+static size_t dec_read_buffered(PsAudioDecoder *dec, uint64_t rel_off, uint8_t *dst, size_t n) {
+    if (n == 0) return 0;
+    if (rel_off >= dec->info.data_size) return 0;
+    if (n > dec->info.data_size - rel_off) n = (size_t)(dec->info.data_size - rel_off);
+    if (n > PS_DEC_IO_BUF) {
+        return fsb5_read_bytes(dec->bank, dec->info.data_offset + rel_off, dst, n);
+    }
+    if (dec->io_len > 0 && rel_off >= dec->io_base &&
+        (rel_off - dec->io_base) + n <= (uint64_t)dec->io_len) {
+        memcpy(dst, dec->io_buf + (size_t)(rel_off - dec->io_base), n);
+        return n;
+    }
+    size_t want = PS_DEC_IO_BUF;
+    if ((uint64_t)want > dec->info.data_size - rel_off)
+        want = (size_t)(dec->info.data_size - rel_off);
+    size_t got = fsb5_read_bytes(dec->bank, dec->info.data_offset + rel_off, dec->io_buf, want);
+    dec->io_base = rel_off;
+    dec->io_len = (uint32_t)got;
+    size_t take = got < n ? got : n;
+    if (take) memcpy(dst, dec->io_buf, take);
+    return take;
+}
+
 static int dec_refill_vorbis(PsAudioDecoder *dec) {
     if (!dec->vorb) return 0;
     const uint32_t serial = 0x50534653u;
@@ -272,7 +301,7 @@ static int dec_refill_vorbis(PsAudioDecoder *dec) {
             return 0;
         }
         uint8_t len_raw[2];
-        if (fsb5_read_bytes(dec->bank, dec->info.data_offset + dec->byte_pos, len_raw, 2) != 2) {
+        if (dec_read_buffered(dec, dec->byte_pos, len_raw, 2) != 2) {
             dec->eof = 1;
             return 0;
         }
@@ -283,8 +312,7 @@ static int dec_refill_vorbis(PsAudioDecoder *dec) {
             dec->eof = 1;
             return 0;
         }
-        if (fsb5_read_bytes(dec->bank, dec->info.data_offset + dec->byte_pos,
-                            dec->vorb_pkt, pkt_len) != pkt_len) {
+        if (dec_read_buffered(dec, dec->byte_pos, dec->vorb_pkt, pkt_len) != pkt_len) {
             dec->eof = 1;
             return 0;
         }
@@ -592,6 +620,7 @@ int ps_dec_seek(PsAudioDecoder *dec, uint32_t target_frame) {
     dec->pcm_head = 0;
     dec->pcm_count = 0;
     dec->mp3_len = 0;
+    dec->io_len = 0;
     dec->byte_pos = 0;
     dec->frame_pos = 0;
 

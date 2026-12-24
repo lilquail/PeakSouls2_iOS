@@ -32,6 +32,7 @@ class PSDxbcShaderInfo(ctypes.Structure):
         ("cb_vec4_count", ctypes.c_uint32 * 16),
         ("srv_mask", ctypes.c_uint32),
         ("depth_srv_mask", ctypes.c_uint32),
+        ("ld_srv_mask", ctypes.c_uint32),
         ("srv_dim", ctypes.c_uint8 * 32),
         ("sampler_mask", ctypes.c_uint32),
         ("cmp_sampler_mask", ctypes.c_uint32),
@@ -400,6 +401,7 @@ class DxbcMslTests(unittest.TestCase):
         self.assertEqual(info.writes_depth, 1)
         self.assertEqual(info.uses_front_face, 1)
         self.assertEqual(info.depth_srv_mask, 1 << 4)
+        self.assertEqual(info.ld_srv_mask, 1 << 0)
         self.assertIn("[[depth(any)]]", msl)
         self.assertIn("[[front_facing]]", msl)
         self.assertIn("depth2d<float> t4", msl)
@@ -407,6 +409,8 @@ class DxbcMslTests(unittest.TestCase):
         self.assertIn("texture3d<float> t2", msl)
         self.assertIn("sample_compare", msl)
         self.assertIn("is_null_texture(t4)", msl)
+        self.assertNotIn("is_null_texture(t1)", msl)
+        self.assertNotIn("is_null_texture(t2)", msl)
         self.assertIn("discard_fragment()", msl)
         self.assertIn("while (true)", msl)
 
@@ -416,9 +420,11 @@ class DxbcMslTests(unittest.TestCase):
         self.assertIn("[[vertex_id]]", msl)
 
         msl, info = results[3]
+        self.assertEqual(info.ld_srv_mask, 1 << 0)
         self.assertIn("texture1d_array<float> t3", msl)
         self.assertIn("t0.read(uint2(", msl)
         self.assertIn("is_null_texture(t0)", msl)
+        self.assertNotIn("is_null_texture(t3)", msl)
 
     def test_error_and_overflow_handling(self):
         err = ctypes.create_string_buffer(256)

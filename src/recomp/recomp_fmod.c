@@ -73,7 +73,7 @@ enum {
     FM_PRELOADS = 256,
     FM_CATEGORIES = 32,
     FM_CHGROUPS = 32,
-    FM_STREAM_LRU = 8,
+    FM_STREAM_LRU = 24,
     FM_LOOSE_FILES_MAX = 256,
 
     // FMOD_MODE flags
@@ -2231,22 +2231,15 @@ void I_fmod_event64_dll__update_EventSystem_FMOD__QEAA_AW4FMOD_RESULT__XZ(CPU *c
         if (v->stolen) { finish_voice(c, v); continue; }
         if (v->paused) continue;
         if (v->has_audio && mixer_live) {
-            uint32_t mhs[PS_FEV_MAX_LAYERS];
-            uint8_t mc = v->mix_count;
-            for (uint8_t j = 0; j < mc; ++j) mhs[j] = v->mix_handles[j];
-            fm_unlock();
             int all_done = 1;
-            for (uint8_t j = 0; j < mc; ++j) {
-                if (mhs[j] && !ps_audio_voice_is_finished(mhs[j])) {
+            for (uint8_t j = 0; j < v->mix_count; ++j) {
+                uint32_t mh = v->mix_handles[j];
+                if (mh && !ps_audio_voice_is_finished(mh)) {
                     all_done = 0;
                     break;
                 }
             }
-            fm_lock();
-            if (all_done && v->mix_count == mc && (mc == 0 || v->mix_handles[0] == mhs[0]) &&
-                v->remaining && !v->finishing) {
-                finish_voice(c, v);
-            }
+            if (all_done) finish_voice(c, v);
         } else {
             if (v->remaining == 1) finish_voice(c, v);
             else --v->remaining;

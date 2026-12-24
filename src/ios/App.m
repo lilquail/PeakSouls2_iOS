@@ -12,7 +12,20 @@
 @interface NSThread : NSObject
 - (instancetype)initWithTarget:(id)target selector:(SEL)action object:(id)object;
 @property NSUInteger stackSize;
+@property NSInteger qualityOfService;
 - (void)start;
+@end
+typedef struct { float minimum, maximum, preferred; } CAFrameRateRange;
+@interface NSRunLoop : NSObject
++ (NSRunLoop *)mainRunLoop;
+@end
+extern NSString *const NSRunLoopCommonModes;
+@interface CADisplayLink : NSObject
++ (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)sel;
+@property CAFrameRateRange preferredFrameRateRange;
+@property(getter=isPaused) BOOL paused;
+- (void)addToRunLoop:(NSRunLoop *)runloop forMode:(NSString *)mode;
+- (void)invalidate;
 @end
 extern int open(const char *, int, ...);
 extern long read(int, void *, unsigned long);
@@ -79,6 +92,7 @@ static NSString *mib(unsigned long long bytes) {
 #ifdef PS_AOT
     UIView *gameSurface;
     MTKView *gameView;
+    CADisplayLink *displayPulse;
     PSRenderSize renderSize;
     UIVisualEffectView *hudContainer;
     UIButton *stopGame;
@@ -477,6 +491,9 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     [hudContainer.contentView addSubview:aspectToggle];
 
     [gamepad startPolling];
+    displayPulse = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayPulse:)];
+    displayPulse.preferredFrameRateRange = (CAFrameRateRange){60.0f, 60.0f, 60.0f};
+    [displayPulse addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     g_activeController = self;
     PSAOTSetKeyboardHandler(psShowKeyboardCallback);
     PSAudioOutStart();
@@ -490,6 +507,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     [self layoutPages];
     PSAOTLogLine("ui", "prepareGameDisplay done");
 }
+- (void)onDisplayPulse:(id)link { (void)link; }
 - (void)confirmStopGame {
     if (!launching || self.presentedViewController) return;
     PSAOTLogLine("ui", "confirmStopGame");
@@ -574,6 +592,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
 #ifdef PS_AOT
     NSThread *thread=[[NSThread alloc] initWithTarget:self selector:@selector(runDirectLaunch:) object:nil];
     thread.stackSize=16u<<20;
+    thread.qualityOfService=33; // NSQualityOfServiceUserInteractive
     [thread start];
 #else
     [self performSelectorInBackground:@selector(runDirectLaunch:) withObject:nil];
@@ -766,6 +785,8 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
         else PSAudioOutStopOutputOnly();
         [login setGameRunning:0];
         PSAOTLogLine("ui", "removeSurface");
+        [displayPulse invalidate];
+        displayPulse=nil;
         [gameSurface removeFromSuperview];
         gameSurface=nil;
         gameView=nil;
@@ -940,6 +961,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     [gamepad resetTouchInputs];
     if (gameSurface && launching) {
         [self logGameEvent:"background"];
+        displayPulse.paused=1;
         [launching->renderer setPaused:1];
         [launching->renderer discardReusableBuffers];
         [self logGameEvent:"background ready"];
@@ -971,6 +993,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
             resumeFrame = launching->renderer.displayedFrames;
             awaitingFrame = 1;
         }
+        displayPulse.paused=!isActive;
         [launching->renderer setPaused:!isActive];
         PSAudioOutSetPaused(!isActive);
         [self logGameEvent:isActive ? "active" : "inactive"];

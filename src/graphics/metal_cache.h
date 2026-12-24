@@ -37,10 +37,12 @@ typedef struct {
 } PSPsoCache;
 
 static inline unsigned PSPsoBucket(const PSPsoKey *k) {
-    // Index on the most discriminating state, then compare the entire key.
     uint32_t h = (k->vs * 16777619u ^ k->ps) * 16777619u ^ k->layout;
-    h = (h * 16777619u ^ k->blend) * 16777619u ^ k->strides[0];
-    h = (h * 16777619u ^ k->rtv_fmt[0]) * 16777619u ^ k->dsv_fmt;
+    h = (h * 16777619u ^ k->blend) * 16777619u ^ k->dsv_fmt;
+    for (unsigned i = 0; i < 15; ++i)
+        if (k->strides[i]) h = (h * 16777619u) ^ (k->strides[i] + (i << 16));
+    for (unsigned i = 0; i < PS_D3D11_MAX_RTV; ++i)
+        if (k->rtv_fmt[i]) h = (h * 16777619u) ^ (k->rtv_fmt[i] + (i << 20));
     return (h ^ (h >> 16)) % PS_PSO_BUCKETS;
 }
 
@@ -63,7 +65,8 @@ static inline void PSPsoPromote(PSPsoCache *c, unsigned i) {
 static inline unsigned PSPsoFind(PSPsoCache *c, const PSPsoKey *key) {
     for (unsigned i = c->heads[PSPsoBucket(key)]; i; i = c->slots[i].bucketNext) {
         if (__builtin_memcmp(&c->slots[i].key, key, sizeof(*key))) continue;
-        if (i != c->newest) {
+        // Skip LRU promotion until the cache is full and evictions become possible.
+        if (c->count == PS_PSO_CACHE_MAX && i != c->newest) {
             PSPsoUnlink(c, i);
             PSPsoPromote(c, i);
         }

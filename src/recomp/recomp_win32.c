@@ -22,11 +22,35 @@
 #include "recomp_ios.h"
 extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *);
-extern double CACurrentMediaTime(void);
 extern uint64_t mach_continuous_time(void);
 typedef struct { uint32_t numer, denom; } PSMachTimebase;
 extern int mach_timebase_info(PSMachTimebase *info);
+extern int pthread_set_qos_class_self_np(unsigned int qos_class, int relative_priority);
+typedef struct { uint32_t _os_unfair_lock_opaque; } ps_unfair_lock_t;
+extern void os_unfair_lock_lock(ps_unfair_lock_t *lock);
+extern void os_unfair_lock_unlock(ps_unfair_lock_t *lock);
+
+static void ps_apply_win32_priority(int prio) {
+    unsigned int qos = 0x19u; // QOS_CLASS_USER_INITIATED
+    if (prio >= 2) qos = 0x21u;       // QOS_CLASS_USER_INTERACTIVE
+    else if (prio >= 0) qos = 0x19u;  // QOS_CLASS_USER_INITIATED
+    else if (prio >= -2) qos = 0x11u; // QOS_CLASS_UTILITY
+    else qos = 0x09u;                 // QOS_CLASS_BACKGROUND
+    pthread_set_qos_class_self_np(qos, 0);
+}
 #endif
+
+static inline void ps_cpu_pause(void) {
+#if defined(__aarch64__)
+    __builtin_arm_yield();
+#elif defined(__x86_64__) || defined(_M_X64)
+    #ifdef _MSC_VER
+    _mm_pause();
+    #else
+    __asm__ __volatile__("pause");
+    #endif
+#endif
+}
 #include "d3d11_com_bridge.h"
 #include "scholar_ui.h"
 #include <ctype.h>
@@ -261,6 +285,7 @@ typedef struct GuestHandle {
     int mutex_count;
     int thread_suspended;
     int thread_closed;
+    int thread_priority;
     uint32_t thread_tid;
     uint32_t thread_exit_code;
     uint64_t thread_start;
@@ -327,11 +352,19 @@ typedef struct HeapHdr {
 } HeapHdr;
 static const uint64_t HEAP_MAGIC = 0x50534850414c4c4fULL;
 static HeapHdr *g_heap_head;
-static atomic_flag g_heap_guard = ATOMIC_FLAG_INIT;
-static inline void heap_lock(void) {
-    while (atomic_flag_test_and_set_explicit(&g_heap_guard, memory_order_acquire)) {}
-}
-static inline void heap_unlock(void) { atomic_flag_clear_explicit(&g_heap_guard, memory_order_release); }
+#ifdef __APPLE__
+static ps_unfair_lock_t g_heap_guard = {0};
+static inline void heap_lock(void) { os_unfair_lock_lock(&g_heap_guard); }
+static inline void heap_unlock(void) { os_unfair_lock_unlock(&g_heap_guard); }
+#elif defined(_WIN32)
+static SRWLOCK g_heap_guard = SRWLOCK_INIT;
+static inline void heap_lock(void) { AcquireSRWLockExclusive(&g_heap_guard); }
+static inline void heap_unlock(void) { ReleaseSRWLockExclusive(&g_heap_guard); }
+#else
+static pthread_mutex_t g_heap_guard = PTHREAD_MUTEX_INITIALIZER;
+static inline void heap_lock(void) { pthread_mutex_lock(&g_heap_guard); }
+static inline void heap_unlock(void) { pthread_mutex_unlock(&g_heap_guard); }
+#endif
 
 static uint64_t heap_alloc_impl(size_t sz, int zero) {
     size_t total = sizeof(HeapHdr) + (sz ? sz : 16);
@@ -369,13 +402,38 @@ static int heap_free_impl(uint64_t ptr) {
 static uint64_t heap_realloc_impl(uint64_t ptr, size_t sz, int zero) {
     if (!ptr) return heap_alloc_impl(sz, zero);
     HeapHdr *old = ((HeapHdr *)(uintptr_t)ptr) - 1;
-    size_t old_sz = (old->magic == HEAP_MAGIC) ? (size_t)old->size : 0;
-    uint64_t np = heap_alloc_impl(sz, zero);
-    if (!np) return 0;
-    size_t copy = old_sz < sz ? old_sz : sz;
-    if (copy) memcpy((void *)(uintptr_t)np, (void *)(uintptr_t)ptr, copy);
-    heap_free_impl(ptr);
-    return np;
+    size_t total = sizeof(HeapHdr) + (sz ? sz : 16);
+    heap_lock();
+    if (old->magic != HEAP_MAGIC) {
+        heap_unlock();
+        return heap_alloc_impl(sz, zero);
+    }
+    size_t old_sz = (size_t)old->size;
+    if (old->prev) old->prev->next = old->next;
+    else if (g_heap_head == old) g_heap_head = old->next;
+    if (old->next) old->next->prev = old->prev;
+    old->prev = old->next = NULL;
+    heap_unlock();
+
+    HeapHdr *nh = (HeapHdr *)realloc(old, total);
+    if (!nh) {
+        heap_lock();
+        old->prev = NULL;
+        old->next = g_heap_head;
+        if (g_heap_head) g_heap_head->prev = old;
+        g_heap_head = old;
+        heap_unlock();
+        return 0;
+    }
+    nh->size = sz;
+    if (zero && sz > old_sz) memset((uint8_t *)(nh + 1) + old_sz, 0, sz - old_sz);
+    heap_lock();
+    nh->prev = NULL;
+    nh->next = g_heap_head;
+    if (g_heap_head) g_heap_head->prev = nh;
+    g_heap_head = nh;
+    heap_unlock();
+    return (uint64_t)(uintptr_t)(nh + 1);
 }
 
 static size_t heap_size_impl(uint64_t ptr) {
@@ -502,15 +560,21 @@ static int unknown_call_dispatch(CPU *c, uint64_t target) {
         }
 #ifdef __APPLE__
         PSD3D11Stats *stats = &g_d3d_rt_ptr->stats;
-        stats->dispatch_started = CACurrentMediaTime();
-        void *pool=objc_autoreleasePoolPush();
+        stats->dispatch_started_ticks = mach_continuous_time();
+        // Only push a per-call autorelease pool for non-Context interfaces
+        // (Device creation, SwapChain Present); Context hot calls use reused
+        // descriptors and local pools on rare cache misses.
+        uint32_t iface = (uint32_t)((target - PS_D3D11_THUNK_BASE) >> 12);
+        void *pool = (iface != 1u) ? objc_autoreleasePoolPush() : NULL;
 #endif
         int ok = PSD3D11ComDispatchXmm(&g_d3d_bridge, regs, c->xmm[3].u[0], target);
 #ifdef __APPLE__
-        objc_autoreleasePoolPop(pool);
+        if (pool) objc_autoreleasePoolPop(pool);
         // Present may have split this interval at the submission boundary.
-        stats->dispatch_seconds += CACurrentMediaTime() - stats->dispatch_started;
-        stats->dispatch_started = 0;
+        uint64_t end_ticks = mach_continuous_time();
+        if (end_ticks > stats->dispatch_started_ticks)
+            stats->dispatch_ticks += end_ticks - stats->dispatch_started_ticks;
+        stats->dispatch_started_ticks = 0;
 #endif
         uint32_t u_iface = g_d3d_bridge.last_unhandled_iface;
         uint32_t u_slot = g_d3d_bridge.last_unhandled_slot;
@@ -535,29 +599,121 @@ static int unknown_call_dispatch(CPU *c, uint64_t target) {
 // ---------------- Real Critical Section Table ----------------
 
 #define MAX_CS_SLOTS 8192
+typedef struct PSGuestCS {
+    _Atomic uint32_t owner;
+    uint32_t count;
+    uint32_t spin_count;
+    _Atomic uint32_t waiters;
+    PSMutex slow_lock;
+    PSCond  slow_cv;
+} PSGuestCS;
+
+static inline void ps_guest_cs_init(PSGuestCS *cs, uint32_t spin_count) {
+    atomic_store_explicit(&cs->owner, 0, memory_order_relaxed);
+    cs->count = 0;
+    cs->spin_count = spin_count > 4000u ? 4000u : spin_count;
+    atomic_store_explicit(&cs->waiters, 0, memory_order_relaxed);
+    ps_mutex_init(&cs->slow_lock);
+    ps_cond_init(&cs->slow_cv);
+}
+
+static inline void ps_guest_cs_destroy(PSGuestCS *cs) {
+    ps_cond_destroy(&cs->slow_cv);
+    ps_mutex_destroy(&cs->slow_lock);
+}
+
+static inline int ps_guest_cs_trylock(PSGuestCS *cs, uint32_t tid) {
+    uint32_t id = tid ? tid : 0xffffffffu;
+    if (atomic_load_explicit(&cs->owner, memory_order_relaxed) == id) {
+        ++cs->count;
+        return 1;
+    }
+    uint32_t zero = 0;
+    if (atomic_compare_exchange_strong_explicit(&cs->owner, &zero, id,
+                                                memory_order_acquire, memory_order_relaxed)) {
+        cs->count = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static inline void ps_guest_cs_lock(PSGuestCS *cs, uint32_t tid, int is_focus, uint64_t fn) {
+    if (ps_guest_cs_trylock(cs, tid)) return;
+    uint32_t id = tid ? tid : 0xffffffffu;
+    uint32_t spins = cs->spin_count ? cs->spin_count : 256u;
+    for (uint32_t i = 0; i < spins; ++i) {
+        if (atomic_load_explicit(&cs->owner, memory_order_relaxed) == 0) {
+            uint32_t zero = 0;
+            if (atomic_compare_exchange_strong_explicit(&cs->owner, &zero, id,
+                                                        memory_order_acquire, memory_order_relaxed)) {
+                cs->count = 1;
+                return;
+            }
+        }
+        ps_cpu_pause();
+    }
+    uint64_t t0 = 0;
+    if (is_focus) {
+        t0 = host_monotonic_ns();
+        focus_blocked(t0, fn, WAIT_CS);
+    }
+    ps_mutex_lock(&cs->slow_lock);
+    atomic_fetch_add_explicit(&cs->waiters, 1u, memory_order_seq_cst);
+    for (;;) {
+        uint32_t zero = 0;
+        if (atomic_compare_exchange_strong_explicit(&cs->owner, &zero, id,
+                                                    memory_order_acquire, memory_order_relaxed)) {
+            cs->count = 1;
+            break;
+        }
+        ps_cond_wait_ms(&cs->slow_cv, &cs->slow_lock, 0xffffffffu);
+    }
+    atomic_fetch_sub_explicit(&cs->waiters, 1u, memory_order_relaxed);
+    ps_mutex_unlock(&cs->slow_lock);
+    if (t0) {
+        focus_resumed(t0);
+        atomic_fetch_add_explicit(&g_perf_main_cs_ns, host_monotonic_ns() - t0, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_perf_main_cs_contended, 1u, memory_order_relaxed);
+    }
+}
+
+static inline void ps_guest_cs_unlock(PSGuestCS *cs) {
+    if (cs->count > 1u) {
+        --cs->count;
+        return;
+    }
+    cs->count = 0;
+    atomic_store_explicit(&cs->owner, 0, memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
+    if (atomic_load_explicit(&cs->waiters, memory_order_relaxed) > 0) {
+        ps_mutex_lock(&cs->slow_lock);
+        ps_cond_signal(&cs->slow_cv);
+        ps_mutex_unlock(&cs->slow_lock);
+    }
+}
+
 typedef struct GuestCS {
     uint64_t guest_va;
-    PSMutex *mtx;
+    PSGuestCS *cs;
 } GuestCS;
 static GuestCS g_cs_table[MAX_CS_SLOTS];
 
-static PSMutex *cs_get_or_create(uint64_t va) {
+static PSGuestCS *cs_get_or_create(uint64_t va, uint32_t spin_count) {
     if (!va) return NULL;
     uint32_t hint = rd32(va + 0x20);
-    if (hint > 0 && hint < MAX_CS_SLOTS && g_cs_table[hint].guest_va == va && g_cs_table[hint].mtx) {
-        return g_cs_table[hint].mtx;
+    if (hint > 0 && hint < MAX_CS_SLOTS && g_cs_table[hint].guest_va == va && g_cs_table[hint].cs) {
+        return g_cs_table[hint].cs;
     }
     ps_mutex_lock(&g_cs_lock);
-    // Re-check under lock
-    if (hint > 0 && hint < MAX_CS_SLOTS && g_cs_table[hint].guest_va == va && g_cs_table[hint].mtx) {
-        PSMutex *m = g_cs_table[hint].mtx;
+    if (hint > 0 && hint < MAX_CS_SLOTS && g_cs_table[hint].guest_va == va && g_cs_table[hint].cs) {
+        PSGuestCS *m = g_cs_table[hint].cs;
         ps_mutex_unlock(&g_cs_lock);
         return m;
     }
     int free_idx = -1;
     for (int i = 1; i < MAX_CS_SLOTS; i++) {
-        if (g_cs_table[i].guest_va == va && g_cs_table[i].mtx) {
-            PSMutex *m = g_cs_table[i].mtx;
+        if (g_cs_table[i].guest_va == va && g_cs_table[i].cs) {
+            PSGuestCS *m = g_cs_table[i].cs;
             wr32(va + 0x20, (uint32_t)i);
             ps_mutex_unlock(&g_cs_lock);
             return m;
@@ -569,19 +725,20 @@ static PSMutex *cs_get_or_create(uint64_t va) {
         PSRecompLog("[recomp] FATAL: CRITICAL_SECTION table full!\n");
         abort();
     }
-    PSMutex *m = (PSMutex *)calloc(1, sizeof(PSMutex));
-    ps_mutex_init(m);
+    PSGuestCS *m = (PSGuestCS *)calloc(1, sizeof(PSGuestCS));
+    ps_guest_cs_init(m, spin_count);
     g_cs_table[free_idx].guest_va = va;
-    g_cs_table[free_idx].mtx = m;
+    g_cs_table[free_idx].cs = m;
     wr32(va + 0x20, (uint32_t)free_idx);
     ps_mutex_unlock(&g_cs_lock);
     return m;
 }
 
-static void cs_init_va(uint64_t va) {
+static void cs_init_va(uint64_t va, uint32_t spin_count) {
     if (!va) return;
     memset((void *)(uintptr_t)va, 0, 40);
-    (void)cs_get_or_create(va);
+    PSGuestCS *m = cs_get_or_create(va, spin_count);
+    if (m && spin_count) m->spin_count = spin_count > 4000u ? 4000u : spin_count;
 }
 
 static void cs_delete_va(uint64_t va) {
@@ -597,12 +754,12 @@ static void cs_delete_va(uint64_t va) {
         }
     }
     if (idx > 0) {
-        PSMutex *m = g_cs_table[idx].mtx;
+        PSGuestCS *m = g_cs_table[idx].cs;
         g_cs_table[idx].guest_va = 0;
-        g_cs_table[idx].mtx = NULL;
+        g_cs_table[idx].cs = NULL;
         wr32(va + 0x20, 0);
         if (m) {
-            ps_mutex_destroy(m);
+            ps_guest_cs_destroy(m);
             free(m);
         }
     }
@@ -643,7 +800,7 @@ static void stub_FlsFree(CPU *c) {
     ps_mutex_unlock(&g_tls_lock);
 }
 static void stub_InitializeCriticalSectionEx(CPU *c) {
-    cs_init_va(c->rcx);
+    cs_init_va(c->rcx, (uint32_t)(c->rdx & 0x00ffffffu));
     c->rax = 1;
 }
 static void locale_info_common(CPU *c, uint32_t lctype, uint64_t dst, int cch) {
@@ -1029,27 +1186,25 @@ void I_kernel32_dll_VirtualQuery(CPU *c) {
 // ---- Critical sections / TLS / Events / Threads ----
 
 void I_kernel32_dll_InitializeCriticalSection(CPU *c) {
-    cs_init_va(c->rcx);
+    cs_init_va(c->rcx, 0);
 }
 void I_kernel32_dll_InitializeCriticalSectionAndSpinCount(CPU *c) {
-    cs_init_va(c->rcx);
+    cs_init_va(c->rcx, (uint32_t)(c->rdx & 0x00ffffffu));
     c->rax = 1;
 }
 void I_kernel32_dll_DeleteCriticalSection(CPU *c) {
     cs_delete_va(c->rcx);
 }
-static inline void cs_track_push(CPU *c, PSMutex *m) {
+static inline void cs_track_push(CPU *c, PSGuestCS *m) {
     PSRecompThreadState *ts = PSRecompThread(c);
     if (ts && ts->held_cs_count < 32u) ts->held_cs[ts->held_cs_count++] = m;
 }
-static inline void cs_track_pop(CPU *c, PSMutex *m) {
+static inline void cs_track_pop(CPU *c, PSGuestCS *m) {
     PSRecompThreadState *ts = PSRecompThread(c);
     if (!ts) return;
     for (uint32_t i = ts->held_cs_count; i > 0; --i) {
         if (ts->held_cs[i - 1] == m) {
-            for (uint32_t j = i - 1; j + 1 < ts->held_cs_count; ++j)
-                ts->held_cs[j] = ts->held_cs[j + 1];
-            ts->held_cs_count--;
+            ts->held_cs[i - 1] = ts->held_cs[--ts->held_cs_count];
             return;
         }
     }
@@ -1057,39 +1212,39 @@ static inline void cs_track_pop(CPU *c, PSMutex *m) {
 void PSRecompReleaseHeldCS(PSRecompThreadState *ts) {
     if (!ts) return;
     while (ts->held_cs_count > 0) {
-        PSMutex *m = (PSMutex *)ts->held_cs[--ts->held_cs_count];
+        PSGuestCS *m = (PSGuestCS *)ts->held_cs[--ts->held_cs_count];
         ts->held_cs[ts->held_cs_count] = NULL;
-        if (m) ps_mutex_unlock(m);
+        if (m) ps_guest_cs_unlock(m);
+    }
+}
+void PSRecompThreadCleanup(PSRecompThreadState *ts) {
+    if (!ts) return;
+    if (ts->wait_cond) {
+        PSCond *cv = (PSCond *)ts->wait_cond;
+        ts->wait_cond = NULL;
+        ps_cond_destroy(cv);
+        free(cv);
     }
 }
 void I_kernel32_dll_EnterCriticalSection(CPU *c) {
     ps_exit_if_cancelled(c);
-    PSMutex *m = cs_get_or_create(c->rcx);
+    PSGuestCS *m = cs_get_or_create(c->rcx, 0);
     if (!m) return;
-    if (cur_tid(c) == atomic_load_explicit(&g_perf_focus_tid, memory_order_relaxed)) {
-        if (!ps_mutex_trylock(m)) {
-            uint64_t t0 = host_monotonic_ns();
-            focus_blocked(t0, c->fn, WAIT_CS);
-            ps_mutex_lock(m);
-            focus_resumed(t0);
-            atomic_fetch_add_explicit(&g_perf_main_cs_ns, host_monotonic_ns() - t0, memory_order_relaxed);
-            atomic_fetch_add_explicit(&g_perf_main_cs_contended, 1u, memory_order_relaxed);
-        }
-    } else {
-        ps_mutex_lock(m);
-    }
+    uint32_t tid = cur_tid(c);
+    int is_focus = (tid == atomic_load_explicit(&g_perf_focus_tid, memory_order_relaxed));
+    ps_guest_cs_lock(m, tid, is_focus, c->fn);
     cs_track_push(c, m);
 }
 void I_kernel32_dll_LeaveCriticalSection(CPU *c) {
-    PSMutex *m = cs_get_or_create(c->rcx);
+    PSGuestCS *m = cs_get_or_create(c->rcx, 0);
     if (m) {
         cs_track_pop(c, m);
-        ps_mutex_unlock(m);
+        ps_guest_cs_unlock(m);
     }
 }
 void I_kernel32_dll_TryEnterCriticalSection(CPU *c) {
-    PSMutex *m = cs_get_or_create(c->rcx);
-    int ok = (m && ps_mutex_trylock(m)) ? 1 : 0;
+    PSGuestCS *m = cs_get_or_create(c->rcx, 0);
+    int ok = (m && ps_guest_cs_trylock(m, cur_tid(c))) ? 1 : 0;
     if (ok) cs_track_push(c, m);
     c->rax = ok;
 }
@@ -1166,7 +1321,7 @@ typedef struct PendingWait {
     const uint64_t *handles;
     uint32_t count, tid, result;
     int all;
-    PSCond ready;
+    PSCond *ready;
 } PendingWait;
 static PendingWait *pending_waits;
 static PendingWait **wait_tail = &pending_waits;
@@ -1197,13 +1352,14 @@ static void notify_handle_locked(uint64_t handle) {
         if (w->result != 0x102u) continue;
         for (uint32_t i = 0; i < w->count; ++i) {
             if (w->handles[i] != handle) continue;
-            if (try_wait_locked(w)) ps_cond_signal(&w->ready);
+            if (try_wait_locked(w)) ps_cond_signal(w->ready);
             break;
         }
     }
 }
 
-static uint32_t wait_handles_impl(uint32_t count, const uint64_t *hs, int wait_all, uint32_t timeout_ms, uint32_t tid, uint64_t fn) {
+static uint32_t wait_handles_impl(uint32_t count, const uint64_t *hs, int wait_all, uint32_t timeout_ms,
+                                  PSRecompThreadState *ts, uint32_t tid, uint64_t fn) {
     if (count == 0 || count > 64) return 0xffffffffu;
     uint64_t deadline = timeout_ms && timeout_ms != 0xffffffffu
         ? host_monotonic_ns() + (uint64_t)timeout_ms * 1000000ULL : 0;
@@ -1215,7 +1371,23 @@ static uint32_t wait_handles_impl(uint32_t count, const uint64_t *hs, int wait_a
             wait_t0 = host_monotonic_ns();
             focus_blocked(wait_t0, fn, WAIT_HANDLES);
         }
-        ps_cond_init(&w.ready);
+        PSCond stack_cv;
+        int own_cv = 0;
+        if (ts) {
+            if (!ts->wait_cond) {
+                PSCond *cv = (PSCond *)malloc(sizeof(PSCond));
+                if (cv) {
+                    ps_cond_init(cv);
+                    ts->wait_cond = cv;
+                }
+            }
+            w.ready = (PSCond *)ts->wait_cond;
+        }
+        if (!w.ready) {
+            ps_cond_init(&stack_cv);
+            w.ready = &stack_cv;
+            own_cv = 1;
+        }
         *wait_tail = &w;
         wait_tail = &w.next;
         for (;;) {
@@ -1228,14 +1400,14 @@ static uint32_t wait_handles_impl(uint32_t count, const uint64_t *hs, int wait_a
                 if (now >= deadline) break;
                 rem_ms = (uint32_t)((deadline - now + 999999ULL) / 1000000ULL);
             }
-            ps_cond_wait_ms(&w.ready, &g_sync_lock, rem_ms);
+            ps_cond_wait_ms(w.ready, &g_sync_lock, rem_ms);
             if (w.result != 0x102u) break;
         }
         PendingWait **link = &pending_waits;
         while (*link != &w) link = &(*link)->next;
         *link = w.next;
         if (!w.next) wait_tail = link;
-        ps_cond_destroy(&w.ready);
+        if (own_cv) ps_cond_destroy(&stack_cv);
     }
     ps_mutex_unlock(&g_sync_lock);
     if (wait_t0) {
@@ -1329,13 +1501,13 @@ void I_kernel32_dll_ReleaseSemaphore(CPU *c) {
 void I_kernel32_dll_WaitForSingleObject(CPU *c) {
     ps_exit_if_cancelled(c);
     uint64_t h = c->rcx;
-    c->rax = wait_handles_impl(1, &h, 0, (uint32_t)c->rdx, cur_tid(c), c->fn);
+    c->rax = wait_handles_impl(1, &h, 0, (uint32_t)c->rdx, PSRecompThread(c), cur_tid(c), c->fn);
     ps_exit_if_cancelled(c);
 }
 void I_kernel32_dll_WaitForSingleObjectEx(CPU *c) {
     ps_exit_if_cancelled(c);
     uint64_t h = c->rcx;
-    c->rax = wait_handles_impl(1, &h, 0, (uint32_t)c->rdx, cur_tid(c), c->fn);
+    c->rax = wait_handles_impl(1, &h, 0, (uint32_t)c->rdx, PSRecompThread(c), cur_tid(c), c->fn);
     ps_exit_if_cancelled(c);
 }
 void I_kernel32_dll_WaitForMultipleObjects(CPU *c) {
@@ -1347,7 +1519,7 @@ void I_kernel32_dll_WaitForMultipleObjects(CPU *c) {
     if (count == 0 || count > 64 || !arr) { c->rax = 0xffffffffULL; return; }
     uint64_t hs[64];
     for (uint32_t i = 0; i < count; i++) hs[i] = rd64(arr + (uint64_t)i * 8ULL);
-    c->rax = wait_handles_impl(count, hs, wait_all, timeout, cur_tid(c), c->fn);
+    c->rax = wait_handles_impl(count, hs, wait_all, timeout, PSRecompThread(c), cur_tid(c), c->fn);
     ps_exit_if_cancelled(c);
 }
 static void complete_io_locked(uint64_t ovl, uint32_t count, uint32_t error);
@@ -1457,7 +1629,13 @@ static void run_guest_worker(uint64_t handle) {
     uint64_t start = gh->thread_start;
     uint64_t param = gh->thread_param;
     uint32_t tid = gh->thread_tid;
+    int prio = gh->thread_priority;
     ps_mutex_unlock(&g_sync_lock);
+#ifdef __APPLE__
+    ps_apply_win32_priority(prio);
+#else
+    (void)prio;
+#endif
 
     PSRecompThreadState *ts = PSRecompThread(cpu);
     ts->has_exit_jb = 1;
@@ -1496,7 +1674,7 @@ static void run_guest_worker(uint64_t handle) {
 #ifdef __APPLE__
     if (PSAOTCancelled()) {
         for (PendingWait *w = pending_waits; w; w = w->next) {
-            ps_cond_signal(&w->ready);
+            ps_cond_signal(w->ready);
         }
         ps_cond_broadcast(&g_sync_cond);
     }
@@ -1597,8 +1775,33 @@ void I_kernel32_dll_ResumeThread(CPU *c) {
     ps_mutex_unlock(&g_sync_lock);
     c->rax = prev;
 }
-void I_kernel32_dll_SetThreadPriority(CPU *c) { (void)c; c->rax = 1; }
-void I_kernel32_dll_GetThreadPriority(CPU *c) { (void)c; c->rax = 0; }
+void I_kernel32_dll_SetThreadPriority(CPU *c) {
+    int prio = (int)(int32_t)c->rdx;
+    int is_self = (c->rcx == (uint64_t)-2ULL);
+    if (!is_self) {
+        ps_mutex_lock(&g_sync_lock);
+        GuestHandle *gh = get_handle_locked(c->rcx);
+        if (gh && gh->kind == H_THREAD) {
+            gh->thread_priority = prio;
+            if (gh->thread_tid == cur_tid(c)) is_self = 1;
+        }
+        ps_mutex_unlock(&g_sync_lock);
+    }
+#ifdef __APPLE__
+    if (is_self) ps_apply_win32_priority(prio);
+#endif
+    c->rax = 1;
+}
+void I_kernel32_dll_GetThreadPriority(CPU *c) {
+    int prio = 0;
+    if (c->rcx != (uint64_t)-2ULL) {
+        ps_mutex_lock(&g_sync_lock);
+        GuestHandle *gh = get_handle_locked(c->rcx);
+        if (gh && gh->kind == H_THREAD) prio = gh->thread_priority;
+        ps_mutex_unlock(&g_sync_lock);
+    }
+    c->rax = (uint64_t)(int64_t)prio;
+}
 void I_kernel32_dll_SetThreadAffinityMask(CPU *c) { (void)c; c->rax = 1; }
 void I_kernel32_dll_SetThreadIdealProcessor(CPU *c) { (void)c; c->rax = 0; }
 void I_kernel32_dll_GetExitCodeThread(CPU *c) {
@@ -3164,7 +3367,7 @@ int PSRecompStopWorkers(unsigned timeout_ms) {
         if (atomic_load(&g_active_workers) == 0) return 1;
         ps_mutex_lock(&g_sync_lock);
         for (PendingWait *w = pending_waits; w; w = w->next) {
-            ps_cond_signal(&w->ready);
+            ps_cond_signal(w->ready);
         }
         ps_cond_broadcast(&g_sync_cond);
         ps_mutex_unlock(&g_sync_lock);
@@ -3224,9 +3427,9 @@ void PSRecompWin32Reset(void) {
         // 4. Destroy guest critical section mutexes.
         ps_mutex_lock(&g_cs_lock);
         for (int i = 1; i < MAX_CS_SLOTS; ++i) {
-            if (g_cs_table[i].mtx) {
-                ps_mutex_destroy(g_cs_table[i].mtx);
-                free(g_cs_table[i].mtx);
+            if (g_cs_table[i].cs) {
+                ps_guest_cs_destroy(g_cs_table[i].cs);
+                free(g_cs_table[i].cs);
             }
         }
         memset(g_cs_table, 0, sizeof g_cs_table);

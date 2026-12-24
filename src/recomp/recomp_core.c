@@ -964,6 +964,7 @@ CPU *PSRecompCreateCPU(size_t stack_bytes) {
 void PSRecompDestroyCPU(CPU *c) {
     if (!c) return;
     if (g_tls_cpu == c) g_tls_cpu = NULL;
+    PSRecompThreadCleanup((PSRecompThreadState *)c->thread);
     free((void *)(uintptr_t)c->stack_lo);
     free(c->thread);
     free(c);

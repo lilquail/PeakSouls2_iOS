@@ -502,7 +502,7 @@ typedef struct PSD3D11Stats {
     uint32_t errors;
     uint32_t invalid_addrefs, invalid_releases, invalid_unmaps, shader_errors;
     // Serialized host dispatch time, split at each successful Metal submission.
-    double dispatch_started, dispatch_seconds;
+    uint64_t dispatch_started_ticks, dispatch_ticks;
 } PSD3D11Stats;
 
 #define PS_D3D11_MAX_BLEND_STATES 512

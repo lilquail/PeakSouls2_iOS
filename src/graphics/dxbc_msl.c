@@ -774,6 +774,14 @@ int PSDxbcToMsl(
                 res.type == OPER_RESOURCE && res.idx_val[0] < 32) {
                 info.depth_srv_mask |= (1u << res.idx_val[0]);
             }
+        } else if (op == OP_LD) {
+            Operand dst, coord, res;
+            if (decode_operand(words, p + len, &q, &dst) == 0 &&
+                decode_operand(words, p + len, &q, &coord) == 0 &&
+                decode_operand(words, p + len, &q, &res) == 0 &&
+                res.type == OPER_RESOURCE && res.idx_val[0] < 32) {
+                info.ld_srv_mask |= (1u << res.idx_val[0]);
+            }
         } else if (op == OP_BFI) {
             uses_bfi = 1;
         }
@@ -1463,9 +1471,17 @@ int PSDxbcToMsl(
                     }
                 }
 
-                // D3D reads zero from a NULL SRV (including implicit unbinds).
-                // Test before sampling and swizzle the four-lane result.
-                buf_fmt(expr, sizeof(expr), "(is_null_texture(t%u) ? float4(0.0f) : %s).%s", tid, call, rswz);
+                // Regular color samples rely on the Metal backend binding a 1x1 zero
+                // dummy texture for NULL SRVs, avoiding a per-sample branch on the GPU.
+                // Keep is_null_texture() for depth sample_c (where sample_compare on a
+                // dummy could return 1.0) and for any slot also accessed with OP_LD.
+                int need_null = is_cmp || tid >= 32 ||
+                                (((info.depth_srv_mask | info.ld_srv_mask) & (1u << tid)) != 0);
+                if (need_null) {
+                    buf_fmt(expr, sizeof(expr), "(is_null_texture(t%u) ? float4(0.0f) : %s).%s", tid, call, rswz);
+                } else {
+                    buf_fmt(expr, sizeof(expr), "(%s).%s", call, rswz);
+                }
                 emit_assign(&sb, indent, &a[0], sat, expr);
                 break;
             }

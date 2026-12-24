@@ -15,6 +15,9 @@
 #include <pthread.h>
 #include <sys/time.h>
 #include <time.h>
+#ifdef __APPLE__
+extern int pthread_set_qos_class_self_np(unsigned int qos_class, int relative_priority);
+#endif
 #endif
 
 enum {
@@ -26,6 +29,7 @@ enum {
     PS_RING_HIGH_WATER = 12288, // feeder fills active streams up to ~256 ms
     PS_RING_LOW_WATER = 8192,   // mixer flags feeder when buffered frames drop below half
     PS_MAX_STREAMS = 128,       // active + pending-reap streams
+    PS_STREAM_POOL_MAX = 32,    // reusable 128 KiB MixStream buffers
 };
 
 typedef struct MixStream {
@@ -104,6 +108,8 @@ static atomic_ullong g_mixed_frames = 0;
 // Feeder thread state (disjoint from mix_lock so decoding never blocks ps_audio_mix).
 static MixStream *g_streams[PS_MAX_STREAMS];
 static int g_stream_count = 0;
+static MixStream *g_stream_pool[PS_STREAM_POOL_MAX];
+static int g_stream_pool_n = 0;
 static atomic_int g_feeder_stop = 0;
 static int g_feeder_started = 0;
 
@@ -155,10 +161,41 @@ static void feed_signal_nonrt(void) {
 }
 #endif
 
+static MixStream *stream_alloc(void) {
+    MixStream *s = NULL;
+    feed_lock();
+    if (g_stream_pool_n > 0) s = g_stream_pool[--g_stream_pool_n];
+    feed_unlock();
+    if (!s) s = (MixStream *)malloc(sizeof(MixStream));
+    if (!s) return NULL;
+    // Only zero the control header; ring[] is written before wr_idx advances.
+    memset(s, 0, offsetof(MixStream, ring));
+    return s;
+}
+
 static void stream_destroy(MixStream *s) {
     if (!s) return;
-    if (s->dec) ps_dec_close(s->dec);
-    free(s);
+    if (s->dec) {
+        ps_dec_close(s->dec);
+        s->dec = NULL;
+    }
+    int pooled = 0;
+    feed_lock();
+    if (g_stream_pool_n < PS_STREAM_POOL_MAX) {
+        g_stream_pool[g_stream_pool_n++] = s;
+        pooled = 1;
+    }
+    feed_unlock();
+    if (!pooled) free(s);
+}
+
+static void stream_pool_drain(void) {
+    MixStream *drop[PS_STREAM_POOL_MAX];
+    int n = 0;
+    feed_lock();
+    while (g_stream_pool_n > 0) drop[n++] = g_stream_pool[--g_stream_pool_n];
+    feed_unlock();
+    for (int i = 0; i < n; ++i) free(drop[i]);
 }
 
 // Refill up to `max_frames` decoded source frames into stream's SPSC ring.
@@ -233,8 +270,11 @@ static uint32_t stream_refill_producer(MixStream *s, uint32_t max_frames) {
 static void feeder_pump_once(void) {
     atomic_store_explicit(&g_feed_needed, 0, memory_order_relaxed);
     MixStream *to_free[PS_MAX_STREAMS];
-    int free_n = 0;
+    MixStream *work[PS_MAX_STREAMS];
+    int free_n = 0, work_n = 0;
 
+    // Hold feed_lock only long enough to compact and snapshot pointers so
+    // ps_audio_play() never blocks behind background Vorbis/MP3 decoding or I/O.
     feed_lock();
     int w = 0;
     for (int i = 0; i < g_stream_count; ++i) {
@@ -246,16 +286,22 @@ static void feeder_pump_once(void) {
         }
         g_streams[w++] = s;
         if (!atomic_load_explicit(&s->dec_eof, memory_order_relaxed)) {
-            uint32_t wr = atomic_load_explicit(&s->wr_idx, memory_order_relaxed);
-            uint32_t rd = atomic_load_explicit(&s->rd_idx, memory_order_acquire);
-            uint32_t used = wr - rd;
-            if (used < PS_RING_HIGH_WATER) {
-                stream_refill_producer(s, PS_RING_HIGH_WATER - used);
-            }
+            work[work_n++] = s;
         }
     }
     g_stream_count = w;
     feed_unlock();
+
+    for (int i = 0; i < work_n; ++i) {
+        MixStream *s = work[i];
+        if (atomic_load_explicit(&s->retired, memory_order_acquire)) continue;
+        uint32_t wr = atomic_load_explicit(&s->wr_idx, memory_order_relaxed);
+        uint32_t rd = atomic_load_explicit(&s->rd_idx, memory_order_acquire);
+        uint32_t used = wr - rd;
+        if (used < PS_RING_HIGH_WATER) {
+            stream_refill_producer(s, PS_RING_HIGH_WATER - used);
+        }
+    }
 
     for (int i = 0; i < free_n; ++i) stream_destroy(to_free[i]);
 }
@@ -275,6 +321,9 @@ static DWORD WINAPI feeder_thread_fn(LPVOID arg) {
 #else
 static void *feeder_thread_fn(void *arg) {
     (void)arg;
+#ifdef __APPLE__
+    pthread_set_qos_class_self_np(0x19u, 0); // QOS_CLASS_USER_INITIATED
+#endif
     while (!atomic_load_explicit(&g_feeder_stop, memory_order_acquire)) {
         feeder_pump_once();
         if (!atomic_load_explicit(&g_feed_needed, memory_order_acquire)) {
@@ -356,13 +405,15 @@ static void feeder_stop_and_join(void) {
 
 static int feeder_register_stream(MixStream *s) {
     int ok = 0;
+    MixStream *reap[PS_MAX_STREAMS];
+    int reap_n = 0;
     feed_lock();
     // Opportunistically compact retired slots if full.
     if (g_stream_count >= PS_MAX_STREAMS && !g_feeder_started) {
         int w = 0;
         for (int i = 0; i < g_stream_count; ++i) {
             if (g_streams[i] && atomic_load_explicit(&g_streams[i]->retired, memory_order_acquire)) {
-                stream_destroy(g_streams[i]);
+                reap[reap_n++] = g_streams[i];
             } else if (g_streams[i]) {
                 g_streams[w++] = g_streams[i];
             }
@@ -374,6 +425,7 @@ static int feeder_register_stream(MixStream *s) {
         ok = 1;
     }
     feed_unlock();
+    for (int i = 0; i < reap_n; ++i) stream_destroy(reap[i]);
     if (ok) feed_signal_nonrt();
     return ok;
 }
@@ -573,6 +625,7 @@ void ps_audio_shutdown(void) {
     ps_audio_stop_all();
     atomic_store_explicit(&g_realtime_mode, 0, memory_order_release);
     feeder_stop_and_join();
+    stream_pool_drain();
 }
 
 static uint32_t fade_frames(uint32_t ms) {
@@ -600,7 +653,7 @@ uint32_t ps_audio_play(Fsb5Bank *bank, uint32_t sample_index, const PsAudioPlayP
     uint32_t total_samples = samp_info ? samp_info->num_samples : 0;
     int looping = params ? (params->looping != 0) : has_loop;
 
-    MixStream *stream = (MixStream *)calloc(1, sizeof(MixStream));
+    MixStream *stream = stream_alloc();
     if (!stream) {
         ps_dec_close(dec);
         return 0;

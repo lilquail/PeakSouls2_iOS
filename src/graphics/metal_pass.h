@@ -56,6 +56,46 @@ static inline const float *PSMetalClearColor(const PSMetalClears *pending, PSHan
     return NULL;
 }
 
+static inline int PSMetalQueueColor(PSMetalClears *pending, PSHandleId view, const float rgba[4]) {
+    for (unsigned i = 0; i < pending->count; i++) {
+        if (pending->colors[i].view == view) {
+            for (unsigned c = 0; c < 4; c++) pending->colors[i].rgba[c] = rgba[c];
+            return 1;
+        }
+    }
+    if (pending->count >= PS_D3D11_MAX_RTV) return 0;
+    PSMetalClear *item = &pending->colors[pending->count++];
+    item->view = view;
+    for (unsigned c = 0; c < 4; c++) item->rgba[c] = rgba[c];
+    return 1;
+}
+
+static inline unsigned PSMetalExtractClears(PSMetalClears *pending, const PSMetalTargets *targets,
+                                            PSMetalClears *out) {
+    *out = (PSMetalClears){0};
+    unsigned folded = 0;
+    if (pending->dsv && pending->dsv == targets->dsv) {
+        out->dsv = pending->dsv;
+        out->flags = pending->flags;
+        out->depth = pending->depth;
+        out->stencil = pending->stencil;
+        pending->dsv = 0;
+        pending->flags = 0;
+        ++folded;
+    }
+    unsigned keep = 0;
+    for (unsigned i = 0; i < pending->count; i++) {
+        if (PSMetalHasColor(targets, pending->colors[i].view)) {
+            out->colors[out->count++] = pending->colors[i];
+            ++folded;
+        } else {
+            pending->colors[keep++] = pending->colors[i];
+        }
+    }
+    pending->count = keep;
+    return folded;
+}
+
 static inline void PSMetalQueueDepth(PSMetalClears *pending, PSHandleId view,
                                      uint32_t flags, float depth, uint8_t stencil) {
     pending->dsv = view;

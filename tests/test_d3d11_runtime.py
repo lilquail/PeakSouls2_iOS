@@ -190,6 +190,39 @@ static void check_passes(void) {
     state.rtv[1] = 10;
     next = PSMetalDrawTargets(&state);
     assert(!PSMetalSameTargets(&first,&next) && PSMetalCanFold(&clears,&next));
+
+    // Partial clear extraction & in-place color clear replacement
+    PSMetalClears multi = {0};
+    float c1[4] = {0.1f, 0.2f, 0.3f, 1.0f}, c2[4] = {0.4f, 0.5f, 0.6f, 1.0f}, c3[4] = {0.7f, 0.8f, 0.9f, 1.0f};
+    assert(PSMetalQueueColor(&multi, 10, c1));
+    assert(PSMetalQueueColor(&multi, 11, c2));
+    assert(PSMetalQueueColor(&multi, 10, c3)); // overwrites 10 in place
+    assert(multi.count == 2 && PSMetalClearColor(&multi, 10)[0] == 0.7f);
+    PSMetalQueueDepth(&multi, 12, PS_D3D_CLEAR_DEPTH, 0.5f, 0);
+    PSMetalTargets only10 = {.rtv = {10}, .dsv = 12};
+    PSMetalClears taken;
+    assert(PSMetalExtractClears(&multi, &only10, &taken) == 2);
+    assert(taken.count == 1 && taken.colors[0].view == 10 && taken.dsv == 12);
+    assert(multi.count == 1 && multi.colors[0].view == 11 && multi.dsv == 0);
+    PSMetalTargets only11 = {.rtv = {11}};
+    assert(PSMetalExtractClears(&multi, &only11, &taken) == 1);
+    assert(taken.count == 1 && taken.colors[0].view == 11 && multi.count == 0);
+
+    // PSO hash distinguishes MRT formats and secondary vertex strides
+    PSPsoKey k1 = {.vs = 1, .ps = 2, .layout = 3, .blend = 4, .strides = {32, 16}, .rtv_fmt = {70, 115}, .dsv_fmt = 260};
+    PSPsoKey k2 = k1;
+    k2.rtv_fmt[1] = 92;
+    PSPsoKey k3 = k1;
+    k3.strides[1] = 24;
+    assert(PSPsoBucket(&k1) != PSPsoBucket(&k2));
+    assert(PSPsoBucket(&k1) != PSPsoBucket(&k3));
+    PSPsoCache *cache = (PSPsoCache *)calloc(1, sizeof(PSPsoCache));
+    assert(cache);
+    unsigned s1 = PSPsoInsert(cache, &k1);
+    unsigned s2 = PSPsoInsert(cache, &k2);
+    assert(s1 && s2 && s1 != s2);
+    assert(PSPsoFind(cache, &k1) == s1 && PSPsoFind(cache, &k2) == s2 && PSPsoFind(cache, &k3) == 0);
+    free(cache);
 }
 
 static void check_formats(PSD3D11Runtime *rt, PSHandleId dev) {

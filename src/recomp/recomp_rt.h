@@ -42,6 +42,7 @@ typedef struct PSRecompThreadState {
     uint32_t   exit_code;
     void      *held_cs[32];
     uint32_t   held_cs_count;
+    void      *wait_cond;
 } PSRecompThreadState;
 
 static inline PSRecompThreadState *PSRecompThread(const CPU *c) {
@@ -115,6 +116,7 @@ void PSRecompSetD3D11Runtime(void *ps_d3d11_runtime);
 int PSRecompStopWorkers(unsigned timeout_ms);
 int PSRecompActiveWorkers(void);
 void PSRecompReleaseHeldCS(PSRecompThreadState *ts);
+void PSRecompThreadCleanup(PSRecompThreadState *ts);
 void PSRecompWin32Reset(void);
 void PSRecompFmodReset(void);
 void PSRecompResetImage(void);

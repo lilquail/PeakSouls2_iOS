@@ -53,6 +53,7 @@ typedef struct PSDxbcShaderInfo {
     uint32_t cb_vec4_count[16];  // declared float4 count per CB (0 if dynamic/unbounded)
     uint32_t srv_mask;           // bit i => t#i declared (0..31)
     uint32_t depth_srv_mask;     // bit i => t#i used with sample_c (depth2d<float>)
+    uint32_t ld_srv_mask;        // bit i => t#i used with ld (needs null-texture guard)
     uint8_t  srv_dim[32];        // PSDxbcResDim per t#
     uint32_t sampler_mask;       // bit i => s#i declared (0..15)
     uint32_t cmp_sampler_mask;   // bit i => s#i declared as comparison sampler

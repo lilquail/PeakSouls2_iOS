@@ -53,7 +53,7 @@ static void test_shared_return(void) {
 typedef struct { uint64_t hs[2]; unsigned count,all; } WaitArgs;
 static DWORD WINAPI run_wait(void *p) {
     WaitArgs *args=p;
-    return wait_handles_impl(args->count,args->hs,args->all,3000,GetCurrentThreadId(),0);
+    return wait_handles_impl(args->count,args->hs,args->all,3000,NULL,GetCurrentThreadId(),0);
 }
 
 static void await_waiters(unsigned expected) {
@@ -74,7 +74,7 @@ static void test_pulse(int manual) {
     CPU c={0};
     c.rdx=manual; K(CreateEventW); uint64_t ev=c.rax;
     c.rcx=ev; K(PulseEvent); assert(c.rax);
-    assert(wait_handles_impl(1,&ev,0,0,1,0)==WAIT_TIMEOUT);
+    assert(wait_handles_impl(1,&ev,0,0,NULL,1,0)==WAIT_TIMEOUT);
     c.rdx=1; K(CreateEventW); uint64_t other=c.rax;
     WaitArgs args={{other,ev},2,0};
     HANDLE threads[2];
@@ -101,7 +101,7 @@ static void test_pulse(int manual) {
     DWORD code;
     assert(WaitForSingleObject(all,3000)==WAIT_OBJECT_0 && GetExitCodeThread(all,&code) && code==0);
     CloseHandle(all);
-    assert(wait_handles_impl(1,&ev,0,0,1,0)==WAIT_TIMEOUT);
+    assert(wait_handles_impl(1,&ev,0,0,NULL,1,0)==WAIT_TIMEOUT);
     c.rcx=ev; K(CloseHandle);
     c.rcx=other; K(CloseHandle);
 }
@@ -123,7 +123,7 @@ static void test_targeted_waits(void) {
     c.rcx=sem; c.rdx=2; c.r8=0; K(ReleaseSemaphore);
     assert(WaitForMultipleObjects(2,threads+1,TRUE,2000)==WAIT_OBJECT_0);
     await_waiters(3);
-    assert(wait_handles_impl(1,&sem,0,1,1,0)==WAIT_TIMEOUT);
+    assert(wait_handles_impl(1,&sem,0,1,NULL,1,0)==WAIT_TIMEOUT);
     c.rcx=gate; K(SetEvent);
     c.rcx=sem; K(ReleaseSemaphore);
     assert(WaitForSingleObject(threads[0],2000)==WAIT_OBJECT_0);
@@ -161,8 +161,13 @@ static void test_metal_cache(void) {
         }
     }
     assert(c.builds==512 && !c.evictions && c.hits==5120);
+    PSPsoKey diffStride = k;
+    diffStride.strides[2] = 48;
+    assert(PSPsoBucket(&diffStride)!=PSPsoBucket(&k) && !PSPsoFind(&c, &diffStride));
+    // Construct a distinct key that collides in the same bucket to exercise chaining & removal.
     PSPsoKey other = k;
-    other.strides[2] = 48;
+    other.ps = 50000;
+    while (PSPsoBucket(&other) != PSPsoBucket(&k)) ++other.ps;
     assert(PSPsoBucket(&other)==PSPsoBucket(&k) && !PSPsoFind(&c, &other));
     unsigned collision = PSPsoInsert(&c, &other);
     assert(PSPsoFind(&c, &k)==512 && PSPsoFind(&c, &other)==collision);
@@ -367,7 +372,7 @@ static void test_file_offsets(void) {
     stack[5]=PTR(&ov);
     c.rcx=file; c.rdx=PTR("CD"); c.r8=2; c.r9=PTR(&n);
     ov.Offset=2; K(WriteFile); assert(c.rax && n==2 && !ov.Internal && ov.InternalHigh==2);
-    assert(wait_handles_impl(1,&ev,0,0,1,0)==0);
+    assert(wait_handles_impl(1,&ev,0,0,NULL,1,0)==0);
     ov.Offset=0; c.rdx=PTR("AB"); K(WriteFile); assert(c.rax);
     ov.Offset=ov.OffsetHigh=0xffffffffu; c.rdx=PTR("EF"); K(WriteFile); assert(c.rax);
     c.rdx=PTR(&ov); c.r8=PTR(&n); c.r9=0; n=0;
@@ -1220,16 +1225,41 @@ int main(void) {
     PSRecompSetGamepad(NULL);
     c.rcx=0; c.rdx=PTR(xstate); I_xinput1_3_dll__2(&c); assert(c.rax==1167);
 
-    // Held critical section unwind tracking
+    // Held critical section unwind tracking + spin count + cross-thread exclusion
     uint8_t guest_cs[40]={0};
-    c.rcx=PTR(guest_cs); K(InitializeCriticalSection);
+    c.rcx=PTR(guest_cs); c.rdx=512; K(InitializeCriticalSectionAndSpinCount);
+    assert(c.rax == 1);
     c.rcx=PTR(guest_cs); K(EnterCriticalSection);
     assert(state.held_cs_count == 1);
     c.rcx=PTR(guest_cs); K(TryEnterCriticalSection);
     assert(c.rax == 1 && state.held_cs_count == 2);
+    // Simulate a second thread trying to acquire while held by state.tid
+    PSRecompThreadState other_state = {.tid = state.tid + 1};
+    CPU other_cpu = {.thread = &other_state};
+    other_cpu.rcx = PTR(guest_cs);
+    I_kernel32_dll_TryEnterCriticalSection(&other_cpu);
+    assert(other_cpu.rax == 0);
     PSRecompReleaseHeldCS(&state);
     assert(state.held_cs_count == 0);
+    other_cpu.rcx = PTR(guest_cs);
+    I_kernel32_dll_TryEnterCriticalSection(&other_cpu);
+    assert(other_cpu.rax == 1 && other_state.held_cs_count == 1);
+    other_cpu.rcx = PTR(guest_cs);
+    I_kernel32_dll_LeaveCriticalSection(&other_cpu);
+    assert(other_state.held_cs_count == 0);
     c.rcx=PTR(guest_cs); K(DeleteCriticalSection);
+
+    // Heap realloc preserves contents, zero-fills tail, and keeps list intact
+    uint64_t hr = heap_alloc_impl(32, 1);
+    assert(hr && heap_size_impl(hr) == 32);
+    memset((void *)(uintptr_t)hr, 0xAB, 32);
+    hr = heap_realloc_impl(hr, 96, 1);
+    assert(hr && heap_size_impl(hr) == 96);
+    for (int i = 0; i < 32; ++i) assert(((uint8_t *)(uintptr_t)hr)[i] == 0xAB);
+    for (int i = 32; i < 96; ++i) assert(((uint8_t *)(uintptr_t)hr)[i] == 0);
+    assert(heap_free_impl(hr) == 1);
+    PSRecompThreadCleanup(&state);
+    assert(state.wait_cond == NULL);
 
     // Session reset & memory reclamation (heap tracking + FMOD + Win32 re-init)
     uint64_t h1 = heap_alloc_impl(128, 1), h2 = heap_alloc_impl(256, 1);

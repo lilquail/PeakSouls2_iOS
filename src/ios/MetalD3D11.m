@@ -11,11 +11,9 @@
 #include "recomp_ios.h"
 #endif
 
-#if !__has_include(<Metal/Metal.h>)
-@protocol PSCAMetalLayerLatency
-- (void)setMaximumDrawableCount:(NSUInteger)count;
-@end
-#endif
+extern uint64_t mach_continuous_time(void);
+typedef struct { uint32_t numer, denom; } PSMetalMachTimebase;
+extern int mach_timebase_info(PSMetalMachTimebase *info);
 
 // Supplemental freestanding Metal declarations not in Platform.h (avoids touching Platform.h).
 #if __has_include(<Metal/Metal.h>)
@@ -96,19 +94,14 @@ typedef struct { NSUInteger x, y, width, height; } MTLScissorRect;
 
 @interface NSObject (PSD3D11Init)
 - (instancetype)init;
+- (id)copy;
 @end
 
 @interface NSString (PSD3D11Ext)
 + (instancetype)stringWithUTF8String:(const char *)nullTerminatedCString;
 @end
 
-@interface NSCache : NSObject
-@property NSUInteger countLimit;
-- (id)objectForKey:(id)key;
-- (void)setObject:(id)object forKey:(id)key;
-@end
-
-enum { NSOperationQueuePriorityVeryHigh = 8 };
+enum { NSOperationQueuePriorityVeryHigh = 8, MTLPipelineOptionFailOnBinaryArchiveMiss = 4 };
 @interface NSOperation : NSObject
 @property NSInteger queuePriority;
 - (BOOL)isFinished;
@@ -118,9 +111,19 @@ enum { NSOperationQueuePriorityVeryHigh = 8 };
 @end
 @interface NSOperationQueue : NSObject
 @property NSInteger maxConcurrentOperationCount;
+@property NSInteger qualityOfService;
 - (void)addOperation:(NSOperation *)op;
 - (void)cancelAllOperations;
 - (void)waitUntilAllOperationsAreFinished;
+@end
+
+@interface MTLBinaryArchiveDescriptor : NSObject
+@property(copy) NSURL *url;
+@end
+
+@protocol MTLBinaryArchive
+- (BOOL)addRenderPipelineFunctionsWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error;
+- (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error;
 @end
 
 @interface MTLTextureDescriptor (PSD3D11Ext)
@@ -194,6 +197,7 @@ typedef struct { NSUInteger location,length; } NSRange;
 @property NSUInteger stencilAttachmentPixelFormat;
 @property (getter=isAlphaToCoverageEnabled) BOOL alphaToCoverageEnabled;
 @property(copy) MTLVertexDescriptor *vertexDescriptor;
+@property(copy) NSArray *binaryArchives;
 @end
 
 @interface NSProcessInfo : NSObject
@@ -241,6 +245,10 @@ typedef struct { NSUInteger location,length; } NSRange;
             sourceSize:(MTLSize)sz toTexture:(id<MTLTexture>)dst
       destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
      destinationOrigin:(MTLOrigin)doff;
+- (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl
+           sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)sz
+               toBuffer:(id<MTLBuffer>)dst destinationOffset:(NSUInteger)doff
+     destinationBytesPerRow:(NSUInteger)bpr destinationBytesPerImage:(NSUInteger)bpi;
 - (void)endEncoding;
 @end
 
@@ -271,6 +279,11 @@ typedef struct { NSUInteger location,length; } NSRange;
 @protocol MTLDevicePSD3D11 <MTLDevice>
 @property(readonly) BOOL supportsBCTextureCompression;
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)desc;
+- (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)desc error:(NSError **)error;
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)desc
+                                                           options:(NSUInteger)options
+                                                        reflection:(id *)reflection
+                                                             error:(NSError **)error;
 @end
 #endif
 
@@ -360,26 +373,74 @@ static NSUInteger d3dAddressToMetal(uint32_t a) {
 
 // A job owns its immutable source. Never access a guest handle, D3D lock,
 // renderer or the translator's reusable scratch buffer on a compiler thread.
+// Either the background queue or the urgent draw thread claims compilation via
+// `claimed`, eliminating queue head-of-line blocking on first-use draws.
 @interface PSShaderJob : NSOperation {
 @public
     id<MTLDevice> device;
     NSString *source, *entry;
     id<MTLFunction> result;
     NSError *failure;
+    int claimed;
+    int done;
+    NSCondition *ready;
 }
 @end
+static void finishShaderJob(PSShaderJob *job) {
+    [job->ready lock];
+    __atomic_store_n(&job->done, 1, __ATOMIC_RELEASE);
+    [job->ready broadcast];
+    [job->ready unlock];
+}
+static void compileShaderJob(PSShaderJob *job) {
+    if (__atomic_exchange_n(&job->claimed, 1, __ATOMIC_ACQ_REL) != 0) return;
+    @autoreleasepool {
+        NSError *error = nil;
+        id<MTLLibrary> lib = [job->device newLibraryWithSource:job->source options:nil error:&error];
+        job->result = [lib newFunctionWithName:job->entry];
+        if (!job->result) job->failure = error;
+        job->source = nil;
+        job->device = nil;
+    }
+    finishShaderJob(job);
+}
 @implementation PSShaderJob
 - (void)main {
-    @autoreleasepool {
-        if (![self isCancelled]) {
-            NSError *error = nil;
-            id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&error];
-            result = [lib newFunctionWithName:entry];
-            if (!result) failure = error;
-        }
+    if (![self isCancelled]) {
+        compileShaderJob(self);
+    } else if (__atomic_exchange_n(&self->claimed, 1, __ATOMIC_ACQ_REL) == 0) {
         source = nil;
         device = nil;
+        finishShaderJob(self);
     }
+}
+@end
+
+enum { PS_SHADER_SLOTS = 4096 };
+typedef struct {
+    uint64_t h1, h2;
+    uint32_t len;
+    uint8_t  stage;
+} PSShaderKey;
+
+static PSShaderKey hashShaderMsl(const char *msl, size_t len, uint8_t stage) {
+    uint64_t h1 = 14695981039346656037ULL;
+    uint64_t h2 = 0x9e3779b97f4a7c15ULL ^ ((uint64_t)stage << 56);
+    const uint8_t *p = (const uint8_t *)msl;
+    for (size_t i = 0; i < len; ++i) {
+        uint64_t b = p[i];
+        h1 = (h1 ^ b) * 1099511628211ULL;
+        h2 = ((h2 << 7) | (h2 >> 57)) ^ (b * 0xbf58476d1ce4e5b9ULL);
+    }
+    if (!h1) h1 = 1;
+    return (PSShaderKey){h1, h2, (uint32_t)len, stage};
+}
+
+@interface PSArchiveOp : NSOperation {
+@public
+    __unsafe_unretained PSMetalD3D11 *owner;
+    MTLRenderPipelineDescriptor *desc;
+    BOOL serialize;
 }
 @end
 
@@ -402,6 +463,8 @@ static NSUInteger d3dAddressToMetal(uint32_t a) {
     PSD3D11RasterizerDesc      rsDesc;
     PSHandleId                 viewRes;
     NSUInteger                 pixelFormat;
+    NSUInteger                 textureType;
+    unsigned                   dsvFlags;
     uint32_t                   dxgiFormat;
     uint32_t                   byteWidth;
     void                      *constantBytes; // aliases this slot's shared buffer
@@ -410,6 +473,7 @@ static NSUInteger d3dAddressToMetal(uint32_t a) {
     uint32_t                   mapSub;
     uint32_t                   mapPitch;
     uint32_t                   mapType;
+    BOOL                       isPrivate;
 }
 @end
 @implementation PSMetalD3D11Slot @end
@@ -435,6 +499,10 @@ typedef struct {
     BOOL                _supportsBC;
     id<MTLCommandBuffer> _batch;
     id<MTLRenderCommandEncoderPSD3D11> _render;
+    MTLRenderPassDescriptor *_passDesc;
+    unsigned _passColorMask;
+    BOOL _passHasDepth, _passHasStencil;
+    double _tickToSeconds;
     PSMetalTargets _targets;
     PSMetalClears _clears;
     NSUInteger _passWidth, _passHeight;
@@ -443,8 +511,17 @@ typedef struct {
     uint64_t _bindingSerial;
     unsigned _skippedBinds;
     unsigned _inlineWrites, _unchangedWrites;
-    NSCache *_functions;
+    PSShaderKey _shaderKeys[PS_SHADER_SLOTS];
+    PSShaderJob *_shaderJobs[PS_SHADER_SLOTS];
     NSOperationQueue *_compiler;
+    NSURL *_archiveURL;
+    id<MTLBinaryArchive> _archive;
+    NSArray *_archiveArray;
+    NSOperationQueue *_archiveQueue;
+    int _archiveLock;
+    int _archivePending;
+    int _archiveHasEntries;
+    BOOL _archiveDirty;
     unsigned _shaderWaits;
     uint64_t _shaderWaitUS, _shaderMaxUS;
     BOOL _sampledRGB;
@@ -452,10 +529,12 @@ typedef struct {
     id<MTLDepthStencilState> _defaultDepth[2];
     id<MTLSamplerState> _defaultSampler;
     id<MTLBuffer> _zeroConstants;
+    id<MTLTexture> _dummyTex[6]; // 1D, 1DArray, 2D, 2DArray, Cube, 3D
     unsigned _shaderHits, _shaderQueued, _renderPasses, _mergedDraws, _foldedClears;
     NSCondition *_submission;
     id<MTLCommandBuffer> _lastCommitted;
     BOOL _paused;
+    unsigned _inFlight;
     id<MTLRenderPipelineState> _screen;
     id<MTLRenderPipelineState> _movieScreen;
     id<MTLTexture> _moviePlanes[3];
@@ -539,7 +618,7 @@ static void endPass(PSMetalD3D11 *self) {
 
 static void drainClears(PSMetalD3D11 *self);
 
-static void commitBatch(PSMetalD3D11 *self, BOOL wait) {
+static void commitBatchInternal(PSMetalD3D11 *self, BOOL wait, BOOL releaseFrame) {
     endPass(self);
     id<MTLCommandBuffer> cb=self->_batch;
     PSBufferBatch *retired=self->_batchRetire;
@@ -548,11 +627,31 @@ static void commitBatch(PSMetalD3D11 *self, BOOL wait) {
     self->_batchRetire=nil;
     self->_retiredCount=self->_retiredBytes=0;
     if (__atomic_load_n(&self->_suspended,__ATOMIC_ACQUIRE)) {
+        if (releaseFrame) {
+            [self->_submission lock];
+            if (self->_inFlight > 0) --self->_inFlight;
+            [self->_submission broadcast];
+            [self->_submission unlock];
+        }
         return;
     }
     if (!cb && wait) cb=[self->_queue commandBuffer];
-    if (!cb) return;
+    if (!cb) {
+        if (releaseFrame) {
+            [self->_submission lock];
+            if (self->_inFlight > 0) --self->_inFlight;
+            [self->_submission broadcast];
+            [self->_submission unlock];
+        }
+        return;
+    }
     [cb addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+        if (releaseFrame) {
+            [self->_submission lock];
+            if (self->_inFlight > 0) --self->_inFlight;
+            [self->_submission broadcast];
+            [self->_submission unlock];
+        }
         double start = finished.GPUStartTime, end = finished.GPUEndTime;
         if (start > 0 && end > start) {
             @synchronized(self) { PSTimingAdd(&self->_timing.gpuBatch, end - start); }
@@ -572,8 +671,18 @@ static void commitBatch(PSMetalD3D11 *self, BOOL wait) {
             }
         }
     }];
-    if (!lockForSubmission(self)) return;
-    [cb commit];
+    if (!lockForSubmission(self)) {
+        if (releaseFrame) {
+            [self->_submission lock];
+            if (self->_inFlight > 0) --self->_inFlight;
+            [self->_submission broadcast];
+            [self->_submission unlock];
+        }
+        return;
+    }
+    @autoreleasepool {
+        [cb commit];
+    }
     self->_lastCommitted=cb;
     [self->_submission unlock];
     if (wait) {
@@ -582,6 +691,9 @@ static void commitBatch(PSMetalD3D11 *self, BOOL wait) {
         self->_work.waits += CACurrentMediaTime() - start;
         ++self->_work.fences;
     }
+}
+static void commitBatch(PSMetalD3D11 *self, BOOL wait) {
+    commitBatchInternal(self, wait, 0);
 }
 static void finishBatch(PSMetalD3D11 *self, BOOL wait) {
     drainClears(self);
@@ -613,14 +725,22 @@ static PSMetalD3D11Slot *allocSlot(PSMetalD3D11 *self, PSHandleId hid) {
 static int bkCreateBuffer(void *u, PSHandleId hid, const PSD3D11BufferDesc *desc, const PSD3D11SubresourceData *init) {
     PSMetalD3D11 *self = (__bridge PSMetalD3D11 *)u;
     double start = CACurrentMediaTime();
-    id<MTLBuffer> buf = (init && init->pSysMem)
-        ? [self->_device newBufferWithBytes:init->pSysMem length:desc->ByteWidth options:MTLResourceStorageModeShared]
-        : [self->_device newBufferWithLength:desc->ByteWidth options:MTLResourceStorageModeShared];
+    BOOL inlineConst = PSInlineConstants(desc) != 0;
+    id<MTLBuffer> buf = nil;
+    if (!inlineConst && desc->ByteWidth && desc->ByteWidth <= PS_BUF_SINGLE_MAX) {
+        buf = acquireBuffer(self, desc->ByteWidth);
+        if (buf && init && init->pSysMem)
+            __builtin_memcpy([buf contents], init->pSysMem, desc->ByteWidth);
+    } else {
+        buf = (init && init->pSysMem)
+            ? [self->_device newBufferWithBytes:init->pSysMem length:desc->ByteWidth options:MTLResourceStorageModeShared]
+            : [self->_device newBufferWithLength:desc->ByteWidth options:MTLResourceStorageModeShared];
+    }
     if (!buf) return 0;
     PSMetalD3D11Slot *s = allocSlot(self, hid);
     s->buffer = buf;
     s->byteWidth = desc->ByteWidth;
-    if (PSInlineConstants(desc)) s->constantBytes = [buf contents];
+    if (inlineConst) s->constantBytes = [buf contents];
     ++self->_work.newBuffers;
     self->_work.creation += CACurrentMediaTime() - start;
     return 1;
@@ -632,6 +752,124 @@ static NSUInteger d3dBindToMetalUsage(uint32_t bind) {
     if (bind & (PS_D3D_BIND_RTV | PS_D3D_BIND_DSV)) u |= MTLTextureUsageRenderTarget;
     if (!u) u = MTLTextureUsageShaderRead;
     return u;
+}
+
+// Only request PixelFormatView when D3D can legally reinterpret the pixel format
+// (typeless color formats). Leaving it off for concrete and depth formats lets
+// Apple Silicon enable lossless texture and framebuffer compression.
+static BOOL needsFormatView(uint32_t fmt, BOOL isDepth) {
+    switch (fmt) {
+        case PS_FMT_R8G8B8A8_TYPELESS:
+        case PS_FMT_BC1_TYPELESS:
+        case PS_FMT_BC2_TYPELESS:
+        case PS_FMT_BC3_TYPELESS:
+            return 1;
+        case PS_FMT_R32_TYPELESS:
+            return !isDepth;
+        default:
+            return 0;
+    }
+}
+
+static PSHandleId resOfView(PSMetalD3D11 *self, PSHandleId view_id) {
+    PSMetalD3D11Slot *s = slotOf(self, view_id);
+    return (s && s->viewRes) ? s->viewRes : view_id;
+}
+
+static BOOL targetsUseRes(PSMetalD3D11 *self, const PSMetalTargets *targets, PSHandleId res_id) {
+    if (!res_id) return 0;
+    if (targets->dsv && resOfView(self, targets->dsv) == res_id) return 1;
+    for (unsigned i = 0; i < PS_D3D11_MAX_RTV; ++i)
+        if (targets->rtv[i] && resOfView(self, targets->rtv[i]) == res_id) return 1;
+    return 0;
+}
+
+static BOOL clearsConflictWithRes(PSMetalD3D11 *self, PSHandleId res_id) {
+    if (!res_id) return 0;
+    const PSMetalClears *c = &self->_clears;
+    if (c->dsv && resOfView(self, c->dsv) == res_id) return 1;
+    for (unsigned i = 0; i < c->count; ++i)
+        if (resOfView(self, c->colors[i].view) == res_id) return 1;
+    return 0;
+}
+
+static BOOL clearsConflictWithSrvs(PSMetalD3D11 *self, const PSD3D11PipelineState *st,
+                                   const PSDxbcShaderInfo *vs, const PSDxbcShaderInfo *ps) {
+    if (!self->_clears.count && !self->_clears.dsv) return 0;
+    uint32_t vmask = vs->srv_mask;
+    while (vmask) {
+        unsigned i = (unsigned)__builtin_ctz(vmask);
+        vmask &= vmask - 1u;
+        if (i < PS_D3D11_MAX_SRV && st->vs_srv[i] &&
+            clearsConflictWithRes(self, resOfView(self, st->vs_srv[i])))
+            return 1;
+    }
+    uint32_t pmask = ps ? ps->srv_mask : 0u;
+    while (pmask) {
+        unsigned i = (unsigned)__builtin_ctz(pmask);
+        pmask &= pmask - 1u;
+        if (i < PS_D3D11_MAX_SRV && st->ps_srv[i] &&
+            clearsConflictWithRes(self, resOfView(self, st->ps_srv[i])))
+            return 1;
+    }
+    return 0;
+}
+
+static BOOL clearsConflictWithTargetsAlias(PSMetalD3D11 *self, const PSMetalTargets *targets) {
+    const PSMetalClears *c = &self->_clears;
+    if (c->dsv && c->dsv != targets->dsv && targetsUseRes(self, targets, resOfView(self, c->dsv)))
+        return 1;
+    for (unsigned i = 0; i < c->count; ++i) {
+        PSHandleId v = c->colors[i].view;
+        if (!PSMetalHasColor(targets, v) && targetsUseRes(self, targets, resOfView(self, v)))
+            return 1;
+    }
+    return 0;
+}
+
+static id<MTLTexture> makeDummyTexture(id<MTLDevice> device, NSUInteger type) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor new];
+    td.textureType = type;
+    td.pixelFormat = MTLPixelFormatRGBA8Unorm;
+    td.width = 1;
+    td.height = 1;
+    td.depth = 1;
+    td.mipmapLevelCount = 1;
+    td.arrayLength = 1;
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> tex = [device newTextureWithDescriptor:td];
+    if (!tex) return nil;
+    static const uint32_t zero = 0;
+    NSUInteger slices = (type == MTLTextureTypeCube) ? 6u : 1u;
+    NSUInteger bpr = (type == MTLTextureType1D || type == MTLTextureType1DArray) ? 0u : 4u;
+    NSUInteger bpi = (type == MTLTextureType3D) ? 4u : 0u;
+    MTLRegion r = {{0, 0, 0}, {1, 1, 1}};
+    for (NSUInteger s = 0; s < slices; ++s) {
+        [(id<MTLTexturePSD3D11>)tex replaceRegion:r mipmapLevel:0 slice:s
+                                        withBytes:&zero bytesPerRow:bpr bytesPerImage:bpi];
+    }
+    return tex;
+}
+
+static id<MTLTexture> dummyForSrv(PSMetalD3D11 *self, const PSDxbcShaderInfo *info,
+                                  unsigned slot, uint64_t *stampOut) {
+    if ((info->depth_srv_mask | info->ld_srv_mask) & (1u << slot)) {
+        *stampOut = 1u;
+        return nil;
+    }
+    unsigned idx = 2u;
+    switch (info->srv_dim[slot]) {
+        case PS_DXBC_DIM_TEXTURE1D:      idx = 0u; break;
+        case PS_DXBC_DIM_TEXTURE1DARRAY: idx = 1u; break;
+        case PS_DXBC_DIM_TEXTURE2D:      idx = 2u; break;
+        case PS_DXBC_DIM_TEXTURE2DARRAY: idx = 3u; break;
+        case PS_DXBC_DIM_TEXTURECUBE:    idx = 4u; break;
+        case PS_DXBC_DIM_TEXTURE3D:      idx = 5u; break;
+        default: break;
+    }
+    *stampOut = 2u + idx;
+    return self->_dummyTex[idx];
 }
 
 static int bkCreateTex1D(void *u, PSHandleId hid, const PSD3D11Tex1DDesc *desc, const PSD3D11SubresourceData *init) {
@@ -646,7 +884,7 @@ static int bkCreateTex1D(void *u, PSHandleId hid, const PSD3D11Tex1DDesc *desc, 
     td.mipmapLevelCount = 1;
     td.arrayLength = desc->ArraySize ? desc->ArraySize : 1;
     td.storageMode = MTLStorageModeShared;
-    td.usage = d3dBindToMetalUsage(desc->BindFlags) | 16u; // PixelFormatView
+    td.usage = d3dBindToMetalUsage(desc->BindFlags) | (needsFormatView(desc->Format, 0) ? 16u : 0u);
     id<MTLTexture> tex = [self->_device newTextureWithDescriptor:td];
     if (!tex) return 0;
     if (init && init->pSysMem) {
@@ -659,6 +897,7 @@ static int bkCreateTex1D(void *u, PSHandleId hid, const PSD3D11Tex1DDesc *desc, 
     PSMetalD3D11Slot *s = allocSlot(self, hid);
     s->texture = tex;
     s->pixelFormat = fmt;
+    s->textureType = td.textureType;
     s->dxgiFormat = desc->Format;
     if (init && init->pSysMem && desc->Width >= 1025 && desc->Format == PS_FMT_R32_FLOAT) {
         self->_lutMid = ((const float *)init[0].pSysMem)[512];
@@ -708,11 +947,17 @@ static int bkCreateTex2D(void *u, PSHandleId hid, const PSD3D11Tex2DDesc *desc, 
     td.depth = 1;
     td.mipmapLevelCount = desc->MipLevels ? desc->MipLevels : 1;
     td.arrayLength = isCube ? (desc->ArraySize / 6u) : (desc->ArraySize ? desc->ArraySize : 1);
-    td.storageMode = isDepth ? MTLStorageModePrivate : MTLStorageModeShared;
-    td.usage = d3dBindToMetalUsage(desc->BindFlags) | 16u; // PixelFormatView
+    BOOL isRT = (desc->BindFlags & PS_D3D_BIND_RTV) != 0;
+    BOOL cpuAccessible = desc->CPUAccessFlags != 0 ||
+                         desc->Usage == PS_D3D_USAGE_STAGING ||
+                         desc->Usage == PS_D3D_USAGE_DYNAMIC;
+    BOOL isPrivate = isDepth || (isRT && !cpuAccessible && !(init && init->pSysMem));
+    td.storageMode = isPrivate ? MTLStorageModePrivate : MTLStorageModeShared;
+    td.usage = d3dBindToMetalUsage(desc->BindFlags) |
+               ((needsFormatView(desc->Format, isDepth) || isCube) ? 16u : 0u);
     id<MTLTexture> tex = [self->_device newTextureWithDescriptor:td];
     if (!tex) return 0;
-    if (init && init->pSysMem && !isDepth) {
+    if (init && init->pSysMem && !isPrivate) {
         uint32_t mips = desc->MipLevels ? desc->MipLevels : 1;
         uint32_t slices = desc->ArraySize ? desc->ArraySize : 1;
         for (uint32_t a = 0; a < slices; ++a) {
@@ -730,8 +975,10 @@ static int bkCreateTex2D(void *u, PSHandleId hid, const PSD3D11Tex2DDesc *desc, 
     PSMetalD3D11Slot *s = allocSlot(self, hid);
     s->texture = tex;
     s->pixelFormat = fmt;
+    s->textureType = td.textureType;
     s->dxgiFormat = desc->Format;
     s->bc=bc;
+    s->isPrivate = isPrivate;
     ++self->_work.textures;
     self->_work.creation += CACurrentMediaTime() - start;
     return 1;
@@ -749,7 +996,7 @@ static int bkCreateTex3D(void *u, PSHandleId hid, const PSD3D11Tex3DDesc *desc, 
     td.mipmapLevelCount = desc->MipLevels ? desc->MipLevels : 1;
     td.arrayLength = 1;
     td.storageMode = MTLStorageModeShared;
-    td.usage = d3dBindToMetalUsage(desc->BindFlags) | 16u; // PixelFormatView
+    td.usage = d3dBindToMetalUsage(desc->BindFlags) | (needsFormatView(desc->Format, 0) ? 16u : 0u);
     id<MTLTexture> tex = [self->_device newTextureWithDescriptor:td];
     if (!tex) return 0;
     if (init && init->pSysMem) {
@@ -764,6 +1011,7 @@ static int bkCreateTex3D(void *u, PSHandleId hid, const PSD3D11Tex3DDesc *desc, 
     PSMetalD3D11Slot *s = allocSlot(self, hid);
     s->texture = tex;
     s->pixelFormat = fmt;
+    s->textureType = MTLTextureType3D;
     s->dxgiFormat = desc->Format;
     return 1;
 }
@@ -795,27 +1043,46 @@ static int bkCreateView(void *u, PSHandleId hid, PSObjKind kind, PSHandleId res_
     PSMetalD3D11Slot *s=allocSlot(self,hid);
     s->texture=view;
     s->pixelFormat=fmt;
+    s->textureType = type;
     s->viewRes = res_id;
+    s->isPrivate = rs->isPrivate;
+    if (kind == PS_OBJ_DSV) s->dsvFlags = PSD3D11GetDSVFlags(&self->_rt, hid);
     return 1;
 }
 
 static int bkCreateShader(void *u, PSHandleId hid, PSObjKind kind, const void *dxbc, size_t len,
                           const char *msl, size_t msl_len, const PSDxbcShaderInfo *info) {
-    (void)dxbc; (void)len; (void)msl_len;
+    (void)dxbc; (void)len;
     PSMetalD3D11 *self = (__bridge PSMetalD3D11 *)u;
-    NSString *src = [NSString stringWithUTF8String:msl];
-    if (!src) return 0;
-    // The source includes the stage and entry point. Keep D3D handles and
-    // reflection independent even when two DXBC blobs emit identical MSL.
-    PSShaderJob *job = [self->_functions objectForKey:src];
+    if (!msl) return 0;
+    uint8_t stage = (kind == PS_OBJ_VS) ? 1u : 0u;
+    PSShaderKey key = hashShaderMsl(msl, msl_len, stage);
+    unsigned idx = (unsigned)(key.h1 & (PS_SHADER_SLOTS - 1u));
+    PSShaderJob *job = nil;
+    unsigned empty = PS_SHADER_SLOTS;
+    for (unsigned step = 0; step < PS_SHADER_SLOTS; ++step) {
+        unsigned slot = (idx + step) & (PS_SHADER_SLOTS - 1u);
+        const PSShaderKey *k = &self->_shaderKeys[slot];
+        if (!k->h1) { empty = slot; break; }
+        if (k->h1 == key.h1 && k->h2 == key.h2 && k->len == key.len && k->stage == key.stage) {
+            job = self->_shaderJobs[slot];
+            break;
+        }
+    }
     if (job) {
         ++self->_shaderHits;
     } else {
+        NSString *src = [NSString stringWithUTF8String:msl];
+        if (!src) return 0;
         job = [PSShaderJob new];
         job->source = src;
         job->device = self->_device;
-        job->entry = kind == PS_OBJ_VS ? @"vsMain" : @"psMain";
-        [self->_functions setObject:job forKey:src];
+        job->entry = (kind == PS_OBJ_VS) ? @"vsMain" : @"psMain";
+        job->ready = [NSCondition new];
+        if (empty < PS_SHADER_SLOTS) {
+            self->_shaderKeys[empty] = key;
+            self->_shaderJobs[empty] = job;
+        }
         ++self->_shaderQueued;
         [self->_compiler addOperation:job];
     }
@@ -854,17 +1121,19 @@ static MTLStencilDescriptor *stencilFace(PSD3D11StencilOpDesc op,const PSD3D11De
     return f;
 }
 static id<MTLDepthStencilState> makeDepthState(PSMetalD3D11 *self, PSD3D11DepthStencilDesc state, unsigned flags) {
-    if (flags & PS_D3D_DSV_READ_ONLY_DEPTH) state.DepthWriteMask = 0;
-    if (flags & PS_D3D_DSV_READ_ONLY_STENCIL) state.StencilWriteMask = 0;
-    const PSD3D11DepthStencilDesc *desc = &state;
-    MTLDepthStencilDescriptor *d = [MTLDepthStencilDescriptor new];
-    d.depthCompareFunction = desc->DepthEnable ? d3dCompareToMetal(desc->DepthFunc) : 7u; // Always
-    d.depthWriteEnabled = (desc->DepthEnable && desc->DepthWriteMask) ? 1 : 0;
-    if (desc->StencilEnable) {
-        d.frontFaceStencil=stencilFace(desc->FrontFace,desc);
-        d.backFaceStencil=stencilFace(desc->BackFace,desc);
+    @autoreleasepool {
+        if (flags & PS_D3D_DSV_READ_ONLY_DEPTH) state.DepthWriteMask = 0;
+        if (flags & PS_D3D_DSV_READ_ONLY_STENCIL) state.StencilWriteMask = 0;
+        const PSD3D11DepthStencilDesc *desc = &state;
+        MTLDepthStencilDescriptor *d = [MTLDepthStencilDescriptor new];
+        d.depthCompareFunction = desc->DepthEnable ? d3dCompareToMetal(desc->DepthFunc) : 7u; // Always
+        d.depthWriteEnabled = (desc->DepthEnable && desc->DepthWriteMask) ? 1 : 0;
+        if (desc->StencilEnable) {
+            d.frontFaceStencil=stencilFace(desc->FrontFace,desc);
+            d.backFaceStencil=stencilFace(desc->BackFace,desc);
+        }
+        return [self->_device newDepthStencilStateWithDescriptor:d];
     }
-    return [self->_device newDepthStencilStateWithDescriptor:d];
 }
 
 static int bkCreateDSState(void *u, PSHandleId hid, const PSD3D11DepthStencilDesc *desc) {
@@ -923,6 +1192,11 @@ static void bkDestroyObject(void *u, PSHandleId hid, PSObjKind kind) {
             self->_psoCache[i] = nil;
         }
     }
+    if (kind == PS_OBJ_BUFFER && hid > 0 && hid < PS_D3D11_MAX_OBJECTS) {
+        PSMetalD3D11Slot *s = self->_slots[hid];
+        if (s && s->buffer && !s->constantBytes && s->byteWidth <= PS_BUF_SINGLE_MAX)
+            retireBuffer(self, s->buffer, s->byteWidth);
+    }
     if (hid > 0 && hid < PS_D3D11_MAX_OBJECTS) self->_slots[hid] = nil;
 }
 
@@ -945,7 +1219,7 @@ static uint32_t dxgiBytesPerPixel(uint32_t fmt) {
     }
 }
 
-static int upload2DAsync(PSMetalD3D11 *self, PSMetalD3D11Slot *s, id<MTLTexture> tex,
+static int upload2DAsync(PSMetalD3D11 *self, PSHandleId res_id, PSMetalD3D11Slot *s, id<MTLTexture> tex,
                          MTLRegion region, unsigned mip, unsigned slice,
                          const void *bytes, unsigned pitch) {
     unsigned w = (unsigned)region.size.width, h = (unsigned)region.size.height;
@@ -963,14 +1237,21 @@ static int upload2DAsync(PSMetalD3D11 *self, PSMetalD3D11Slot *s, id<MTLTexture>
         rows = h;
     }
     uint64_t total64 = (uint64_t)bpr * (uint64_t)rows;
-    if (!total64 || total64 > PS_BUF_SINGLE_MAX) return -1; // too big for pooled async staging
+    if (!total64) return 0;
+    BOOL pooled = (total64 <= PS_BUF_SINGLE_MAX);
+    if (!pooled) {
+        if (!s->isPrivate) return -1; // fallback to synchronous replaceRegion for large shared textures
+        if (total64 > (64u << 20)) return 0;
+    }
     uint32_t total = (uint32_t)total64;
-    id<MTLBuffer> staging = acquireBuffer(self, total);
-    if (!staging) return -1;
+    id<MTLBuffer> staging = pooled
+        ? acquireBuffer(self, total)
+        : [self->_device newBufferWithLength:total options:MTLResourceStorageModeShared];
+    if (!staging) return s->isPrivate ? 0 : -1;
     uint8_t *dst = (uint8_t *)[staging contents];
     if (s->bc) {
         if (!PSDecodeBC(s->bc, bytes, pitch, w, h, dst)) {
-            retireBuffer(self, staging, total);
+            if (pooled) retireBuffer(self, staging, total);
             return 0;
         }
     } else {
@@ -986,10 +1267,10 @@ static int upload2DAsync(PSMetalD3D11 *self, PSMetalD3D11Slot *s, id<MTLTexture>
         }
     }
     endPass(self);
-    drainClears(self);
+    if (clearsConflictWithRes(self, res_id)) drainClears(self);
     id<MTLCommandBuffer> cb = batch(self);
     if (!cb) {
-        retireBuffer(self, staging, total);
+        if (pooled) retireBuffer(self, staging, total);
         return 0;
     }
     id<MTLBlitCommandEncoder> enc = [(id<MTLCommandBufferPSD3D11>)cb blitCommandEncoder];
@@ -997,7 +1278,7 @@ static int upload2DAsync(PSMetalD3D11 *self, PSMetalD3D11Slot *s, id<MTLTexture>
              sourceSize:region.size toTexture:tex destinationSlice:slice destinationLevel:mip
       destinationOrigin:region.origin];
     [enc endEncoding];
-    retireBuffer(self, staging, total);
+    if (pooled) retireBuffer(self, staging, total);
     return 1;
 }
 
@@ -1061,7 +1342,7 @@ static int bkUpdateSubresource(void *u, PSHandleId res_id, uint32_t subres, cons
             return 1;
         }
         if (t.textureType!=MTLTextureType3D) {
-            int async = upload2DAsync(self, s, t, r, level, slice, data, row_pitch);
+            int async = upload2DAsync(self, res_id, s, t, r, level, slice, data, row_pitch);
             if (async >= 0) return async;
             finishBatch(self,1);
             return upload2D(t,s->bc,r,level,slice,data,row_pitch);
@@ -1130,7 +1411,22 @@ static int bkMapResource(void *u, PSHandleId res_id, uint32_t subres, uint32_t m
         if ((map_type == PS_D3D_MAP_READ || map_type == PS_D3D_MAP_READ_WRITE) && !s->bc && slice == 0) {
             finishBatch(self, 1);
             MTLRegion r = {{0, 0, 0}, {mw, mh, 1}};
-            [t getBytes:s->mapData.mutableBytes bytesPerRow:pitch fromRegion:r mipmapLevel:level];
+            if (s->isPrivate) {
+                id<MTLBuffer> tmp = [self->_device newBufferWithLength:total options:MTLResourceStorageModeShared];
+                id<MTLCommandBuffer> cb = tmp ? [self->_queue commandBuffer] : nil;
+                if (!cb) return 0;
+                id<MTLBlitCommandEncoder> enc = [(id<MTLCommandBufferPSD3D11>)cb blitCommandEncoder];
+                [enc copyFromTexture:t sourceSlice:0 sourceLevel:level
+                        sourceOrigin:r.origin sourceSize:r.size
+                            toBuffer:tmp destinationOffset:0
+              destinationBytesPerRow:pitch destinationBytesPerImage:total];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                __builtin_memcpy(s->mapData.mutableBytes, [tmp contents], total);
+            } else {
+                [t getBytes:s->mapData.mutableBytes bytesPerRow:pitch fromRegion:r mipmapLevel:level];
+            }
         }
         s->mapSub = subres;
         s->mapPitch = pitch;
@@ -1164,7 +1460,7 @@ static void bkUnmapResource(void *u, PSHandleId res_id, uint32_t subres) {
                 MTLRegion r1 = {{0, 0, 0}, {mw, 1, 1}};
                 [t replaceRegion:r1 mipmapLevel:level slice:slice
                        withBytes:s->mapData.mutableBytes bytesPerRow:0 bytesPerImage:0];
-            } else if (upload2DAsync(self, s, t, r, level, slice, s->mapData.mutableBytes, s->mapPitch) < 0) {
+            } else if (upload2DAsync(self, res_id, s, t, r, level, slice, s->mapData.mutableBytes, s->mapPitch) < 0) {
                 finishBatch(self, 1);
                 upload2D(t, s->bc, r, level, slice, s->mapData.mutableBytes, s->mapPitch);
             }
@@ -1185,7 +1481,8 @@ static void useGPUBuffer(PSMetalD3D11 *self, PSMetalD3D11Slot *s) {
 static void bkCopyResource(void *u, PSHandleId dst_id, PSHandleId src_id) {
     PSMetalD3D11 *self = (__bridge PSMetalD3D11 *)u;
     endPass(self);
-    drainClears(self);
+    if (clearsConflictWithRes(self, dst_id) || clearsConflictWithRes(self, src_id))
+        drainClears(self);
     PSMetalD3D11Slot *d = slotOf(self, dst_id);
     PSMetalD3D11Slot *s = slotOf(self, src_id);
     if (!d || !s) return;
@@ -1207,7 +1504,8 @@ static void bkCopySubresource(void *u, PSHandleId dst_id, uint32_t dst_sub,
                               PSHandleId src_id, uint32_t src_sub, const PSD3D11Box *src_box) {
     PSMetalD3D11 *self = (__bridge PSMetalD3D11 *)u;
     endPass(self);
-    drainClears(self);
+    if (clearsConflictWithRes(self, dst_id) || clearsConflictWithRes(self, src_id))
+        drainClears(self);
     PSMetalD3D11Slot *d = slotOf(self, dst_id);
     PSMetalD3D11Slot *s = slotOf(self, src_id);
     if (!d || !s) return;
@@ -1255,34 +1553,56 @@ static void bkCopySubresource(void *u, PSHandleId dst_id, uint32_t dst_sub,
 // Load actions can absorb clears only when the very next draw uses those
 // exact views. Copies, readbacks, presentation and view destruction drain them.
 static void beginPass(PSMetalD3D11 *self, const PSMetalTargets *targets, const PSMetalClears *clear) {
-    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    MTLRenderPassDescriptor *rp = self->_passDesc;
+    unsigned prevColors = self->_passColorMask;
+    unsigned nextColors = 0;
     id<MTLTexture> extent = nil;
     for (unsigned i = 0; i < PS_D3D11_MAX_RTV; i++) {
-        if (!targets->rtv[i]) continue;
+        if (!targets->rtv[i]) {
+            if (prevColors & (1u << i)) rp.colorAttachments[i].texture = nil;
+            continue;
+        }
         PSMetalD3D11Slot *rv = slotOf(self, targets->rtv[i]);
-        if (!rv || !rv->texture) continue;
+        if (!rv || !rv->texture) {
+            if (prevColors & (1u << i)) rp.colorAttachments[i].texture = nil;
+            continue;
+        }
         if (!extent) extent = rv->texture;
+        nextColors |= (1u << i);
         const float *rgba = PSMetalClearColor(clear, targets->rtv[i]);
-        rp.colorAttachments[i].texture = rv->texture;
-        rp.colorAttachments[i].loadAction = rgba ? MTLLoadActionClear : MTLLoadActionLoad;
-        rp.colorAttachments[i].storeAction = MTLStoreActionStore;
-        if (rgba) rp.colorAttachments[i].clearColor = (MTLClearColor){rgba[0],rgba[1],rgba[2],rgba[3]};
+        MTLRenderPassColorAttachmentDescriptor *ca = rp.colorAttachments[i];
+        ca.texture = rv->texture;
+        ca.loadAction = rgba ? MTLLoadActionClear : MTLLoadActionLoad;
+        ca.storeAction = MTLStoreActionStore;
+        if (rgba) ca.clearColor = (MTLClearColor){rgba[0],rgba[1],rgba[2],rgba[3]};
     }
+    self->_passColorMask = nextColors;
     PSMetalD3D11Slot *dv = slotOf(self, targets->dsv);
-    if (dv && dv->texture) {
+    BOOL nextDepth = (dv && dv->texture != nil);
+    BOOL nextStencil = nextDepth && (dv->pixelFormat == MTLPixelFormatDepth32Float_Stencil8);
+    if (nextDepth) {
         if (!extent) extent = dv->texture;
         unsigned flags = clear->dsv == targets->dsv ? clear->flags : 0;
-        rp.depthAttachment.texture = dv->texture;
-        rp.depthAttachment.loadAction = (flags & PS_D3D_CLEAR_DEPTH) ? MTLLoadActionClear : MTLLoadActionLoad;
-        rp.depthAttachment.storeAction = MTLStoreActionStore;
-        if (flags & PS_D3D_CLEAR_DEPTH) rp.depthAttachment.clearDepth = clear->depth;
-        if (dv->pixelFormat == MTLPixelFormatDepth32Float_Stencil8) {
-            rp.stencilAttachment.texture = dv->texture;
-            rp.stencilAttachment.loadAction = (flags & PS_D3D_CLEAR_STENCIL) ? MTLLoadActionClear : MTLLoadActionLoad;
-            rp.stencilAttachment.storeAction = MTLStoreActionStore;
-            if (flags & PS_D3D_CLEAR_STENCIL) rp.stencilAttachment.clearStencil = clear->stencil;
+        MTLRenderPassDepthAttachmentDescriptor *da = rp.depthAttachment;
+        da.texture = dv->texture;
+        da.loadAction = (flags & PS_D3D_CLEAR_DEPTH) ? MTLLoadActionClear : MTLLoadActionLoad;
+        da.storeAction = MTLStoreActionStore;
+        if (flags & PS_D3D_CLEAR_DEPTH) da.clearDepth = clear->depth;
+        if (nextStencil) {
+            MTLRenderPassStencilAttachmentDescriptor *sa = rp.stencilAttachment;
+            sa.texture = dv->texture;
+            sa.loadAction = (flags & PS_D3D_CLEAR_STENCIL) ? MTLLoadActionClear : MTLLoadActionLoad;
+            sa.storeAction = MTLStoreActionStore;
+            if (flags & PS_D3D_CLEAR_STENCIL) sa.clearStencil = clear->stencil;
+        } else if (self->_passHasStencil) {
+            rp.stencilAttachment.texture = nil;
         }
+    } else {
+        if (self->_passHasDepth) rp.depthAttachment.texture = nil;
+        if (self->_passHasStencil) rp.stencilAttachment.texture = nil;
     }
+    self->_passHasDepth = nextDepth;
+    self->_passHasStencil = nextStencil;
     if (!extent) return;
     id<MTLCommandBuffer> cb = batch(self);
     self->_render = (id<MTLRenderCommandEncoderPSD3D11>)[cb renderCommandEncoderWithDescriptor:rp];
@@ -1298,15 +1618,55 @@ static void drainClears(PSMetalD3D11 *self) {
     PSMetalClears *clear = &self->_clears;
     if (!clear->count && !clear->dsv) return;
     endPass(self);
-    for (unsigned i = 0; i < clear->count; i++) {
-        PSMetalTargets targets = {.rtv = {clear->colors[i].view}};
-        PSMetalClears one = {.colors = {clear->colors[i]}, .count = 1};
-        beginPass(self, &targets, &one);
-        endPass(self);
+    // Batch standalone clears that share dimensions into a single render pass.
+    uint8_t done[PS_D3D11_MAX_RTV] = {0};
+    PSMetalD3D11Slot *dv = clear->dsv ? slotOf(self, clear->dsv) : nil;
+    NSUInteger dw = (dv && dv->texture) ? dv->texture.width : 0;
+    NSUInteger dh = (dv && dv->texture) ? dv->texture.height : 0;
+    BOOL dsvDone = !(dv && dv->texture);
+    for (unsigned i = 0; i < clear->count; ++i) {
+        if (done[i]) continue;
+        PSMetalD3D11Slot *rv = slotOf(self, clear->colors[i].view);
+        if (!rv || !rv->texture) { done[i] = 1; continue; }
+        NSUInteger w = rv->texture.width, h = rv->texture.height;
+        PSMetalTargets targets = {0};
+        PSMetalClears batchClear = {0};
+        PSHandleId usedRes[PS_D3D11_MAX_RTV] = {0};
+        unsigned n = 0;
+        for (unsigned j = i; j < clear->count && n < PS_D3D11_MAX_RTV; ++j) {
+            if (done[j]) continue;
+            PSMetalD3D11Slot *cj = slotOf(self, clear->colors[j].view);
+            if (!cj || !cj->texture) { done[j] = 1; continue; }
+            if (cj->texture.width != w || cj->texture.height != h) continue;
+            PSHandleId res = cj->viewRes ? cj->viewRes : clear->colors[j].view;
+            BOOL dup = 0;
+            for (unsigned k = 0; k < n; ++k) if (usedRes[k] == res) { dup = 1; break; }
+            if (dup) continue;
+            usedRes[n] = res;
+            targets.rtv[n] = clear->colors[j].view;
+            batchClear.colors[n] = clear->colors[j];
+            ++n;
+            done[j] = 1;
+        }
+        batchClear.count = n;
+        if (!dsvDone && dw == w && dh == h) {
+            targets.dsv = clear->dsv;
+            batchClear.dsv = clear->dsv;
+            batchClear.flags = clear->flags;
+            batchClear.depth = clear->depth;
+            batchClear.stencil = clear->stencil;
+            dsvDone = 1;
+        }
+        if (n || targets.dsv) {
+            beginPass(self, &targets, &batchClear);
+            endPass(self);
+        }
     }
-    if (clear->dsv) {
+    if (!dsvDone) {
         PSMetalTargets targets = {.dsv = clear->dsv};
-        beginPass(self, &targets, clear);
+        PSMetalClears depthOnly = {.dsv = clear->dsv, .flags = clear->flags,
+                                   .depth = clear->depth, .stencil = clear->stencil};
+        beginPass(self, &targets, &depthOnly);
         endPass(self);
     }
     *clear = (PSMetalClears){0};
@@ -1315,11 +1675,12 @@ static void drainClears(PSMetalD3D11 *self) {
 static void bkClearRTV(void *u, PSHandleId rtv_id, const float rgba[4]) {
     PSMetalD3D11 *self = (__bridge PSMetalD3D11 *)u;
     if (!rtv_id || !rgba) return;
-    endPass(self);
-    if (self->_clears.count == PS_D3D11_MAX_RTV) drainClears(self);
-    PSMetalClear *item = &self->_clears.colors[self->_clears.count++];
-    item->view = rtv_id;
-    __builtin_memcpy(item->rgba, rgba, sizeof item->rgba);
+    if (self->_render && targetsUseRes(self, &self->_targets, resOfView(self, rtv_id)))
+        endPass(self);
+    if (!PSMetalQueueColor(&self->_clears, rtv_id, rgba)) {
+        drainClears(self);
+        PSMetalQueueColor(&self->_clears, rtv_id, rgba);
+    }
 }
 
 static void bkClearDSV(void *u, PSHandleId dsv_id, uint32_t flags, float depth, uint8_t stencil) {
@@ -1328,7 +1689,8 @@ static void bkClearDSV(void *u, PSHandleId dsv_id, uint32_t flags, float depth, 
     if (!s || !s->texture) return;
     if (s->pixelFormat != MTLPixelFormatDepth32Float_Stencil8) flags &= PS_D3D_CLEAR_DEPTH;
     if (!flags) return;
-    endPass(self);
+    if (self->_render && targetsUseRes(self, &self->_targets, resOfView(self, dsv_id)))
+        endPass(self);
     if (self->_clears.dsv && self->_clears.dsv != dsv_id) drainClears(self);
     PSMetalQueueDepth(&self->_clears, dsv_id, flags, depth, stencil);
 }
@@ -1393,9 +1755,17 @@ static void applyBlend(MTLRenderPipelineColorAttachmentDescriptor *a,const PSD3D
 }
 static void resolveShader(PSMetalD3D11 *self, PSMetalD3D11Slot *slot, PSHandleId hid) {
     PSShaderJob *job = slot->shader;
-    if (![job isFinished]) {
+    if (!__atomic_load_n(&job->done, __ATOMIC_ACQUIRE)) {
         double start = CACurrentMediaTime();
-        [job waitUntilFinished];
+        // Claim immediately if still queued behind other background shaders;
+        // otherwise wait only for the single worker already compiling this job.
+        compileShaderJob(job);
+        if (!__atomic_load_n(&job->done, __ATOMIC_ACQUIRE)) {
+            [job->ready lock];
+            while (!__atomic_load_n(&job->done, __ATOMIC_ACQUIRE))
+                [job->ready wait];
+            [job->ready unlock];
+        }
         double elapsed = CACurrentMediaTime() - start;
         self->_work.shaders += elapsed;
         uint64_t us = (uint64_t)(elapsed * 1000000.0);
@@ -1414,17 +1784,24 @@ static void resolveShader(PSMetalD3D11 *self, PSMetalD3D11Slot *slot, PSHandleId
     }
 }
 
+static void enqueueArchivePso(PSMetalD3D11 *self, MTLRenderPipelineDescriptor *pd) {
+    if (!self->_archiveQueue || !self->_archive || !self->_archiveURL) return;
+    if (__atomic_load_n(&self->_archivePending, __ATOMIC_RELAXED) >= 64) return;
+    MTLRenderPipelineDescriptor *copy = [pd copy];
+    if (!copy) return;
+    copy.binaryArchives = nil;
+    PSArchiveOp *op = [PSArchiveOp new];
+    op->owner = self;
+    op->desc = copy;
+    __atomic_add_fetch(&self->_archivePending, 1, __ATOMIC_RELAXED);
+    [self->_archiveQueue addOperation:op];
+}
+
 static id<MTLRenderPipelineState> getOrBuildPso(PSMetalD3D11 *self, const PSD3D11PipelineState *st) {
     PSMetalD3D11Slot *vs = slotOf(self, st->vs);
     PSMetalD3D11Slot *ps = slotOf(self, st->ps);
-    // Promote BOTH stages before waiting. A scene can register hundreds of
-    // variants, but only the ones in this draw can block its first pipeline.
-    if ((vs && vs->shader) || (ps && ps->shader)) {
-        if (vs && vs->shader && ![vs->shader isFinished]) vs->shader.queuePriority = NSOperationQueuePriorityVeryHigh;
-        if (ps && ps->shader && ![ps->shader isFinished]) ps->shader.queuePriority = NSOperationQueuePriorityVeryHigh;
-        if (vs && vs->shader) resolveShader(self, vs, st->vs);
-        if (ps && ps->shader) resolveShader(self, ps, st->ps);
-    }
+    if (vs && vs->shader) resolveShader(self, vs, st->vs);
+    if (ps && ps->shader) resolveShader(self, ps, st->ps);
     if (!vs || !vs->function) { ++self->_drawFailures.vertex; return nil; }
     if (st->ps && (!ps || !ps->function)) { ++self->_drawFailures.fragment; return nil; }
     if (!ps && !st->dsv) { ++self->_drawFailures.noOutput; return nil; }
@@ -1446,36 +1823,62 @@ static id<MTLRenderPipelineState> getOrBuildPso(PSMetalD3D11 *self, const PSD3D1
     unsigned cached = PSPsoFind(&self->_pipelines, &key);
     if (cached) return self->_psoCache[cached];
 
-    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-    pd.vertexFunction = vs->function;
-    pd.fragmentFunction = ps?ps->function:nil;
-    if (info->vs_input_count) {
-        MTLVertexDescriptor *vd=il?makeLayout(&il->input.layout,info,&key):nil;
-        if (!vd) {
-            ++self->_drawFailures.pipeline;
-            setFailure(self, [NSString stringWithFormat:@"Layout %u incompatible with VS %u", st->input_layout, st->vs]);
-            return nil;
+    id<MTLRenderPipelineState> pso = nil;
+    @autoreleasepool {
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = vs->function;
+        pd.fragmentFunction = ps?ps->function:nil;
+        if (info->vs_input_count) {
+            MTLVertexDescriptor *vd=il?makeLayout(&il->input.layout,info,&key):nil;
+            if (!vd) {
+                ++self->_drawFailures.pipeline;
+                setFailure(self, [NSString stringWithFormat:@"Layout %u incompatible with VS %u", st->input_layout, st->vs]);
+                return nil;
+            }
+            pd.vertexDescriptor=vd;
         }
-        pd.vertexDescriptor=vd;
+        PSMetalD3D11Slot *blend=slotOf(self,st->blend_state);
+        if (blend) pd.alphaToCoverageEnabled=blend->blendDesc.AlphaToCoverageEnable!=0;
+        for (unsigned i=0;i<PS_D3D11_MAX_RTV;i++) {
+            if (!key.rtv_fmt[i]) continue;
+            pd.colorAttachments[i].pixelFormat=key.rtv_fmt[i];
+            if (blend) applyBlend(pd.colorAttachments[i],&blend->blendDesc.RenderTarget[blend->blendDesc.IndependentBlendEnable?i:0]);
+        }
+        if (key.dsv_fmt) {
+            pd.depthAttachmentPixelFormat = key.dsv_fmt;
+            if (key.dsv_fmt == MTLPixelFormatDepth32Float_Stencil8)
+                pd.stencilAttachmentPixelFormat = key.dsv_fmt;
+        }
+        NSError *err = nil;
+        double start = CACurrentMediaTime();
+        BOOL archiveHit = 0;
+        if (self->_archiveArray && __atomic_load_n(&self->_archiveHasEntries, __ATOMIC_ACQUIRE)) {
+            int expected = 0;
+            if (__atomic_compare_exchange_n(&self->_archiveLock, &expected, 1, 0,
+                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                pd.binaryArchives = self->_archiveArray;
+                pso = [(id<MTLDevicePSD3D11>)self->_device
+                    newRenderPipelineStateWithDescriptor:pd
+                                                 options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                              reflection:NULL
+                                                   error:&err];
+                __atomic_store_n(&self->_archiveLock, 0, __ATOMIC_RELEASE);
+                if (pso) {
+                    archiveHit = 1;
+                } else {
+                    pd.binaryArchives = nil;
+                    err = nil;
+                }
+            }
+        }
+        if (!pso) {
+            pso = [self->_device newRenderPipelineStateWithDescriptor:pd error:&err];
+        }
+        self->_work.pipelines += CACurrentMediaTime() - start;
+        if (pso && !archiveHit) enqueueArchivePso(self, pd);
+        if (!pso)
+            setFailure(self, [NSString stringWithFormat:@"Pipeline VS %u PS %u • %@", st->vs, st->ps, err]);
     }
-    PSMetalD3D11Slot *blend=slotOf(self,st->blend_state);
-    if (blend) pd.alphaToCoverageEnabled=blend->blendDesc.AlphaToCoverageEnable!=0;
-    for (unsigned i=0;i<PS_D3D11_MAX_RTV;i++) {
-        if (!key.rtv_fmt[i]) continue;
-        pd.colorAttachments[i].pixelFormat=key.rtv_fmt[i];
-        if (blend) applyBlend(pd.colorAttachments[i],&blend->blendDesc.RenderTarget[blend->blendDesc.IndependentBlendEnable?i:0]);
-    }
-    if (key.dsv_fmt) {
-        pd.depthAttachmentPixelFormat = key.dsv_fmt;
-        if (key.dsv_fmt == MTLPixelFormatDepth32Float_Stencil8)
-            pd.stencilAttachmentPixelFormat = key.dsv_fmt;
-    }
-    NSError *err = nil;
-    double start = CACurrentMediaTime();
-    id<MTLRenderPipelineState> pso = [self->_device newRenderPipelineStateWithDescriptor:pd error:&err];
-    self->_work.pipelines += CACurrentMediaTime() - start;
-    if (!pso)
-        setFailure(self, [NSString stringWithFormat:@"Pipeline VS %u PS %u • %@", st->vs, st->ps, err]);
     if (pso) {
         ++self->_work.builds;
         if (self->_pipelines.count == PS_PSO_CACHE_MAX) ++self->_work.evictions;
@@ -1511,17 +1914,32 @@ static void bkDraw(void *u, const PSD3D11PipelineState *st, const PSD3D11DrawArg
         return;
     }
     NSUInteger primitive=st->topology-1;
+    const PSDxbcShaderInfo *vs = &self->_slots[st->vs]->input.reflection;
+    const PSDxbcShaderInfo *ps = st->ps ? &self->_slots[st->ps]->input.reflection : NULL;
 
     PSMetalTargets targets = PSMetalDrawTargets(st);
+    BOOL hasPendingClears = (self->_clears.count != 0 || self->_clears.dsv != 0);
     if (self->_render && PSMetalSameTargets(&self->_targets, &targets)) {
-        ++self->_mergedDraws;
+        if (hasPendingClears && clearsConflictWithSrvs(self, st, vs, ps)) {
+            endPass(self);
+            drainClears(self);
+            PSMetalClears empty = {0};
+            beginPass(self, &targets, &empty);
+            if (!self->_render) { ++self->_drawFailures.encoder; rejectedDraw(self, st); return; }
+        } else {
+            ++self->_mergedDraws;
+        }
     } else {
         endPass(self);
-        if (!PSMetalCanFold(&self->_clears, &targets)) drainClears(self);
-        beginPass(self, &targets, &self->_clears);
+        if (hasPendingClears &&
+            (clearsConflictWithSrvs(self, st, vs, ps) || clearsConflictWithTargetsAlias(self, &targets))) {
+            drainClears(self);
+        }
+        PSMetalClears passClears;
+        unsigned folded = PSMetalExtractClears(&self->_clears, &targets, &passClears);
+        beginPass(self, &targets, &passClears);
         if (!self->_render) { ++self->_drawFailures.encoder; rejectedDraw(self, st); return; }
-        self->_foldedClears += self->_clears.count + (self->_clears.dsv != 0);
-        self->_clears = (PSMetalClears){0};
+        self->_foldedClears += folded;
     }
     id<MTLRenderCommandEncoderPSD3D11> enc = self->_render;
     PSEncoderBindings *bindings = &self->_bindings;
@@ -1536,7 +1954,8 @@ static void bkDraw(void *u, const PSD3D11PipelineState *st, const PSD3D11DrawArg
     // Every draw must also restore defaults when a D3D state becomes NULL.
     PSMetalD3D11Slot *ds = slotOf(self, st->ds_state);
     if (st->dsv) {
-        unsigned flags = PSD3D11GetDSVFlags(&self->_rt, st->dsv);
+        PSMetalD3D11Slot *dsvSlot = slotOf(self, st->dsv);
+        unsigned flags = dsvSlot ? dsvSlot->dsvFlags : 0u;
         if (ds && !ds->dsState[flags]) {
             const PSD3D11DepthStencilDesc *dsDesc = PSD3D11GetDSDesc(&self->_rt, st->ds_state);
             if (dsDesc) ds->dsState[flags] = makeDepthState(self, *dsDesc, flags);
@@ -1621,27 +2040,33 @@ static void bkDraw(void *u, const PSD3D11PipelineState *st, const PSD3D11DrawArg
 
     // Metal keeps bindings on the encoder. Track the storage generation, not
     // just the D3D handle, so DISCARD, updates and handle recycling rebind.
-    const PSDxbcShaderInfo *vs = &self->_slots[st->vs]->input.reflection;
-    const PSDxbcShaderInfo *ps = st->ps ? &self->_slots[st->ps]->input.reflection : NULL;
-    for (unsigned i = 0; i < PS_D3D11_MAX_CB; i++) {
-        if (vs->cb_mask & (1u<<i)) {
-            PSMetalD3D11Slot *vc = slotOf(self, st->vs_cb[i]);
-            if (PSBindChanged(bindings, &bindings->cb[0][i], vc ? vc->bindingStamp : 1)) {
-                if (vc && vc->constantBytes)
-                    [enc setVertexBytes:vc->constantBytes length:vc->byteWidth atIndex:i];
-                else [enc setVertexBuffer:vc ? vc->buffer : self->_zeroConstants offset:0 atIndex:i];
-            }
-        }
-        if (ps && (ps->cb_mask & (1u<<i))) {
-            PSMetalD3D11Slot *pc = slotOf(self, st->ps_cb[i]);
-            if (PSBindChanged(bindings, &bindings->cb[1][i], pc ? pc->bindingStamp : 1)) {
-                if (pc && pc->constantBytes)
-                    [enc setFragmentBytes:pc->constantBytes length:pc->byteWidth atIndex:i];
-                else [enc setFragmentBuffer:pc ? pc->buffer : self->_zeroConstants offset:0 atIndex:i];
-            }
+    uint32_t mask = vs->cb_mask & ((1u << PS_D3D11_MAX_CB) - 1u);
+    while (mask) {
+        unsigned i = (unsigned)__builtin_ctz(mask);
+        mask &= mask - 1u;
+        PSMetalD3D11Slot *vc = slotOf(self, st->vs_cb[i]);
+        if (PSBindChanged(bindings, &bindings->cb[0][i], vc ? vc->bindingStamp : 1)) {
+            if (vc && vc->constantBytes)
+                [enc setVertexBytes:vc->constantBytes length:vc->byteWidth atIndex:i];
+            else [enc setVertexBuffer:vc ? vc->buffer : self->_zeroConstants offset:0 atIndex:i];
         }
     }
-    for (unsigned i = 0; i < 15; i++) {
+    mask = ps ? (ps->cb_mask & ((1u << PS_D3D11_MAX_CB) - 1u)) : 0u;
+    while (mask) {
+        unsigned i = (unsigned)__builtin_ctz(mask);
+        mask &= mask - 1u;
+        PSMetalD3D11Slot *pc = slotOf(self, st->ps_cb[i]);
+        if (PSBindChanged(bindings, &bindings->cb[1][i], pc ? pc->bindingStamp : 1)) {
+            if (pc && pc->constantBytes)
+                [enc setFragmentBytes:pc->constantBytes length:pc->byteWidth atIndex:i];
+            else [enc setFragmentBuffer:pc ? pc->buffer : self->_zeroConstants offset:0 atIndex:i];
+        }
+    }
+    PSMetalD3D11Slot *il = vs->vs_input_count ? slotOf(self, st->input_layout) : nil;
+    mask = il ? il->inputSlots : 0u;
+    while (mask) {
+        unsigned i = (unsigned)__builtin_ctz(mask);
+        mask &= mask - 1u;
         PSMetalD3D11Slot *vb = slotOf(self, st->vb[i]);
         if (vb && vb->buffer) {
             if (PSVertexBindChanged(bindings, i, vb->bindingStamp, st->vb_offset[i]))
@@ -1651,35 +2076,51 @@ static void bkDraw(void *u, const PSD3D11PipelineState *st, const PSD3D11DrawArg
             [enc setVertexBuffer:nil offset:0 atIndex:16u+i];
         }
     }
-    for (unsigned i = 0; i < PS_D3D11_MAX_SRV; i++) {
-        if (vs->srv_mask & (1u<<i)) {
-            PSMetalD3D11Slot *vt = slotOf(self, st->vs_srv[i]);
-            if (PSBindChanged(bindings, &bindings->textures[0][i], vt ? vt->bindingStamp : 1))
-                [enc setVertexTexture:vt ? vt->texture : nil atIndex:i];
-        }
-        if (ps && (ps->srv_mask & (1u<<i))) {
-            PSMetalD3D11Slot *pt = slotOf(self, st->ps_srv[i]);
-            if (PSBindChanged(bindings, &bindings->textures[1][i], pt ? pt->bindingStamp : 1))
-                [enc setFragmentTexture:pt ? pt->texture : nil atIndex:i];
-        }
+    mask = vs->srv_mask & ((1u << PS_D3D11_MAX_SRV) - 1u);
+    while (mask) {
+        unsigned i = (unsigned)__builtin_ctz(mask);
+        mask &= mask - 1u;
+        PSMetalD3D11Slot *vt = slotOf(self, st->vs_srv[i]);
+        uint64_t stamp;
+        id<MTLTexture> tex = (vt && vt->texture)
+            ? (stamp = vt->bindingStamp, vt->texture)
+            : dummyForSrv(self, vs, i, &stamp);
+        if (PSBindChanged(bindings, &bindings->textures[0][i], stamp))
+            [enc setVertexTexture:tex atIndex:i];
+    }
+    mask = ps ? (ps->srv_mask & ((1u << PS_D3D11_MAX_SRV) - 1u)) : 0u;
+    while (mask) {
+        unsigned i = (unsigned)__builtin_ctz(mask);
+        mask &= mask - 1u;
+        PSMetalD3D11Slot *pt = slotOf(self, st->ps_srv[i]);
+        uint64_t stamp;
+        id<MTLTexture> tex = (pt && pt->texture)
+            ? (stamp = pt->bindingStamp, pt->texture)
+            : dummyForSrv(self, ps, i, &stamp);
+        if (PSBindChanged(bindings, &bindings->textures[1][i], stamp))
+            [enc setFragmentTexture:tex atIndex:i];
     }
     if (st->ps_srv[0] && st->ps_srv[1]) {
         PSMetalD3D11Slot *lut = slotOf(self, st->ps_srv[1]);
-        if (lut && lut->texture && ((id<MTLTexturePSD3D11>)lut->texture).textureType == MTLTextureType1DArray) {
+        if (lut && lut->textureType == MTLTextureType1DArray) {
             self->_lastSceneTex = st->ps_srv[0];
         }
     }
-    for (uint32_t i = 0; i < PS_D3D11_MAX_SAMPLER; ++i) {
-        if (vs->sampler_mask & (1u<<i)) {
-            PSMetalD3D11Slot *vsmp = slotOf(self, st->vs_sampler[i]);
-            if (PSBindChanged(bindings, &bindings->samplers[0][i], vsmp ? vsmp->bindingStamp : 1))
-                [enc setVertexSamplerState:vsmp ? vsmp->sampler : self->_defaultSampler atIndex:i];
-        }
-        if (ps && (ps->sampler_mask & (1u<<i))) {
-            PSMetalD3D11Slot *psmp = slotOf(self, st->ps_sampler[i]);
-            if (PSBindChanged(bindings, &bindings->samplers[1][i], psmp ? psmp->bindingStamp : 1))
-                [enc setFragmentSamplerState:psmp ? psmp->sampler : self->_defaultSampler atIndex:i];
-        }
+    mask = vs->sampler_mask & ((1u << PS_D3D11_MAX_SAMPLER) - 1u);
+    while (mask) {
+        unsigned i = (unsigned)__builtin_ctz(mask);
+        mask &= mask - 1u;
+        PSMetalD3D11Slot *vsmp = slotOf(self, st->vs_sampler[i]);
+        if (PSBindChanged(bindings, &bindings->samplers[0][i], vsmp ? vsmp->bindingStamp : 1))
+            [enc setVertexSamplerState:vsmp ? vsmp->sampler : self->_defaultSampler atIndex:i];
+    }
+    mask = ps ? (ps->sampler_mask & ((1u << PS_D3D11_MAX_SAMPLER) - 1u)) : 0u;
+    while (mask) {
+        unsigned i = (unsigned)__builtin_ctz(mask);
+        mask &= mask - 1u;
+        PSMetalD3D11Slot *psmp = slotOf(self, st->ps_sampler[i]);
+        if (PSBindChanged(bindings, &bindings->samplers[1][i], psmp ? psmp->bindingStamp : 1))
+            [enc setFragmentSamplerState:psmp ? psmp->sampler : self->_defaultSampler atIndex:i];
     }
 
     if (args->indexed) {
@@ -1727,9 +2168,19 @@ static int bkPresent(void *u, PSHandleId sc_id, PSHandleId backbuf_id, uint32_t 
     drainClears(self);
     self->_work.scene = self->_rt.stats.occlusion_ended != self->_lastOcclusion;
     self->_lastOcclusion = self->_rt.stats.occlusion_ended;
-    // Park the game thread before requesting another drawable. Never hold the
-    // scene lock while the layer is waiting for one.
-    if (!lockForSubmission(self)) return 1;
+    // Bound in-flight frames to 2 on the GPU queue while keeping CAMetalLayer's
+    // default 3 drawables, so iOS CoreAnimation sustains 60 Hz without letting
+    // the CPU race 3 frames ahead of the screen.
+    [self->_submission lock];
+    while ((self->_paused || self->_inFlight >= 2u) &&
+           !__atomic_load_n(&self->_suspended, __ATOMIC_ACQUIRE)) {
+        [self->_submission wait];
+    }
+    if (__atomic_load_n(&self->_suspended, __ATOMIC_ACQUIRE)) {
+        [self->_submission unlock];
+        return 1;
+    }
+    ++self->_inFlight;
     [self->_submission unlock];
     self->_lastPresentTex = backbuf_id;
     @autoreleasepool {
@@ -1775,7 +2226,8 @@ static int bkPresent(void *u, PSHandleId sc_id, PSHandleId backbuf_id, uint32_t 
             ++self->_scheduled;
             [cb presentDrawable:drawable];
         } else ++self->_missed;
-        finishBatch(self,0);
+        drainClears(self);
+        commitBatchInternal(self, 0, 1);
         double submitted=CACurrentMediaTime();
         @synchronized(self) {
             PSTimingAdd(&self->_timing.drawable,acquired-request);
@@ -1784,12 +2236,15 @@ static int bkPresent(void *u, PSHandleId sc_id, PSHandleId backbuf_id, uint32_t 
                 self->_backWidth = bw; self->_backHeight = bh;
                 self->_drawableWidth = dw; self->_drawableHeight = dh;
                 PSD3D11Stats *stats = &self->_rt.stats;
-                self->_work.d3d = stats->dispatch_seconds;
-                if (stats->dispatch_started > 0) {
-                    self->_work.d3d += submitted - stats->dispatch_started;
-                    stats->dispatch_started = submitted;
+                uint64_t ticks = stats->dispatch_ticks;
+                if (stats->dispatch_started_ticks) {
+                    uint64_t nowTicks = mach_continuous_time();
+                    if (nowTicks > stats->dispatch_started_ticks)
+                        ticks += nowTicks - stats->dispatch_started_ticks;
+                    stats->dispatch_started_ticks = nowTicks;
                 }
-                stats->dispatch_seconds = 0;
+                self->_work.d3d = (double)ticks * self->_tickToSeconds;
+                stats->dispatch_ticks = 0;
 #ifdef PS_AOT
                 PSRecompPerfStats cur;
                 uint64_t threadNs = PSAOTSamplePerf(&cur);
@@ -1827,14 +2282,50 @@ static int bkPresent(void *u, PSHandleId sc_id, PSHandleId backbuf_id, uint32_t 
     _device = device;
     _submission = [NSCondition new];
     _queue = [device newCommandQueue];
-    _bindingSerial = 1;
+    // Reserve stamps 1..7 for nil and the 6 dummy zero textures.
+    _bindingSerial = 16;
     if (!_queue) return nil;
-    _functions = [NSCache new];
-    _functions.countLimit = 2048;
+    _passDesc = [MTLRenderPassDescriptor new];
+    if (!_passDesc) return nil;
+    PSMetalMachTimebase tb = {1, 1};
+    if (mach_timebase_info(&tb) == 0 && tb.denom)
+        _tickToSeconds = ((double)tb.numer / (double)tb.denom) * 1e-9;
+    else
+        _tickToSeconds = (125.0 / 3.0) * 1e-9;
     _compiler = [NSOperationQueue new];
-    _compiler.maxConcurrentOperationCount = 3;
-    // Keep pipeline reuse session-local. Leave the old monolithic archive
-    // on disk without loading it into the launcher's startup working set.
+    _compiler.maxConcurrentOperationCount = 2;
+    _compiler.qualityOfService = 25; // NSQualityOfServiceUserInitiated (keep shader compiles on P-cores)
+    _archiveQueue = [NSOperationQueue new];
+    _archiveQueue.maxConcurrentOperationCount = 1;
+    _archiveQueue.qualityOfService = 17; // NSQualityOfServiceUtility
+    // Load a single per-device PSO binary archive lazily during active gameplay
+    // (never in the launcher UI), and release it completely in finishRendering.
+    @autoreleasepool {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSURL *appSup = [fm URLForDirectory:NSApplicationSupportDirectory inDomain:NSUserDomainMask
+                          appropriateForURL:nil create:1 error:NULL];
+        NSURL *dir = [appSup URLByAppendingPathComponent:@"PeakSouls" isDirectory:1];
+        if (dir) {
+            [fm createDirectoryAtURL:dir withIntermediateDirectories:1 attributes:nil error:NULL];
+            _archiveURL = [dir URLByAppendingPathComponent:@"pso-cache-v1.metallib" isDirectory:0];
+            if (_archiveURL) {
+                MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
+                BOOL existed = [fm fileExistsAtPath:_archiveURL.path];
+                if (existed) bd.url = _archiveURL;
+                NSError *err = nil;
+                _archive = [(id<MTLDevicePSD3D11>)device newBinaryArchiveWithDescriptor:bd error:&err];
+                if (!_archive && existed) {
+                    bd.url = nil;
+                    existed = 0;
+                    _archive = [(id<MTLDevicePSD3D11>)device newBinaryArchiveWithDescriptor:bd error:&err];
+                }
+                if (_archive) {
+                    _archiveArray = @[_archive];
+                    if (existed) __atomic_store_n(&_archiveHasEntries, 1, __ATOMIC_RELEASE);
+                }
+            }
+        }
+    }
     PSD3D11DepthStencilDesc depth = {.DepthEnable=1, .DepthWriteMask=1, .DepthFunc=2}; // LESS
     _defaultDepth[0] = makeDepthState(self, depth, 0);
     _defaultDepth[1] = makeDepthState(self, depth, PS_D3D_DSV_READ_ONLY_DEPTH);
@@ -1849,6 +2340,14 @@ static int bkPresent(void *u, PSHandleId sc_id, PSHandleId backbuf_id, uint32_t 
     _zeroConstants = [device newBufferWithLength:65536 options:MTLResourceStorageModeShared];
     if (!_defaultSampler || !_zeroConstants) return nil;
     __builtin_memset(_zeroConstants.contents,0,65536);
+    static const NSUInteger kDummyTypes[6] = {
+        MTLTextureType1D, MTLTextureType1DArray, MTLTextureType2D,
+        MTLTextureType2DArray, MTLTextureTypeCube, MTLTextureType3D
+    };
+    for (unsigned i = 0; i < 6; ++i) {
+        _dummyTex[i] = makeDummyTexture(device, kDummyTypes[i]);
+        if (!_dummyTex[i]) return nil;
+    }
     _supportsBC = [(id<MTLDevicePSD3D11>)device supportsBCTextureCompression];
 
     PSD3D11Backend bk = {0};
@@ -1953,6 +2452,12 @@ static int bkPresent(void *u, PSHandleId sc_id, PSHandleId backbuf_id, uint32_t 
     [_submission unlock];
     // All submissions use one queue. Only the latest commit needs a fence.
     [pending waitUntilScheduled];
+    if (paused && _archiveQueue && _archiveURL) {
+        PSArchiveOp *op = [PSArchiveOp new];
+        op->owner = self;
+        op->serialize = 1;
+        [_archiveQueue addOperation:op];
+    }
 }
 - (void)suspendOutput {
     [_submission lock];
@@ -1961,21 +2466,53 @@ static int bkPresent(void *u, PSHandleId sc_id, PSHandleId backbuf_id, uint32_t 
     [_submission broadcast];
     [_submission unlock];
     [_compiler cancelAllOperations];
+    [_archiveQueue cancelAllOperations];
 }
-static unsigned samplePeakRGB(id<MTLTexture> tex) {
-    if (!tex) return 0;
-    id<MTLTexturePSD3D11> t = (id)tex;
+static unsigned samplePeakRGB(PSMetalD3D11 *self, PSHandleId hid) {
+    PSMetalD3D11Slot *slot = slotOf(self, hid);
+    if (!slot || !slot->texture) return 0;
+    id<MTLTexturePSD3D11> t = (id)slot->texture;
     if (t.textureType != MTLTextureType2D) return 0;
     NSUInteger fmt = t.pixelFormat;
     if (fmt != MTLPixelFormatRGBA8Unorm && fmt != MTLPixelFormatRGBA8Unorm_sRGB &&
         fmt != MTLPixelFormatBGRA8Unorm && fmt != MTLPixelFormatBGRA8Unorm_sRGB) return 0;
     NSUInteger w = t.width, h = t.height;
     if (!w || !h || w > 8192) return 0;
+    unsigned peak = 0;
+    unsigned cols = 32, rows = 18;
+    if (slot->isPrivate) {
+        NSUInteger rowBytes = w * 4;
+        id<MTLBuffer> buf = [self->_device newBufferWithLength:rowBytes * rows
+                                                       options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> cb = buf ? [self->_queue commandBuffer] : nil;
+        if (!cb) return 0;
+        id<MTLBlitCommandEncoder> enc = [(id<MTLCommandBufferPSD3D11>)cb blitCommandEncoder];
+        for (unsigned ry = 0; ry < rows; ++ry) {
+            NSUInteger y = (ry * h + h / 2) / rows;
+            if (y >= h) y = h - 1;
+            [enc copyFromTexture:t sourceSlice:0 sourceLevel:0
+                    sourceOrigin:(MTLOrigin){0, y, 0} sourceSize:(MTLSize){w, 1, 1}
+                        toBuffer:buf destinationOffset:(NSUInteger)ry * rowBytes
+          destinationBytesPerRow:rowBytes destinationBytesPerImage:rowBytes];
+        }
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        const uint8_t *base = (const uint8_t *)[buf contents];
+        for (unsigned ry = 0; ry < rows; ++ry) {
+            const uint8_t *row = base + (NSUInteger)ry * rowBytes;
+            for (unsigned rx = 0; rx < cols; ++rx) {
+                NSUInteger x = (rx * w + w / 2) / cols;
+                if (x >= w) x = w - 1;
+                const uint8_t *px = row + x * 4;
+                for (unsigned c = 0; c < 3; ++c) if (px[c] > peak) peak = px[c];
+            }
+        }
+        return peak;
+    }
     NSMutableData *rowBuf = [NSMutableData dataWithLength:w * 4];
     uint8_t *rowBytes = (uint8_t *)rowBuf.mutableBytes;
     if (!rowBytes) return 0;
-    unsigned peak = 0;
-    unsigned cols = 32, rows = 18;
     for (unsigned ry = 0; ry < rows; ++ry) {
         NSUInteger y = (ry * h + h / 2) / rows;
         if (y >= h) y = h - 1;
@@ -2014,9 +2551,15 @@ static unsigned samplePeakRGB(id<MTLTexture> tex) {
     PSAOTLogLine("metal","drain compiler");
 #endif
     [_compiler waitUntilAllOperationsAreFinished];
+    [_archiveQueue waitUntilAllOperationsAreFinished];
+    if (_archiveDirty && _archive && _archiveURL) {
+        NSError *err = nil;
+        [_archive serializeToURL:_archiveURL error:&err];
+        _archiveDirty = 0;
+    }
     if (!stopped) {
-        _scenePeak = PSD3D11GetObject(&_rt, _lastSceneTex) ? samplePeakRGB([self textureForHandle:_lastSceneTex]) : 0;
-        _outPeak = PSD3D11GetObject(&_rt, _lastPresentTex) ? samplePeakRGB([self textureForHandle:_lastPresentTex]) : 0;
+        _scenePeak = PSD3D11GetObject(&_rt, _lastSceneTex) ? samplePeakRGB(self, _lastSceneTex) : 0;
+        _outPeak = PSD3D11GetObject(&_rt, _lastPresentTex) ? samplePeakRGB(self, _lastPresentTex) : 0;
         _sampledRGB = 1;
     }
 #ifdef PS_AOT
@@ -2026,7 +2569,14 @@ static unsigned samplePeakRGB(id<MTLTexture> tex) {
     // GPU ownership on the game thread before building the UI report.
     @autoreleasepool {
         [self discardReusableBuffers];
-        _functions = nil;
+        for (unsigned i = 0; i < PS_SHADER_SLOTS; ++i) {
+            _shaderJobs[i] = nil;
+            _shaderKeys[i] = (PSShaderKey){0};
+        }
+        _archiveArray = nil;
+        _archive = nil;
+        _archiveQueue = nil;
+        _archiveURL = nil;
         for (unsigned i = 1; i <= _pipelines.used; ++i) _psoCache[i] = nil;
         for (unsigned i = 1; i < _rt.next_unused; ++i) _slots[i] = nil;
         _screen = nil;
@@ -2036,6 +2586,8 @@ static unsigned samplePeakRGB(id<MTLTexture> tex) {
         _defaultDepth[1] = nil;
         _defaultSampler = nil;
         _zeroConstants = nil;
+        _passDesc = nil;
+        for (unsigned i = 0; i < 6; ++i) _dummyTex[i] = nil;
     }
 #ifdef PS_AOT
     PSAOTLogLine("metal",[NSString stringWithFormat:@"drained %.1f -> %.1f MiB, session cache only",
@@ -2171,11 +2723,6 @@ static unsigned samplePeakRGB(id<MTLTexture> tex) {
     pd.fragmentFunction=[movieLib newFunctionWithName:@"moviePS"];
     if (pd.fragmentFunction) _movieScreen=[_device newRenderPipelineStateWithDescriptor:pd error:&error];
     if (!output) { setFailure(self, @"Metal drawable layer unavailable."); return 0; }
-    // Bound CoreAnimation's drawable queue to 2 (double-buffered) so the CPU cannot
-    // race 3 frames ahead of the screen and amplify Dark Souls II's action buffer.
-    if ([(id)output respondsToSelector:@selector(setMaximumDrawableCount:)]) {
-        [(id)output setMaximumDrawableCount:2];
-    }
     _output=output;
     return 1;
 }
@@ -2191,5 +2738,54 @@ static unsigned samplePeakRGB(id<MTLTexture> tex) {
     }
     _queue = nil;
     _device = nil;
+}
+static void runArchiveOp(PSMetalD3D11 *s, MTLRenderPipelineDescriptor *desc, BOOL serialize, BOOL cancelled) {
+    if (!s) return;
+    if (!serialize) __atomic_sub_fetch(&s->_archivePending, 1, __ATOMIC_RELAXED);
+    if (!s->_archive || !s->_archiveURL) return;
+    if (serialize) {
+        if (!s->_archiveDirty) return;
+        for (;;) {
+            int expected = 0;
+            if (__atomic_compare_exchange_n(&s->_archiveLock, &expected, 1, 0,
+                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                break;
+#ifdef __aarch64__
+            __builtin_arm_yield();
+#endif
+        }
+        if (s->_archiveDirty) {
+            NSError *err = nil;
+            [s->_archive serializeToURL:s->_archiveURL error:&err];
+            s->_archiveDirty = 0;
+        }
+        __atomic_store_n(&s->_archiveLock, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    if (cancelled || !desc) return;
+    for (;;) {
+        int expected = 0;
+        if (__atomic_compare_exchange_n(&s->_archiveLock, &expected, 1, 0,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            break;
+#ifdef __aarch64__
+        __builtin_arm_yield();
+#endif
+    }
+    NSError *err = nil;
+    if ([s->_archive addRenderPipelineFunctionsWithDescriptor:desc error:&err]) {
+        s->_archiveDirty = 1;
+        __atomic_store_n(&s->_archiveHasEntries, 1, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&s->_archiveLock, 0, __ATOMIC_RELEASE);
+}
+@end
+
+@implementation PSArchiveOp
+- (void)main {
+    @autoreleasepool {
+        runArchiveOp(self->owner, self->desc, self->serialize, [self isCancelled]);
+        self->desc = nil;
+    }
 }
 @end

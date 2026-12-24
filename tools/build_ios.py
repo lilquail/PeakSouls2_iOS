@@ -61,7 +61,8 @@ LIBS = {
         "_pthread_cond_destroy _pthread_cond_signal "
         "_pthread_cond_timedwait _pthread_cond_timedwait_relative_np _pthread_cond_wait _pthread_create _pthread_join _pthread_mutex_destroy _pthread_mutex_init "
         "_pthread_mutex_lock _pthread_mutex_trylock _pthread_mutex_unlock _pthread_mutexattr_destroy "
-        "_pthread_mutexattr_init _pthread_mutexattr_settype _pthread_once _readdir _remove _renamex_np _rmdir "
+        "_pthread_mutexattr_init _pthread_mutexattr_settype _pthread_once _pthread_set_qos_class_self_np "
+        "_os_unfair_lock_lock _os_unfair_lock_unlock _os_unfair_lock_trylock _readdir _remove _renamex_np _rmdir "
         "_sched_yield _setjmp _snprintf _stat _strchr _strcmp _strcpy _strlen _strncasecmp "
         "_strncmp _strncpy _strrchr _strstr _vfprintf "
         "_statvfs _chmod _gmtime_r _timegm _gettimeofday __setjmp _getaddrinfo _freeaddrinfo _socket _fcntl _poll "
@@ -115,6 +116,7 @@ LIBS = {
         "_OBJC_CLASS_$_NSOperation _OBJC_METACLASS_$_NSOperation _OBJC_CLASS_$_NSProcessInfo "
         "_OBJC_CLASS_$_NSURLSessionConfiguration _OBJC_CLASS_$_NSURLSessionWebSocketMessage "
         "_OBJC_CLASS_$_NSArray _OBJC_CLASS_$_NSURL _OBJC_CLASS_$_NSFileCoordinator _OBJC_CLASS_$_NSUserDefaults "
+        "_OBJC_CLASS_$_NSRunLoop _NSRunLoopCommonModes "
         "_OBJC_CLASS_$_NSNumber _OBJC_CLASS_$_NSAttributedString _NSURLIsExcludedFromBackupKey _NSURLVolumeAvailableCapacityForImportantUsageKey",
     ),
     "UniformTypeIdentifiers": (None, "_OBJC_CLASS_$_UTType"),
@@ -132,13 +134,14 @@ LIBS = {
         "_OBJC_CLASS_$_AVAudioSession _AVAudioSessionCategoryPlayback",
     ),
     "MetalKit": (None, "_OBJC_CLASS_$_MTKView"),
-    "QuartzCore": (None, "_CACurrentMediaTime"),
+    "QuartzCore": (None, "_CACurrentMediaTime _OBJC_CLASS_$_CADisplayLink"),
     "Metal": (
         None,
         "_MTLCreateSystemDefaultDevice _OBJC_CLASS_$_MTLRenderPassDescriptor "
         "_OBJC_CLASS_$_MTLTextureDescriptor _OBJC_CLASS_$_MTLRenderPipelineDescriptor "
         "_OBJC_CLASS_$_MTLSamplerDescriptor _OBJC_CLASS_$_MTLStencilDescriptor "
-        "_OBJC_CLASS_$_MTLVertexDescriptor _OBJC_CLASS_$_MTLDepthStencilDescriptor",
+        "_OBJC_CLASS_$_MTLVertexDescriptor _OBJC_CLASS_$_MTLDepthStencilDescriptor "
+        "_OBJC_CLASS_$_MTLBinaryArchiveDescriptor",
     ),
     "CoreGraphics": (
         None,
@@ -220,6 +223,7 @@ def manifest(revision: str) -> bytes:
             ],
             "LSApplicationCategoryType": "public.app-category.games",
             "LSSupportsGameMode": True,
+            "CADisableMinimumFrameDurationOnPhone": True,
             "UIUserInterfaceStyle": "Dark",
             "UIAppFonts": ["Cinzel.ttf", "EBGaramond.ttf"],
             "PSBuild": revision,
