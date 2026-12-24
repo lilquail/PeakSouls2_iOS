@@ -138,13 +138,26 @@ static int mapping(PSDepotPlan *plan,Input in,int encrypted,PSDecodeName decode,
     if (!name.p || !file.count || plan->fileCount>=PS_DEPOT_FILES) return 0;
     uint8_t plain[128];
     if (encrypted) {
+        plan->issue=PS_DEPOT_FILENAME;
         if (!decode) return 0;
-        unsigned n=decode((PSBytes){name.p,name.n},plain,sizeof plain,key);
+        // Steam's network manifest uses line-wrapped Base64. The desktop
+        // cache has already decoded these names. Keep the Base64 decoder
+        // strict for everything except the wire format's CR and LF.
+        uint8_t encoded[512];
+        unsigned used=0;
+        for (unsigned i=0;i<name.n;i++) {
+            uint8_t c=name.p[i];
+            if (c!='\r' && c!='\n') encoded[used++]=c;
+        }
+        if (!used) return 0;
+        unsigned n=decode((PSBytes){encoded,used},plain,sizeof plain,key);
         if (!n || n>sizeof plain) return 0;
         while (n && !plain[n-1]) --n;
         name=(Input){plain,n};
     }
+    plan->issue=PS_DEPOT_PATH;
     if (name.n>=sizeof file.path || !gamePath(file.path,name.p,name.n)) return 0;
+    plan->issue=PS_DEPOT_MAPPING;
     PSDepotChunk *chunks=plan->chunks+file.first;
     qsort(chunks,file.count,sizeof *chunks,byOffset);
     uint64_t offset=0;
@@ -159,6 +172,7 @@ static int mapping(PSDepotPlan *plan,Input in,int encrypted,PSDecodeName decode,
 
 int PSDepotParse(PSDepotPlan *plan,PSBytes data,PSDecodeName decode,const void *key) {
     plan->fileCount=plan->chunkCount=0;
+    plan->issue=PS_DEPOT_FORMAT;
     Input in={data.p,data.n},payload,meta,sig;
     if (!data.p || data.n>2*1024*1024 || !section(&in,0x71f617d0,&payload) ||
         !section(&in,0x1f4812be,&meta) || !section(&in,0x1b81b817,&sig) ||
@@ -173,13 +187,16 @@ int PSDepotParse(PSDepotPlan *plan,PSBytes data,PSDecodeName decode,const void *
         seen|=1u<<f.key;
         values[f.key]=f.value;
     }
+    plan->issue=PS_DEPOT_VERSION;
     if (values[1]!=PS_SCHOLAR_DEPOT || values[2]!=PS_SCHOLAR_MANIFEST ||
         values[4]>1 || values[5]!=PS_SCHOLAR_BYTES) return 0;
+    plan->issue=PS_DEPOT_MAPPING;
     while (payload.n) {
         Field f;
         if (!field(&payload,&f) || f.key!=1 || f.wire!=2 ||
             !mapping(plan,f.bytes,(int)values[4],decode,key)) return 0;
     }
+    plan->issue=PS_DEPOT_LAYOUT;
     if (plan->fileCount!=PS_DEPOT_FILES || plan->chunkCount!=PS_DEPOT_CHUNKS) return 0;
     qsort(plan->files,plan->fileCount,sizeof *plan->files,byPath);
     uint64_t total=0;
@@ -187,7 +204,9 @@ int PSDepotParse(PSDepotPlan *plan,PSBytes data,PSDecodeName decode,const void *
         if (i && !byPath(plan->files+i-1,plan->files+i)) return 0;
         total+=plan->files[i].size;
     }
-    return total==PS_SCHOLAR_BYTES;
+    if (total!=PS_SCHOLAR_BYTES) return 0;
+    plan->issue=PS_DEPOT_VALID;
+    return 1;
 }
 
 // Pin the exact install independently of filename encryption and wire order.

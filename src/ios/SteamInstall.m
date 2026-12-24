@@ -327,9 +327,27 @@ static NSArray *steamCaches(NSData *data) {
     planStorage=[NSMutableData dataWithLength:sizeof(PSDepotPlan)];
     plan=planStorage.mutableBytes;
     NSMutableData *plain=[NSMutableData dataWithLength:entry.size];
-    if (!plan || !plain || !unzip(entry,plain.mutableBytes) ||
-        !PSDepotParse(plan,bytes(plain),decodeName,access.key) || !PSDepotMatches(plan,digest)) {
-        [self finish:@"Steam’s file list doesn’t match Scholar build 9527516. Use your original Game folder."];
+    if (!plan || !plain) { [self finish:@"Not enough memory to read Steam’s file list."]; return; }
+    if (!unzip(entry,plain.mutableBytes)) {
+        [self finish:@"Couldn’t unpack Steam’s file list. Retry the download."];
+        return;
+    }
+    if (!PSDepotParse(plan,bytes(plain),decodeName,access.key)) {
+        NSString *reason;
+        switch (plan->issue) {
+        case PS_DEPOT_VERSION: reason=@"Unexpected Scholar depot, manifest ID or size."; break;
+        case PS_DEPOT_FILENAME: reason=@"Couldn’t decode an encrypted filename."; break;
+        case PS_DEPOT_PATH: reason=@"Unexpected game file path."; break;
+        case PS_DEPOT_MAPPING: reason=@"Invalid file or chunk record."; break;
+        case PS_DEPOT_LAYOUT: reason=@"Incomplete or duplicate file list."; break;
+        default: reason=@"Unknown Steam manifest format."; break;
+        }
+        [self finish:[NSString stringWithFormat:@"Steam manifest for build 9527516. %@ Read %u files and %u chunks.",
+            reason,plan->fileCount,plan->chunkCount]];
+        return;
+    }
+    if (!PSDepotMatches(plan,digest)) {
+        [self finish:@"The Steam manifest checksum differs from Scholar build 9527516. Choose the original Game folder."];
         return;
     }
     output=[NSMutableData dataWithLength:PS_CHUNK_SIZE];

@@ -19,7 +19,7 @@ typedef void (*PSAOTKeyboardFn)(const char *desc, const char *existing,
                                 uint32_t max_chars, int is_password);
 void PSAOTSetKeyboardHandler(PSAOTKeyboardFn fn);
 void PSAOTSubmitKeyboard(int submitted, const char *utf8_text);
-int PSAOTRun(const char *game, const char *saves, uint64_t user, unsigned app,
+int PSAOTRun(const char *game, const char *saves, const char *work, uint64_t user, unsigned app,
              const uint8_t *ticket, unsigned length, void *graphics, const unsigned *cancel,
              unsigned *exitCode);
 int PSAOTCancelled(void);

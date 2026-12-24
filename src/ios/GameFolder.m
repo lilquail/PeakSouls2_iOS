@@ -11,7 +11,6 @@ extern int open(const char *, int, ...);
 extern long read(int, void *, unsigned long);
 extern long long lseek(int, long long, int);
 extern int close(int);
-extern int mkdir(const char *, unsigned short);
 enum { O_RDONLY=0, O_NOFOLLOW=0x100, O_NONBLOCK=4, SEEK_SET=0, SEEK_END=2 };
 #endif
 
@@ -182,6 +181,15 @@ static int gameProgress(void *opaque,uint64_t steps) {
 }
 
 @implementation PSGameFolder
++ (NSURL *)saveFolder {
+    NSFileManager *manager=[NSFileManager defaultManager];
+    NSURL *documents=[manager URLForDirectory:NSDocumentDirectory
+        inDomain:NSUserDomainMask appropriateForURL:nil create:1 error:0];
+    NSURL *saves=[documents URLByAppendingPathComponent:@"Saves" isDirectory:1];
+    if (!saves || ![manager createDirectoryAtURL:saves withIntermediateDirectories:1
+                                     attributes:nil error:0]) return nil;
+    return saves;
+}
 + (NSURL *)installedFolder:(BOOL)client {
     NSURL *documents=[[NSFileManager defaultManager] URLForDirectory:NSDocumentDirectory
         inDomain:NSUserDomainMask appropriateForURL:nil create:1 error:0];
@@ -359,9 +367,15 @@ static int gameProgress(void *opaque,uint64_t steps) {
     if (stale || !game.isFileURL || (!installedGame && ![game startAccessingSecurityScopedResource])) return;
     NSURL *support=[[NSFileManager defaultManager] URLForDirectory:NSApplicationSupportDirectory
         inDomain:NSUserDomainMask appropriateForURL:nil create:1 error:0];
-    NSURL *saves=[support URLByAppendingPathComponent:@"PeakSouls" isDirectory:1];
-    if (saves.fileSystemRepresentation) mkdir(saves.fileSystemRepresentation, 0755);
-    NSURL *logURL=[saves URLByAppendingPathComponent:@"last_session.log" isDirectory:0];
+    NSURL *work=[support URLByAppendingPathComponent:@"PeakSouls" isDirectory:1];
+    NSURL *saves=[PSGameFolder saveFolder];
+    if (!saves || !work || ![[NSFileManager defaultManager] createDirectoryAtURL:work
+            withIntermediateDirectories:1 attributes:nil error:0]) {
+        message=@"Couldn’t open PeakSouls/Saves or private app storage. Check Files and free space.";
+        if (!installedGame) [game stopAccessingSecurityScopedResource];
+        return;
+    }
+    NSURL *logURL=[work URLByAppendingPathComponent:@"last_session.log" isDirectory:0];
     PSAOTLogBegin(logURL.fileSystemRepresentation);
     PSAOTLogLine("boot", "prepareGameDisplay");
     [observer performSelectorOnMainThread:@selector(prepareGameDisplay:) withObject:self waitUntilDone:1];
@@ -370,7 +384,7 @@ static int gameProgress(void *opaque,uint64_t steps) {
         PSAOTLogLine("boot", "prepareGameDisplay failed");
     } else {
         PSAOTLogLine("boot", "PSAOTRun start");
-        int result=PSAOTRun(game.fileSystemRepresentation,saves.fileSystemRepresentation,
+        int result=PSAOTRun(game.fileSystemRepresentation,saves.fileSystemRepresentation,work.fileSystemRepresentation,
             nativeSession.steamId,nativeSession.appId,nativeSession.ticket,nativeSession.ticketLength,
             renderer.runtime,&cancelled,&exitCode);
         cleanStop = PSAOTCanReuse() != 0;
@@ -385,7 +399,7 @@ static int gameProgress(void *opaque,uint64_t steps) {
             case PS_AOT_SESSION: message=@"Steam session unavailable. Reconnect Steam."; break;
             case PS_AOT_STACK: message=@"Could not allocate the guest CPU stack."; break;
             case PS_AOT_ADDRESS: message=@"Could not reserve the game address at 0x140000000. Reopen PeakSouls."; break;
-            case PS_AOT_PATH: message=@"Cannot open the private save folder or Game path."; break;
+            case PS_AOT_PATH: message=@"Couldn’t open Game, PeakSouls/Saves or temporary storage."; break;
             case PS_AOT_IMAGE: message=@"Cannot load the exact DarkSoulsII.exe build used for this translation."; break;
             case PS_AOT_RESTART: message=@"Reopen PeakSouls before another game session."; break;
             default: {

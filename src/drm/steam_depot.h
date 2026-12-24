@@ -14,10 +14,14 @@ typedef struct {
     uint64_t size;
     unsigned first,count;
 } PSDepotFile;
+enum {
+    PS_DEPOT_VALID, PS_DEPOT_FORMAT, PS_DEPOT_VERSION, PS_DEPOT_MAPPING,
+    PS_DEPOT_FILENAME, PS_DEPOT_PATH, PS_DEPOT_LAYOUT
+};
 typedef struct {
     PSDepotFile files[PS_DEPOT_FILES];
     PSDepotChunk chunks[PS_DEPOT_CHUNKS];
-    unsigned fileCount,chunkCount;
+    unsigned fileCount,chunkCount,issue;
 } PSDepotPlan;
 
 typedef unsigned (*PSDecodeName)(PSBytes,uint8_t *,unsigned,const void *);

@@ -82,7 +82,7 @@ LIBS = {
     "objc": (
         "/usr/lib/libobjc.A.dylib",
         "__objc_empty_cache _objc_alloc _objc_autoreleasePoolPop _objc_autoreleasePoolPush "
-        "_objc_autoreleaseReturnValue _objc_msgSend _objc_msgSendSuper2 _objc_release "
+        "_objc_autoreleaseReturnValue _objc_unsafeClaimAutoreleasedReturnValue _objc_msgSend _objc_msgSendSuper2 _objc_release "
         "_objc_autorelease _objc_copyWeak _objc_destroyWeak _objc_initWeak _objc_loadWeakRetained _objc_storeWeak "
         "_objc_retain _objc_retainBlock _objc_retainAutoreleasedReturnValue _objc_storeStrong _objc_sync_enter _objc_sync_exit "
         "___objc_personality_v0 _OBJC_METACLASS_$_NSObject _OBJC_CLASS_$_NSObject",

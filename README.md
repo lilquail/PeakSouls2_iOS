@@ -62,7 +62,7 @@ The first build translates the game, compiles the ARM64 library, runs the tests 
 1. Sign and sideload your locally built IPA with your usual installation tool.
 2. Sign in to Steam in PeakSouls with the account that owns Scholar. Complete Steam Guard if prompted.
 3. Tap **Set Up Game → Download from Steam**. Allow **20 GB free** and keep PeakSouls open on Wi-Fi. The progress bar counts verified game data. The download can be smaller because Steam compresses the files.
-4. Open **Files → On My iPhone → PeakSouls** to see the completed `Game` and `Steam` folders. The launcher links them automatically. Only `steamclient64.dll` is kept from the Windows Steam update. Saved sign-ins stay in Keychain and saves stay in private app storage.
+4. Open **Files → On My iPhone → PeakSouls** to see the completed `Game` and `Steam` folders. The launcher links them automatically. Only `steamclient64.dll` is kept from the Windows Steam update. Saved sign-ins stay in Keychain.
 5. Tap the gear to set your display and controls. Tap **Play** when ready.
 
 **Pause and resume.** Tap **Pause Download** or switch away from PeakSouls. Reopen it and choose **Resume Download**. The launcher checks partial game files before fetching missing or damaged chunks. Use **Options → Discard Partial Download** to free that space. Existing folders in Files are never overwritten.
@@ -73,7 +73,7 @@ The first build translates the game, compiles the ARM64 library, runs the tests 
 
 On later launches, the home screen shows your Steam connection and selected display mode. Tap the stethoscope for **Diagnostics**, or open **Options → Last Startup Report** to review the previous session.
 
-Keep a backup of any saves you care about. Treat this as a preview, especially when testing a new area or changing builds.
+**Saves.** Open **Files → On My iPhone → PeakSouls → Saves**. Scholar creates a `DarkSoulsII` folder there with a profile subfolder for your `.sl2` file. Quit to the title screen and stop the game before copying or restoring saves. Keep a backup outside the app. Older builds’ private saves stay where they were and are not imported.
 
 ## Development
 

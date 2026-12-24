@@ -1,4 +1,5 @@
 """Synthetic SteamPipe install fixtures. No network, game, or account required."""
+import base64
 import io
 import lzma
 from pathlib import Path
@@ -38,7 +39,13 @@ def manifest():
     for i in reversed(range(215)):
         length = 1 if i else size - 214
         count = 1 if i else 19555 - 214
-        row = bytearray(field(1, f"Game\\file{i:03}.dat".encode()) + field(2, length))
+        name = f"Game\\file{i:03}.dat".encode()
+        # Exercise trailing LF and embedded CRLF as received from Steam.
+        if i == 0:
+            name = base64.encodebytes(bytes(96)).replace(b"\n", b"\r\n")
+        elif i == 1:
+            name = base64.encodebytes(bytes(48))
+        row = bytearray(field(1, name) + field(2, length))
         for j in reversed(range(count)):
             start = j * length // count
             chunk = (field(1, b"x" * 20) + field(3, start) +

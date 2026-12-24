@@ -444,7 +444,7 @@ void PSAOTSetGamepad(uint8_t connected, uint16_t buttons, uint8_t lt, uint8_t rt
     PSRecompSetGamepad(&pad);
 }
 
-int PSAOTRun(const char *game, const char *saves, uint64_t user, unsigned app,
+int PSAOTRun(const char *game, const char *saves, const char *work, uint64_t user, unsigned app,
              const uint8_t *ticket, unsigned length, void *graphics, const unsigned *cancel,
              unsigned *exitCode) {
     PSRecompSteamInfo session={0};
@@ -456,7 +456,7 @@ int PSAOTRun(const char *game, const char *saves, uint64_t user, unsigned app,
         snprintf(path,sizeof path,"%s/DarkSoulsII.exe",game)<0) return PS_AOT_PATH;
     // Detached game threads share image state. Never initialize over a previous session.
     if (atomic_flag_test_and_set(&launched)) return PS_AOT_RESTART;
-    if (!PSRecompSetSaveRoot(saves)) {
+    if (!PSRecompSetStorageRoots(saves,work)) {
         atomic_flag_clear(&launched);
         return PS_AOT_PATH;
     }

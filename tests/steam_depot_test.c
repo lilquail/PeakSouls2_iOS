@@ -21,6 +21,13 @@ static PSBytes load(const char *path) {
 
 static unsigned plainName(PSBytes in,uint8_t *out,unsigned capacity,const void *key) {
     (void)key;
+    // The strict decoder must receive only the Base64 bytes of each test blob.
+    if (in.n && in.p[0]=='A') {
+        if (in.n!=64 && in.n!=128) return 0;
+        for (unsigned i=0;i<in.n;i++) if (in.p[i]!='A') return 0;
+        memcpy(out,in.n==128 ? "Game\\file000.dat" : "Game\\file001.dat",17);
+        return 17;
+    }
     assert(in.n<capacity);
     memcpy(out,in.p,in.n);
     out[in.n]=0;
@@ -36,14 +43,24 @@ static void dummyDigest(const void *data,unsigned n,uint8_t *hash) {
 static void depot(void) {
     PSBytes input=load("test.manifest");
     assert(!PSDepotParse(&plan,input,0,0)); // Encrypted names need a decoder.
+    assert(plan.issue==PS_DEPOT_FILENAME);
     assert(!PSDepotParse(&plan,(PSBytes){buffer,input.n-1},plainName,0));
+    assert(plan.issue==PS_DEPOT_FORMAT);
     uint8_t *name=buffer+8;
     while (name<buffer+input.n-16 && memcmp(name,"Game\\file214.dat",16)) ++name;
     assert(name<buffer+input.n-16);
     memcpy(name,"Game\\..\\x214.dat",16);
     assert(!PSDepotParse(&plan,input,plainName,0));
+    assert(plan.issue==PS_DEPOT_PATH);
     memcpy(name,"Game\\file214.dat",16);
+    uint8_t *wrapped=buffer;
+    while (wrapped<buffer+input.n-12 && memcmp(wrapped,"AAAAAAAAAAAA",12)) ++wrapped;
+    assert(wrapped<buffer+input.n-12);
+    wrapped[5]='!';
+    assert(!PSDepotParse(&plan,input,plainName,0) && plan.issue==PS_DEPOT_FILENAME);
+    wrapped[5]='A';
     assert(PSDepotParse(&plan,input,plainName,0));
+    assert(plan.issue==PS_DEPOT_VALID);
     assert(!PSDepotMatches(&plan,dummyDigest)); // Structural validity alone cannot authorize an install.
     assert(!strcmp(plan.files[0].path,"Game/file000.dat"));
     assert(plan.files[0].size>UINT32_MAX && plan.chunks[plan.files[0].first+9000].offset>UINT32_MAX);

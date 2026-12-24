@@ -942,7 +942,13 @@ int main(void) {
     test_steam_keyboard();
     test_gamepad_latching();
     assert(!ps_mkdir("Game"));
-    assert(PSRecompSetSaveRoot("Saves"));
+    assert(PSRecompSetSaveRoot("Private"));
+    assert(!ps_mkdir("Documents"));
+    assert(PSRecompSetStorageRoots("Documents/Saves","Private"));
+    char tmp_path[1024];
+    assert(resolve_guest_path("C:\\Temp\\test.tmp",tmp_path,sizeof tmp_path)==2);
+    assert(!strcmp(tmp_path,"Private/Temp/test.tmp"));
+    assert(GetFileAttributesA("Documents/Saves/Temp")==INVALID_FILE_ATTRIBUTES);
     test_pulse(0);
     test_pulse(1);
     test_targeted_waits();
@@ -989,6 +995,8 @@ int main(void) {
     K(CloseHandle); assert(c.rax);
     c.rcx=PTR(PROFILE L"\\part.tmp"); c.rdx=PTR(PROFILE L"\\slot.sl2");
     K(MoveFileW); assert(c.rax);
+    assert(GetFileAttributesA("Documents/Saves/DarkSoulsII/00000001/slot.sl2")!=INVALID_FILE_ATTRIBUTES);
+    assert(GetFileAttributesA("Private/DarkSoulsII/00000001/slot.sl2")==INVALID_FILE_ATTRIBUTES);
     WIN32_FIND_DATAW entry;
     c.rcx=PTR(PROFILE L"\\*.sl2"); c.rdx=PTR(&entry);
     K(FindFirstFileW); assert(c.rax!=~0ULL && entry.nFileSizeLow==4 && !wcscmp(entry.cFileName,L"slot.sl2"));

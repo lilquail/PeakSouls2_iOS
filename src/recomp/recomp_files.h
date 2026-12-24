@@ -7,20 +7,32 @@
 #define ps_rmdir(p) rmdir(p)
 #endif
 
-static char save_root[768];
-int PSRecompSetSaveRoot(const char *root) {
-    if (!root || !*root || strlen(root)>=sizeof save_root) return 0;
+static char save_root[768],temp_base[768];
+static int writable_directory(const char *root) {
     struct stat st;
     if (ps_mkdir(root) && errno!=EEXIST) return 0;
-    if (stat(root,&st) || !(st.st_mode&S_IFDIR)) return 0;
+#ifdef _WIN32
+    return !stat(root,&st) && (st.st_mode&S_IFMT)==S_IFDIR;
+#else
+    // A user-editable Saves directory must not redirect writes via a link.
+    return !lstat(root,&st) && S_ISDIR(st.st_mode);
+#endif
+}
+int PSRecompSetStorageRoots(const char *root,const char *work) {
+    if (!root || !*root || strlen(root)>=sizeof save_root ||
+        !work || !*work || strlen(work)>=sizeof temp_base) return 0;
     char tmp[800];
-    snprintf(tmp,sizeof tmp,"%s/Temp",root);
-    if (ps_mkdir(tmp) && errno!=EEXIST) return 0;
+    snprintf(tmp,sizeof tmp,"%s/Temp",work);
+    if (!writable_directory(root) || !writable_directory(work) || !writable_directory(tmp)) return 0;
     strcpy(save_root,root);
+    strcpy(temp_base,work);
     return 1;
 }
+int PSRecompSetSaveRoot(const char *root) {
+    return PSRecompSetStorageRoots(root,root);
+}
 
-// 0 invalid, 1 read-only game, 2 private writable storage.
+// 0 invalid, 1 read-only game, 2 writable profile or temporary storage.
 static int resolve_guest_path(const char *guest, char *out, size_t cap) {
     char rel[1024];
     out[0]=0;
@@ -32,13 +44,14 @@ static int resolve_guest_path(const char *guest, char *out, size_t cap) {
     if (!strncasecmp(p,"c:/",3)) p+=3;
     while (*p=='/') p++;
     const char prefix[]="Users/Player/AppData/Roaming";
-    int writable=0;
+    const char *root=NULL;
     if (!strncasecmp(p,prefix,sizeof prefix-1) && (p[sizeof prefix-1]=='/' || !p[sizeof prefix-1])) {
         p+=sizeof prefix-1;
-        writable=1;
-    } else if (!strncasecmp(p,"Temp/",5)) writable=1;
+        root=save_root;
+    } else if (!strncasecmp(p,"Temp/",5)) root=temp_base;
     else if (!strncasecmp(p,"Game/",5)) p+=5;
-    const char *root=writable?save_root:PSRecompGameDir();
+    int writable=root!=NULL;
+    if (!writable) root=PSRecompGameDir();
     if (!root || !*root || strlen(root)>=cap) return 0;
     char path[2048];
     size_t n=strlen(root);

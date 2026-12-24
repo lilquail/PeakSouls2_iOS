@@ -82,6 +82,7 @@ extern int (*PSRecompUnknownCall)(CPU *c, uint64_t target);
 // Active game directory & Steam session (read by Win32/Steam import handlers).
 const char *PSRecompGameDir(void);
 int PSRecompSetSaveRoot(const char *root);
+int PSRecompSetStorageRoots(const char *saves,const char *work);
 const PSRecompSteamInfo *PSRecompSteam(void);
 
 // Logging helper (prints to stderr).

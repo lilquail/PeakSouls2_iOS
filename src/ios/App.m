@@ -230,6 +230,8 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     launcher=[PSLaunchView new];
     [self.view addSubview:launcher];
     [launcher build:self revision:@BUILD_ID];
+    // Make Saves visible in Files even before the first game launch.
+    [PSGameFolder saveFolder];
 #ifdef PS_AOT
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(gameScreenshot:)
         name:UIApplicationUserDidTakeScreenshotNotification object:nil];

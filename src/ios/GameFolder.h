@@ -37,6 +37,7 @@
     BOOL installedGame;
 }
 + (NSURL *)installedFolder:(BOOL)client;
++ (NSURL *)saveFolder;
 + (BOOL)usingInstalledFolder:(BOOL)client;
 + (void)useInstalledFolder:(BOOL)client;
 + (BOOL)hasBookmark;
