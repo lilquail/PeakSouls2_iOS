@@ -6,6 +6,7 @@
 #ifdef PS_AOT
 #import "Gamepad.h"
 #import "AudioOut.h"
+#include "Prologue.h"
 #include "recomp_ios.h"
 #endif
 #if defined(PS_AOT) && !__has_include(<UIKit/UIKit.h>)
@@ -963,10 +964,10 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
         [self logGameEvent:"background"];
         displayPulse.paused=1;
         [launching->renderer setPaused:1];
+        PSAudioOutSetPaused(1);
         [launching->renderer discardReusableBuffers];
         [self logGameEvent:"background ready"];
     }
-    PSAudioOutSetPaused(1);
 #endif
 }
 - (void)disconnectClient {
@@ -986,6 +987,9 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
 - (void)setSceneActive:(BOOL)isActive {
     sceneActive=isActive;
 #ifdef PS_AOT
+    // App switches during setup must balance too, before a game surface or
+    // AudioQueue exists. Otherwise New Game can wait forever at frame zero.
+    PSMoviePause(!isActive);
     if (!isActive) [gamepad resetTouchInputs];
     if (gameSurface && launching) {
         [self logGameEvent:isActive ? "resuming" : "pausing"];

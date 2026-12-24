@@ -1,16 +1,34 @@
 """Replay the translated opening-movie controller with a deterministic player."""
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
-CLANG = Path(os.environ.get("PEAKSOULS_LLVM", r"C:\Program Files\LLVM\bin")) / "clang.exe"
+from tools import config
+
+ROOT = config.ROOT
+CLANG = config.find_clang()
 
 
-@unittest.skipUnless(os.name == "nt" and CLANG.exists(), "Windows LLVM required")
+@unittest.skipUnless(os.name == "nt" and CLANG, "Windows LLVM required")
 class MovieController(unittest.TestCase):
+    def test_scene_controls_movie_before_game_surface_exists(self):
+        # Inspect the compiled iOS handler. A Steam Guard switch can happen
+        # with neither a game surface nor an AudioQueue. Both activation edges
+        # must reach the movie clock before any game-dependent branch.
+        ir = subprocess.check_output([
+            CLANG, "-target", config.TARGET_IOS, "-ffreestanding", "-fblocks", "-fobjc-arc",
+            "-Oz", "-std=gnu11", "-Isrc/drm", "-Isrc/graphics", "-Isrc/audio", "-Isrc/ios",
+            "-Isrc/recomp", "-DPS_AOT=1", '-DPS_DEVICE_TEST="Test"', '-DBUILD_ID="Fixture"',
+            "-S", "-emit-llvm", "src/ios/App.m", "-o", "-",
+        ], cwd=ROOT, text=True, encoding="utf-8")
+        handler = re.search(r'^define [^\n]*PSController setSceneActive:\][^\n]*\n(.*?)^\}', ir, re.M | re.S)
+        self.assertIsNotNone(handler)
+        entry = handler.group(1).split("  br ", 1)[0]
+        self.assertIn("call void @PSMoviePause(", entry)
+
     @unittest.skipUnless(os.environ.get("PEAKSOULS_TEST_GAME"), "Set PEAKSOULS_TEST_GAME to a matching Game directory")
     def test_prologue(self):
         game = Path(os.environ["PEAKSOULS_TEST_GAME"]).resolve()

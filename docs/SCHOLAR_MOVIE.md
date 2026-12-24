@@ -55,7 +55,9 @@ to 256 compressed packets with a 32 MiB read-ahead threshold lets the
 worker prebuffer audio while keeping only the latest decoded image for
 Metal. Playback follows a monotonic clock at the source's constant 24 fps.
 AudioQueue reads from a four-second stereo ring. The clock keeps running
-even if audio output is unavailable. The player pauses with the app.
+even if audio output is unavailable. The iOS scene controls the movie clock
+on every activation and deactivation, including app switches during setup.
+This keeps a trip to Steam Guard from leaving the first frame paused.
 
 Metal presents the three YUV planes over the game backbuffer. The file
 has no color-matrix tag, so the shader assumes limited-range BT.709.
@@ -65,7 +67,7 @@ exit request cancellation, and shutdown joins the decoder before
 releasing access to the folder.
 
 The startup report lists frames decoded and uploaded, stereo frames
-mixed, audio underruns and an error code. Zero means no reported error.
+mixed, audio underruns, an error code and the current player state. Zero means no reported error.
 Code 1 means the worker failed to start and 2 means Metal upload failed.
 Negative values come from the decoder or file access, including -2
 for a missing movie.

@@ -183,7 +183,9 @@ int PSMovieStart(const char *gameDir) {
 }
 
 void PSMovieReport(char *out, unsigned capacity) {
-    snprintf(out, capacity, "\nPrologue decoded %u, uploaded %u, audio frames %u, underruns %u, error %d",
+    const char *state = !atomic_load(&running) ? "idle" : cancelled() ? "stopping" :
+                        atomic_load(&paused) ? "paused" : atomic_load(&started) ? "playing" : "opening";
+    snprintf(out, capacity, "\nPrologue decoded %u, uploaded %u, audio frames %u, underruns %u, error %d, %s",
              atomic_load(&decoded), atomic_load(&presented), atomic_load(&mixed),
-             atomic_load(&underruns), atomic_load(&error));
+             atomic_load(&underruns), atomic_load(&error), state);
 }

@@ -144,7 +144,6 @@ void PSAudioOutStart(void) {
 }
 
 void PSAudioOutSetPaused(int paused) {
-    PSMoviePause(paused);
     ps_audio_set_output_paused(paused);
     if (!g_aq) return;
     if (paused) {
