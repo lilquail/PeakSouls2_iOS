@@ -12,14 +12,25 @@ typedef struct PSMetalClear {
     float rgba[4];
 } PSMetalClear;
 
-typedef struct PSMetalClears {
-    PSMetalClear colors[PS_D3D11_MAX_RTV];
-    unsigned count;
+#define PS_METAL_MAX_DSV_CLEARS 4u
+
+typedef struct PSMetalDepthClear {
     PSHandleId dsv;
     uint32_t flags;
     float depth;
     uint8_t stencil;
+} PSMetalDepthClear;
+
+typedef struct PSMetalClears {
+    PSMetalClear colors[PS_D3D11_MAX_RTV];
+    unsigned count;
+    PSMetalDepthClear depths[PS_METAL_MAX_DSV_CLEARS];
+    unsigned depthCount;
 } PSMetalClears;
+
+static inline int PSMetalHasPendingClears(const PSMetalClears *pending) {
+    return pending->count != 0 || pending->depthCount != 0;
+}
 
 static inline PSMetalTargets PSMetalDrawTargets(const PSD3D11PipelineState *state) {
     PSMetalTargets out = {0};
@@ -43,7 +54,8 @@ static inline int PSMetalHasColor(const PSMetalTargets *targets, PSHandleId view
 }
 
 static inline int PSMetalCanFold(const PSMetalClears *pending, const PSMetalTargets *targets) {
-    if (pending->dsv && pending->dsv != targets->dsv) return 0;
+    for (unsigned i = 0; i < pending->depthCount; i++)
+        if (pending->depths[i].dsv != targets->dsv) return 0;
     for (unsigned i = 0; i < pending->count; i++)
         if (!PSMetalHasColor(targets, pending->colors[i].view)) return 0;
     return 1;
@@ -53,6 +65,13 @@ static inline const float *PSMetalClearColor(const PSMetalClears *pending, PSHan
     // The last clear of a view wins. Preserve insertion order for standalone clears.
     for (unsigned i = pending->count; i--;)
         if (pending->colors[i].view == view) return pending->colors[i].rgba;
+    return NULL;
+}
+
+static inline const PSMetalDepthClear *PSMetalClearDepth(const PSMetalClears *pending, PSHandleId dsv) {
+    if (!dsv) return NULL;
+    for (unsigned i = pending->depthCount; i--;)
+        if (pending->depths[i].dsv == dsv) return &pending->depths[i];
     return NULL;
 }
 
@@ -70,19 +89,39 @@ static inline int PSMetalQueueColor(PSMetalClears *pending, PSHandleId view, con
     return 1;
 }
 
+static inline int PSMetalQueueDepth(PSMetalClears *pending, PSHandleId view,
+                                    uint32_t flags, float depth, uint8_t stencil) {
+    for (unsigned i = 0; i < pending->depthCount; i++) {
+        if (pending->depths[i].dsv == view) {
+            pending->depths[i].flags |= flags;
+            if (flags & PS_D3D_CLEAR_DEPTH) pending->depths[i].depth = depth;
+            if (flags & PS_D3D_CLEAR_STENCIL) pending->depths[i].stencil = stencil;
+            return 1;
+        }
+    }
+    if (pending->depthCount >= PS_METAL_MAX_DSV_CLEARS) return 0;
+    PSMetalDepthClear *d = &pending->depths[pending->depthCount++];
+    d->dsv = view;
+    d->flags = flags;
+    d->depth = (flags & PS_D3D_CLEAR_DEPTH) ? depth : 1.0f;
+    d->stencil = (flags & PS_D3D_CLEAR_STENCIL) ? stencil : 0u;
+    return 1;
+}
+
 static inline unsigned PSMetalExtractClears(PSMetalClears *pending, const PSMetalTargets *targets,
                                             PSMetalClears *out) {
     *out = (PSMetalClears){0};
     unsigned folded = 0;
-    if (pending->dsv && pending->dsv == targets->dsv) {
-        out->dsv = pending->dsv;
-        out->flags = pending->flags;
-        out->depth = pending->depth;
-        out->stencil = pending->stencil;
-        pending->dsv = 0;
-        pending->flags = 0;
-        ++folded;
+    unsigned keepDepth = 0;
+    for (unsigned i = 0; i < pending->depthCount; i++) {
+        if (targets->dsv && pending->depths[i].dsv == targets->dsv) {
+            out->depths[out->depthCount++] = pending->depths[i];
+            ++folded;
+        } else {
+            pending->depths[keepDepth++] = pending->depths[i];
+        }
     }
+    pending->depthCount = keepDepth;
     unsigned keep = 0;
     for (unsigned i = 0; i < pending->count; i++) {
         if (PSMetalHasColor(targets, pending->colors[i].view)) {
@@ -94,13 +133,5 @@ static inline unsigned PSMetalExtractClears(PSMetalClears *pending, const PSMeta
     }
     pending->count = keep;
     return folded;
-}
-
-static inline void PSMetalQueueDepth(PSMetalClears *pending, PSHandleId view,
-                                     uint32_t flags, float depth, uint8_t stencil) {
-    pending->dsv = view;
-    pending->flags |= flags;
-    if (flags & PS_D3D_CLEAR_DEPTH) pending->depth = depth;
-    if (flags & PS_D3D_CLEAR_STENCIL) pending->stencil = stencil;
 }
 #endif

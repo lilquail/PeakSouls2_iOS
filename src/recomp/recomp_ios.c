@@ -196,17 +196,8 @@ void PSAOTSubmitKeyboard(int submitted, const char *utf8_text) {
 // iOS permanently reserves 0..4 GiB as __PAGEZERO, so Arxan's direct reads of
 // KUSER_SHARED_DATA (e.g. InterruptTime at 0x7FFE0008) fault with SIGSEGV/SIGBUS.
 static uint64_t kuser_read(uint32_t off, unsigned bytes) {
-    // 100 ns tick units from Apple mach_continuous_time scaled by mach_timebase_info.
-    typedef struct { uint32_t numer, denom; } MachTimebase;
-    extern int mach_timebase_info(MachTimebase *);
-    static MachTimebase tb;
-    if (!tb.denom) {
-        MachTimebase tmp = {0, 0};
-        mach_timebase_info(&tmp);
-        if (!tmp.denom) { tmp.numer = 125; tmp.denom = 3; }
-        tb = tmp;
-    }
-    uint64_t t100ns = (uint64_t)(((__uint128_t)mach_continuous_time() * tb.numer) / ((uint64_t)tb.denom * 100ULL));
+    // 100 ns tick units from shared 64-bit monotonic timer (async-signal-safe, zero __udivti3).
+    uint64_t t100ns = PSRecompMonotonicNs() / 100ULL;
     uint64_t ms = t100ns / 10000ULL;
     uint64_t sys100ns = 134116992000000000ULL + t100ns;
     uint64_t val = 0;
@@ -413,7 +404,8 @@ void PSAOTInstallFaultHandler(void) {}
 
 unsigned PSAOTEntryOffset(void) { return (unsigned)(gentry-gimage_base); }
 int PSAOTCancelled(void) {
-    return atomic_load(&exiting) || (cancelFlag && __atomic_load_n(cancelFlag,__ATOMIC_RELAXED));
+    return atomic_load_explicit(&exiting, memory_order_relaxed) ||
+           (cancelFlag && __atomic_load_n(cancelFlag, __ATOMIC_RELAXED));
 }
 void PSAOTExit(unsigned code) {
     atomic_store(&status,code);

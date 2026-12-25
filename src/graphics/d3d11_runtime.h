@@ -453,20 +453,14 @@ typedef struct PSD3D11Object {
         PSD3D11Tex2DDesc        tex2d;
         PSD3D11Tex3DDesc        tex3d;
         PSD3D11ViewDesc         view;
-        // Layouts, shader reflection, and blend descs live outside PSD3D11Object.u
-        // so the 65,536-entry handle table stays compact (~6 MiB vs ~18 MiB).
+        // Layouts, shader reflection, blend descs, and swapchains live outside
+        // PSD3D11Object.u so the 65,536-entry handle table stays compact (~4.5 MiB).
         PSHandleId              next_free;
         uint16_t                blend_idx;
+        uint16_t                swapchain_idx;
         PSD3D11DepthStencilDesc ds;
         PSD3D11RasterizerDesc   rs;
         PSD3D11SamplerDesc      sampler;
-        struct {
-            PSDxgiSwapChainDesc desc;
-            PSHandleId          backbuffers[PS_D3D11_MAX_BACKBUF];
-            uint32_t            current_bb;
-            uint32_t            fullscreen;
-            uint32_t            presents;
-        } swapchain;
         struct {
             uint32_t query_type;
             uint32_t ready;
@@ -479,6 +473,14 @@ typedef struct PSD3D11Object {
     uint8_t mapped;
     uint8_t is_backbuffer;
 } PSD3D11Object;
+
+typedef struct PSD3D11SwapChainState {
+    PSDxgiSwapChainDesc desc;
+    PSHandleId          backbuffers[PS_D3D11_MAX_BACKBUF];
+    uint32_t            current_bb;
+    uint32_t            fullscreen;
+    uint32_t            presents;
+} PSD3D11SwapChainState;
 
 typedef struct PSD3D11Stats {
     uint32_t live_objects;
@@ -510,14 +512,30 @@ typedef struct PSD3D11Stats {
     uint64_t dispatch_started_ticks, dispatch_ticks;
 } PSD3D11Stats;
 
+#ifdef __APPLE__
+static inline uint64_t PSD3D11DispatchTicks(void) {
+#if defined(__aarch64__)
+    uint64_t t;
+    __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(t));
+    return t;
+#else
+    extern uint64_t mach_continuous_time(void);
+    return mach_continuous_time();
+#endif
+}
+#endif
+
 #define PS_D3D11_MAX_BLEND_STATES 512
+#define PS_D3D11_MAX_SWAPCHAINS   4
 #define PS_D3D11_MSL_SCRATCH_BYTES 32768
 
 typedef struct PSD3D11Runtime {
-    PSD3D11Backend       backend;
-    PSD3D11Object        objects[PS_D3D11_MAX_OBJECTS];
-    PSD3D11BlendDesc     blend_pool[PS_D3D11_MAX_BLEND_STATES];
-    uint8_t              blend_used[PS_D3D11_MAX_BLEND_STATES];
+    PSD3D11Backend        backend;
+    PSD3D11Object         objects[PS_D3D11_MAX_OBJECTS];
+    PSD3D11BlendDesc      blend_pool[PS_D3D11_MAX_BLEND_STATES];
+    uint8_t               blend_used[PS_D3D11_MAX_BLEND_STATES];
+    PSD3D11SwapChainState swapchain_pool[PS_D3D11_MAX_SWAPCHAINS];
+    uint8_t               swapchain_used[PS_D3D11_MAX_SWAPCHAINS];
     PSHandleId           next_unused;
     PSHandleId           free_head;
     PSD3D11PipelineState immediate;
@@ -549,6 +567,7 @@ uint32_t PSD3D11Release(PSD3D11Runtime *rt, PSHandleId id);
 uint32_t PSD3D11QueryInterface(PSD3D11Runtime *rt, PSHandleId id, const uint8_t iid[16], PSHandleId *out_id);
 const PSD3D11Object *PSD3D11GetObject(const PSD3D11Runtime *rt, PSHandleId id);
 const PSD3D11BlendDesc *PSD3D11GetBlendDesc(const PSD3D11Runtime *rt, PSHandleId id);
+const PSDxgiSwapChainDesc *PSD3D11GetSwapChainDesc(const PSD3D11Runtime *rt, PSHandleId id);
 const PSD3D11DepthStencilDesc *PSD3D11GetDSDesc(const PSD3D11Runtime *rt, PSHandleId id);
 uint32_t PSD3D11GetDSVFlags(const PSD3D11Runtime *rt, PSHandleId dsv_id);
 void PSD3D11RecordError(PSD3D11Runtime *rt);

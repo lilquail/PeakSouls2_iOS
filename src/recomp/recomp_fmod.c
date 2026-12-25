@@ -127,6 +127,7 @@ typedef struct {
     uint8_t muted;
     uint8_t has_audio;
     uint8_t stolen; // mixer detached, one FM_FINISHED still due
+    uint16_t active_pos_plus1; // 1-based index in active_voices[] while remaining > 0
     int paused, finishing;
 } FMVoice;
 
@@ -181,6 +182,8 @@ static FMProject projects[FM_PROJECTS];
 static FMGroup project_groups[FM_PROJECTS];
 static FMKey keys[FM_KEYS];
 static FMVoice voices[FM_VOICES];
+static uint16_t active_voices[FM_VOICES];
+static uint32_t active_voice_count;
 static FMSound sounds[FM_SOUNDS];
 static FMPreload preloads[FM_PRELOADS];
 static FMCategory categories[FM_CATEGORIES];
@@ -208,6 +211,18 @@ static void loose_unlock(void) { LeaveCriticalSection(&g_loose_cs); }
 static void fm_lock(void) { fm_locks_ensure(); EnterCriticalSection(&g_fm_cs); }
 static int fm_try_lock(void) { fm_locks_ensure(); return TryEnterCriticalSection(&g_fm_cs); }
 static void fm_unlock(void) { LeaveCriticalSection(&g_fm_cs); }
+#elif defined(__APPLE__)
+typedef struct { uint32_t _os_unfair_lock_opaque; } ps_fm_unfair_lock_t;
+extern void os_unfair_lock_lock(ps_fm_unfair_lock_t *lock);
+extern void os_unfair_lock_unlock(ps_fm_unfair_lock_t *lock);
+extern _Bool os_unfair_lock_trylock(ps_fm_unfair_lock_t *lock);
+static ps_fm_unfair_lock_t g_loose_mu;
+static ps_fm_unfair_lock_t g_fm_mu;
+static void loose_lock(void) { os_unfair_lock_lock(&g_loose_mu); }
+static void loose_unlock(void) { os_unfair_lock_unlock(&g_loose_mu); }
+static void fm_lock(void) { os_unfair_lock_lock(&g_fm_mu); }
+static int fm_try_lock(void) { return os_unfair_lock_trylock(&g_fm_mu) ? 1 : 0; }
+static void fm_unlock(void) { os_unfair_lock_unlock(&g_fm_mu); }
 #else
 #include <pthread.h>
 static pthread_mutex_t g_loose_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -218,6 +233,26 @@ static void fm_lock(void) { pthread_mutex_lock(&g_fm_mu); }
 static int fm_try_lock(void) { return !pthread_mutex_trylock(&g_fm_mu); }
 static void fm_unlock(void) { pthread_mutex_unlock(&g_fm_mu); }
 #endif
+
+static inline void fm_voice_activate_locked(FMVoice *v) {
+    if (v->active_pos_plus1) return;
+    uint32_t pos = active_voice_count++;
+    active_voices[pos] = (uint16_t)(v - voices);
+    v->active_pos_plus1 = (uint16_t)(pos + 1u);
+}
+
+static inline void fm_voice_deactivate_locked(FMVoice *v) {
+    uint32_t p1 = v->active_pos_plus1;
+    if (!p1) return;
+    uint32_t pos = p1 - 1u;
+    uint32_t last = --active_voice_count;
+    if (pos != last) {
+        uint16_t moved = active_voices[last];
+        active_voices[pos] = moved;
+        voices[moved].active_pos_plus1 = (uint16_t)(pos + 1u);
+    }
+    v->active_pos_plus1 = 0;
+}
 static FMStreamLru g_stream_lru[FM_STREAM_LRU];
 static uint64_t g_stream_lru_clock;
 static _Atomic uint64_t g_fmod_perf_ns, g_fmod_perf_calls;
@@ -253,28 +288,8 @@ void PSRecompFmodReport(char *out, unsigned capacity) {
     }
 }
 
-static uint64_t fmod_now_ns(void) {
-#ifdef _WIN32
-    static LARGE_INTEGER freq;
-    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    return (uint64_t)((double)now.QuadPart * 1e9 / (double)freq.QuadPart);
-#elif defined(__APPLE__)
-    typedef struct { uint32_t numer, denom; } MachTimebase;
-    extern uint64_t mach_continuous_time(void);
-    extern int mach_timebase_info(MachTimebase *);
-    static MachTimebase tb;
-    if (!tb.denom) {
-        MachTimebase tmp = {0, 0};
-        mach_timebase_info(&tmp);
-        if (!tmp.denom) { tmp.numer = 125; tmp.denom = 3; }
-        tb = tmp;
-    }
-    return (uint64_t)(((__uint128_t)mach_continuous_time() * tb.numer) / tb.denom);
-#else
-    return 0;
-#endif
+static inline uint64_t fmod_now_ns(void) {
+    return PSRecompMonotonicNs();
 }
 
 void PSRecompFmodPerfStats(uint64_t *ns, uint64_t *calls) {
@@ -936,8 +951,8 @@ static FMVoice *limited_instance_locked(const FMKey *key, const PSFevEvent *ev, 
     FMVoice *candidate = NULL;
     uint32_t active = 0;
     float quietest = 0;
-    for (unsigned i = 0; i < FM_VOICES; ++i) {
-        FMVoice *o = &voices[i];
+    for (uint32_t k = 0; k < active_voice_count; ++k) {
+        FMVoice *o = &voices[active_voices[k]];
         if (o == exclude || !o->remaining || o->stolen || o->key != key) continue;
         ++active;
         if (ev->max_behavior == FM_STEAL_QUIETEST) {
@@ -1051,6 +1066,7 @@ static void finish_voice(CPU *c, FMVoice *v) {
     }
     if (!v->remaining || v->start_seq != seq) return;
     v->remaining = 0;
+    fm_voice_deactivate_locked(v);
     if (!v->callback) return;
     v->finishing = 1;
     uint64_t target = v->callback;
@@ -1180,11 +1196,14 @@ static void cat_get_mute(CPU *c) {
 static void cat_stop_all(CPU *c) {
     fm_lock();
     FMCategory *cat = FM_HANDLE(categories, FM_CATEGORIES, c->rcx);
-    if (cat) {
+    if (cat && active_voice_count) {
         int is_master = fm_strcasecmp(cat->name, "master") == 0;
         uint8_t idx = cat->index;
-        for (unsigned i = 0; i < FM_VOICES; ++i) {
-            FMVoice *v = &voices[i];
+        uint16_t snap[FM_VOICES];
+        uint32_t n = active_voice_count;
+        memcpy(snap, active_voices, n * sizeof(snap[0]));
+        for (uint32_t k = 0; k < n; ++k) {
+            FMVoice *v = &voices[snap[k]];
             if (v->remaining && !v->finishing && (is_master || v->category == idx)) {
                 finish_voice(c, v);
             }
@@ -1743,6 +1762,7 @@ void PSRecompFmodReset(void) {
         }
     }
     memset(voices, 0, sizeof voices);
+    active_voice_count = 0;
     memset(recent_effects, 0, sizeof recent_effects);
     project_count = key_count = next_voice = 0;
     atomic_store_explicit(&g_fmod_perf_ns, 0, memory_order_relaxed);
@@ -2065,6 +2085,7 @@ void I_fmod_event64_dll__start_Event_FMOD__QEAA_AW4FMOD_RESULT__XZ(CPU *c) {
         }
     }
     v->remaining = FM_CUE_UPDATES;
+    fm_voice_activate_locked(v);
     fm_unlock();
 
     for (uint8_t i = 0; i < old_mc; ++i) {
@@ -2190,6 +2211,7 @@ void I_fmod_event64_dll__unload_EventSystem_FMOD__QEAA_AW4FMOD_RESULT__XZ(CPU *c
         }
     }
     memset(voices, 0, sizeof voices);
+    active_voice_count = 0;
     project_count = key_count = next_voice = 0;
     fm_unlock();
     c->rax = 0;
@@ -2225,24 +2247,29 @@ void I_fmod_event64_dll__update_EventSystem_FMOD__QEAA_AW4FMOD_RESULT__XZ(CPU *c
     uint64_t ft0 = fmod_now_ns();
     int mixer_live = ps_audio_mixed_frames() > 0;
     fm_lock();
-    for (unsigned i = 0; i < FM_VOICES; ++i) {
-        FMVoice *v = &voices[i];
-        if (!v->remaining || v->finishing) continue;
-        if (v->stolen) { finish_voice(c, v); continue; }
-        if (v->paused) continue;
-        if (v->has_audio && mixer_live) {
-            int all_done = 1;
-            for (uint8_t j = 0; j < v->mix_count; ++j) {
-                uint32_t mh = v->mix_handles[j];
-                if (mh && !ps_audio_voice_is_finished(mh)) {
-                    all_done = 0;
-                    break;
+    uint32_t n = active_voice_count;
+    if (n) {
+        uint16_t snap[FM_VOICES];
+        memcpy(snap, active_voices, n * sizeof(snap[0]));
+        for (uint32_t k = 0; k < n; ++k) {
+            FMVoice *v = &voices[snap[k]];
+            if (!v->remaining || v->finishing) continue;
+            if (v->stolen) { finish_voice(c, v); continue; }
+            if (v->paused) continue;
+            if (v->has_audio && mixer_live) {
+                int all_done = 1;
+                for (uint8_t j = 0; j < v->mix_count; ++j) {
+                    uint32_t mh = v->mix_handles[j];
+                    if (mh && !ps_audio_voice_is_finished(mh)) {
+                        all_done = 0;
+                        break;
+                    }
                 }
+                if (all_done) finish_voice(c, v);
+            } else {
+                if (v->remaining == 1) finish_voice(c, v);
+                else --v->remaining;
             }
-            if (all_done) finish_voice(c, v);
-        } else {
-            if (v->remaining == 1) finish_voice(c, v);
-            else --v->remaining;
         }
     }
     fm_unlock();

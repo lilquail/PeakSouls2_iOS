@@ -231,6 +231,7 @@ extern void CGContextSetShouldAntialias(CGContextRef,_Bool);
 @class UIWindow, UIWindowScene;
 @interface UIScreen : NSObject
 @property(readonly) CGRect nativeBounds;
+@property(readonly) NSInteger maximumFramesPerSecond;
 @end
 @interface UIWindowScene : NSObject
 @property(readonly) UIScreen *screen;

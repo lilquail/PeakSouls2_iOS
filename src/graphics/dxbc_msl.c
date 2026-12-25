@@ -163,19 +163,39 @@ static void sb_init(StrBuf *sb, char *buf, size_t cap) {
     if (buf && cap) buf[0] = '\0';
 }
 
-static void sb_putc(StrBuf *sb, char c) {
+static void sb_finish(StrBuf *sb) {
+    if (!sb->data || !sb->cap) return;
+    size_t term = (sb->len < sb->cap) ? sb->len : (sb->cap - 1u);
+    sb->data[term] = '\0';
+}
+
+static inline void sb_putc(StrBuf *sb, char c) {
     if (sb->data && sb->len + 1 < sb->cap) {
         sb->data[sb->len] = c;
-        sb->data[sb->len + 1] = '\0';
     } else {
         sb->overflow = 1;
     }
     sb->len++;
 }
 
+static void sb_putn(StrBuf *sb, const char *s, size_t n) {
+    if (!s || !n) return;
+    if (sb->data && sb->len + 1 < sb->cap) {
+        size_t avail = sb->cap - 1u - sb->len;
+        size_t copy = n <= avail ? n : avail;
+        ps_copy(sb->data + sb->len, s, copy);
+        if (copy < n) sb->overflow = 1;
+    } else {
+        sb->overflow = 1;
+    }
+    sb->len += n;
+}
+
 static void sb_puts(StrBuf *sb, const char *s) {
     if (!s) return;
-    while (*s) sb_putc(sb, *s++);
+    size_t n = 0;
+    while (s[n]) ++n;
+    sb_putn(sb, s, n);
 }
 
 static void sb_putu64(StrBuf *sb, uint64_t v) {
@@ -210,7 +230,12 @@ static void sb_puthex(StrBuf *sb, uint32_t v, int width) {
 
 static void sb_vappendf(StrBuf *sb, const char *fmt, va_list ap) {
     while (*fmt) {
-        if (*fmt != '%') { sb_putc(sb, *fmt++); continue; }
+        if (*fmt != '%') {
+            const char *start = fmt;
+            while (*fmt && *fmt != '%') ++fmt;
+            sb_putn(sb, start, (size_t)(fmt - start));
+            continue;
+        }
         ++fmt;
         int pad_hex = 0;
         if (fmt[0] == '0' && fmt[1] == '8' && fmt[2] == 'x') {
@@ -251,6 +276,7 @@ static void buf_fmt(char *dst, size_t cap, const char *fmt, ...) {
     va_start(ap, fmt);
     sb_vappendf(&sb, fmt, ap);
     va_end(ap);
+    sb_finish(&sb);
 }
 
 static void set_err(char *err, size_t cap, const char *fmt, ...) {
@@ -261,6 +287,7 @@ static void set_err(char *err, size_t cap, const char *fmt, ...) {
     va_start(ap, fmt);
     sb_vappendf(&sb, fmt, ap);
     va_end(ap);
+    sb_finish(&sb);
 }
 
 // ---- Decoded operand ----
@@ -630,6 +657,8 @@ int PSDxbcToMsl(
     uint32_t out_reg_mask = 0;
     uint32_t ps_sig_seen = 0;
     uint32_t ps_sig_live = 0;
+    uint8_t  ps_interp[32];
+    ps_zero(ps_interp, sizeof(ps_interp));
     int pos_in_reg = -1;
     int ff_in_reg = -1;
     int vid_in_reg = -1;
@@ -752,6 +781,12 @@ int PSDxbcToMsl(
                 info.sampler_mask |= (1u << s.idx_val[0]);
                 if (mode == 1u) info.cmp_sampler_mask |= (1u << s.idx_val[0]);
             }
+        } else if (op == OP_DCL_INPUT_PS) {
+            uint32_t interp = (tok >> 11) & 0xfu;
+            Operand inp;
+            if (decode_operand(words, p + len, &q, &inp) == 0 && inp.type == OPER_INPUT && inp.idx_val[0] < 32) {
+                ps_interp[inp.idx_val[0]] = (uint8_t)interp;
+            }
         } else if (op == OP_DCL_INPUT_PS_SGV) {
             Operand inp;
             if (decode_operand(words, p + len, &q, &inp) == 0 && q < p + len && words[q] == SV_IS_FRONT_FACE) {
@@ -848,7 +883,17 @@ int PSDxbcToMsl(
             }
             for (uint32_t r = 0; r < 32; ++r) {
                 if (!(in_reg_mask & (1u << r))) continue;
-                sb_appendf(&sb, "    float4 v%u [[user(locn%u)]];\n", r, r);
+                const char *iq = "";
+                switch (ps_interp[r]) {
+                    case 1u: iq = " [[flat]]"; break;
+                    case 3u: iq = " [[centroid_perspective]]"; break;
+                    case 4u: iq = " [[center_no_perspective]]"; break;
+                    case 5u: iq = " [[centroid_no_perspective]]"; break;
+                    case 6u: iq = " [[sample_perspective]]"; break;
+                    case 7u: iq = " [[sample_no_perspective]]"; break;
+                    default: break;
+                }
+                sb_appendf(&sb, "    float4 v%u [[user(locn%u)]]%s;\n", r, r, iq);
             }
             sb_puts(&sb, "};\n\n");
         }
@@ -1070,7 +1115,7 @@ int PSDxbcToMsl(
                 fmt_src(&a[1], a[0].mask, VAL_FLOAT, s0, sizeof(s0));
                 fmt_src(&a[2], a[0].mask, VAL_FLOAT, s1, sizeof(s1));
                 fmt_src(&a[3], a[0].mask, VAL_FLOAT, s2, sizeof(s2));
-                buf_fmt(expr, sizeof(expr), "(%s * %s + %s)", s0, s1, s2);
+                buf_fmt(expr, sizeof(expr), "fma(%s, %s, %s)", s0, s1, s2);
                 emit_assign(&sb, indent, &a[0], sat, expr);
                 break;
             }
@@ -1144,20 +1189,34 @@ int PSDxbcToMsl(
             case OP_SINCOS: {
                 int has_sin = (a[0].type != OPER_NULL);
                 int has_cos = (a[1].type != OPER_NULL);
-                uint8_t m = has_sin ? a[0].mask : a[1].mask;
-                char lanes[5];
-                int n = mask_to_lanes(m, lanes);
-                fmt_src(&a[2], m, VAL_FLOAT, s0, sizeof(s0));
-                if (has_sin && has_cos) {
+                if (has_sin && has_cos && a[0].mask == a[1].mask) {
+                    char lanes[5];
+                    int n = mask_to_lanes(a[0].mask, lanes);
+                    const char *vt = vec_type("float", n);
+                    fmt_src(&a[2], a[0].mask, VAL_FLOAT, s0, sizeof(s0));
                     fmt_indent(&sb, indent);
-                    sb_appendf(&sb, "{ %s _sc = %s;\n", vec_type("float", n), s0);
-                    emit_assign(&sb, indent + 1, &a[0], sat, "sin(_sc)");
-                    emit_assign(&sb, indent + 1, &a[1], sat, "cos(_sc)");
+                    sb_appendf(&sb, "{ %s _cos; %s _sin = sincos(%s, _cos);\n", vt, vt, s0);
+                    emit_assign(&sb, indent + 1, &a[0], sat, "_sin");
+                    emit_assign(&sb, indent + 1, &a[1], sat, "_cos");
+                    fmt_indent(&sb, indent); sb_puts(&sb, "}\n");
+                } else if (has_sin && has_cos) {
+                    char lanes0[5], lanes1[5];
+                    int n0 = mask_to_lanes(a[0].mask, lanes0);
+                    int n1 = mask_to_lanes(a[1].mask, lanes1);
+                    fmt_src(&a[2], a[0].mask, VAL_FLOAT, s0, sizeof(s0));
+                    fmt_src(&a[2], a[1].mask, VAL_FLOAT, s1, sizeof(s1));
+                    fmt_indent(&sb, indent);
+                    sb_appendf(&sb, "{ %s _sa = %s; %s _sb = %s;\n",
+                               vec_type("float", n0), s0, vec_type("float", n1), s1);
+                    emit_assign(&sb, indent + 1, &a[0], sat, "sin(_sa)");
+                    emit_assign(&sb, indent + 1, &a[1], sat, "cos(_sb)");
                     fmt_indent(&sb, indent); sb_puts(&sb, "}\n");
                 } else if (has_sin) {
+                    fmt_src(&a[2], a[0].mask, VAL_FLOAT, s0, sizeof(s0));
                     buf_fmt(expr, sizeof(expr), "sin(%s)", s0);
                     emit_assign(&sb, indent, &a[0], sat, expr);
                 } else if (has_cos) {
+                    fmt_src(&a[2], a[1].mask, VAL_FLOAT, s0, sizeof(s0));
                     buf_fmt(expr, sizeof(expr), "cos(%s)", s0);
                     emit_assign(&sb, indent, &a[1], sat, expr);
                 }
@@ -1448,9 +1507,16 @@ int PSDxbcToMsl(
                     fmt_src(&a[1], 0x3u, VAL_FLOAT, s0, sizeof(s0));
                     fmt_src(&a[4], 0x1u, VAL_FLOAT, s1, sizeof(s1));
                     if (op == OP_SAMPLE_C_LZ)
-                        buf_fmt(call, sizeof(call), "float4(t%u.sample_compare(s%u, %s, %s, level(0)))", tid, sid, s0, s1);
+                        buf_fmt(call, sizeof(call), "t%u.sample_compare(s%u, %s, %s, level(0))", tid, sid, s0, s1);
                     else
-                        buf_fmt(call, sizeof(call), "float4(t%u.sample_compare(s%u, %s, %s))", tid, sid, s0, s1);
+                        buf_fmt(call, sizeof(call), "t%u.sample_compare(s%u, %s, %s)", tid, sid, s0, s1);
+                    if (rn <= 1)
+                        buf_fmt(expr, sizeof(expr), "(is_null_texture(t%u) ? 0.0f : %s)", tid, call);
+                    else
+                        buf_fmt(expr, sizeof(expr), "%s(is_null_texture(t%u) ? 0.0f : %s)",
+                                vec_type("float", rn), tid, call);
+                    emit_assign(&sb, indent, &a[0], sat, expr);
+                    break;
                 } else if (dim == PS_DXBC_DIM_TEXTURE1DARRAY) {
                     fmt_src(&a[1], 0x1u, VAL_FLOAT, s0, sizeof(s0));
                     fmt_src(&a[1], 0x2u, VAL_FLOAT, s1, sizeof(s1));
@@ -1485,10 +1551,14 @@ int PSDxbcToMsl(
                 // dummy texture for NULL SRVs, avoiding a per-sample branch on the GPU.
                 // Keep is_null_texture() for depth sample_c (where sample_compare on a
                 // dummy could return 1.0) and for any slot also accessed with OP_LD.
-                int need_null = is_cmp || tid >= 32 ||
+                int need_null = tid >= 32 ||
                                 (((info.depth_srv_mask | info.ld_srv_mask) & (1u << tid)) != 0);
                 if (need_null) {
-                    buf_fmt(expr, sizeof(expr), "(is_null_texture(t%u) ? float4(0.0f) : %s).%s", tid, call, rswz);
+                    if (rn <= 1)
+                        buf_fmt(expr, sizeof(expr), "(is_null_texture(t%u) ? 0.0f : (%s).%s)", tid, call, rswz);
+                    else
+                        buf_fmt(expr, sizeof(expr), "(is_null_texture(t%u) ? %s(0.0f) : (%s).%s)",
+                                tid, vec_type("float", rn), call, rswz);
                 } else {
                     buf_fmt(expr, sizeof(expr), "(%s).%s", call, rswz);
                 }
@@ -1508,7 +1578,11 @@ int PSDxbcToMsl(
                 fmt_src(&a[1], 0x8u, VAL_INT, s1, sizeof(s1));
                 char call[320];
                 buf_fmt(call, sizeof(call), "t%u.read(uint2(%s), uint(%s))", tid, s0, s1);
-                buf_fmt(expr, sizeof(expr), "(is_null_texture(t%u) ? float4(0.0f) : %s).%s", tid, call, rswz);
+                if (rn <= 1)
+                    buf_fmt(expr, sizeof(expr), "(is_null_texture(t%u) ? 0.0f : (%s).%s)", tid, call, rswz);
+                else
+                    buf_fmt(expr, sizeof(expr), "(is_null_texture(t%u) ? %s(0.0f) : (%s).%s)",
+                            tid, vec_type("float", rn), call, rswz);
                 emit_assign(&sb, indent, &a[0], sat, expr);
                 break;
             }
@@ -1520,6 +1594,7 @@ int PSDxbcToMsl(
     }
 
     sb_puts(&sb, "}\n");
+    sb_finish(&sb);
 
     if (info_out) *info_out = info;
     if (msl_len_out) *msl_len_out = sb.len;

@@ -53,9 +53,9 @@ PREFIX = f"Payload/{NAME}.app/"
 LIBS = {
     "System": (
         "/usr/lib/libSystem.B.dylib",
-        "___memcpy_chk ___stderrp ___strcpy_chk ___tolower _abort _calloc _CC_SHA256_Final "
+        "___memcpy_chk ___memset_chk ___stderrp ___strcpy_chk ___tolower _abort _calloc _CC_SHA256_Final "
         "_CC_SHA256_Init _CC_SHA256_Update _closedir _dirfd _fclose _fflush _fileno _fopen _fread "
-        "_CCCrypt _CC_SHA1 _pwrite _free _fseek _fseeko _fstatat _ftello _ftruncate _fwrite _ldexp _longjmp _lstat _malloc "
+        "_CCCrypt _CC_SHA1 _pwrite _free _fseek _fseeko _fstat _fstatat _ftello _ftruncate _fwrite _ldexp _longjmp _lstat _malloc "
         "_mkdir _mmap _mprotect _munmap _opendir _pthread_attr_destroy _pthread_attr_init "
         "_pthread_attr_setdetachstate _pthread_attr_setstacksize _pthread_cond_broadcast _pthread_cond_init "
         "_pthread_cond_destroy _pthread_cond_signal "
@@ -546,7 +546,7 @@ def main() -> int:
                 "-mcpu=apple-a12",
                 "-isystem", str(darwin_hdrs),
                 "-std=gnu11",
-                "-O2",
+                "-O3",
                 "-DNDEBUG",
                 f"-I{AUDIO}",
             ]

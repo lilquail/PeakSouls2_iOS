@@ -17,12 +17,15 @@
 #include <time.h>
 #ifdef __APPLE__
 extern int pthread_set_qos_class_self_np(unsigned int qos_class, int relative_priority);
+typedef struct { uint32_t _os_unfair_lock_opaque; } ps_mix_unfair_lock_t;
+extern void os_unfair_lock_lock(ps_mix_unfair_lock_t *lock);
+extern void os_unfair_lock_unlock(ps_mix_unfair_lock_t *lock);
 #endif
 #endif
 
 enum {
     PS_AUDIO_CATS = 32,
-    PS_VOICE_SRC_CAP = 512,     // per-voice resampling staging frames
+    PS_VOICE_SRC_CAP = 1024,    // per-voice resampling staging frames (>= 1024-frame callback)
     PS_RING_FRAMES = 16384,     // power-of-two per-stream SPSC ring (~341 ms @ 48 kHz)
     PS_RING_MASK = PS_RING_FRAMES - 1,
     PS_RING_PREFILL = 4096,     // synchronous prefill on ps_audio_play() (~85 ms)
@@ -85,7 +88,9 @@ typedef struct {
     _Atomic int eof;
 } MixVoice;
 
+_Static_assert(PS_AUDIO_MAX_VOICES <= 64, "g_active_mask width");
 static MixVoice g_voices[PS_AUDIO_MAX_VOICES];
+static uint64_t g_active_mask = 0; // bit i set while g_voices[i] is live & !eof (under mix_lock)
 static uint32_t g_gen = 1;
 static uint64_t g_start_seq = 1;
 
@@ -141,7 +146,11 @@ static void feed_lock(void) { mix_ensure_init(); EnterCriticalSection(&g_feed_cs
 static void feed_unlock(void) { LeaveCriticalSection(&g_feed_cs); }
 static void feed_signal_nonrt(void) { if (g_feed_ev) SetEvent(g_feed_ev); }
 #else
+#ifdef __APPLE__
+static ps_mix_unfair_lock_t g_mix_mu;
+#else
 static pthread_mutex_t g_mix_mu = PTHREAD_MUTEX_INITIALIZER;
+#endif
 static pthread_mutex_t g_feed_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_feed_cv = PTHREAD_COND_INITIALIZER;
 static pthread_t g_feeder_thread;
@@ -150,8 +159,13 @@ static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
 static void mix_ensure_init(void) {
     pthread_once(&g_init_once, init_categories);
 }
+#ifdef __APPLE__
+static void mix_lock(void) { mix_ensure_init(); os_unfair_lock_lock(&g_mix_mu); }
+static void mix_unlock(void) { os_unfair_lock_unlock(&g_mix_mu); }
+#else
 static void mix_lock(void) { mix_ensure_init(); pthread_mutex_lock(&g_mix_mu); }
 static void mix_unlock(void) { pthread_mutex_unlock(&g_mix_mu); }
+#endif
 static void feed_lock(void) { mix_ensure_init(); pthread_mutex_lock(&g_feed_mu); }
 static void feed_unlock(void) { pthread_mutex_unlock(&g_feed_mu); }
 static void feed_signal_nonrt(void) {
@@ -267,7 +281,7 @@ static uint32_t stream_refill_producer(MixStream *s, uint32_t max_frames) {
     return produced;
 }
 
-static void feeder_pump_once(void) {
+static int feeder_pump_once(void) {
     atomic_store_explicit(&g_feed_needed, 0, memory_order_relaxed);
     MixStream *to_free[PS_MAX_STREAMS];
     MixStream *work[PS_MAX_STREAMS];
@@ -292,6 +306,7 @@ static void feeder_pump_once(void) {
     g_stream_count = w;
     feed_unlock();
 
+    int active_work = 0;
     for (int i = 0; i < work_n; ++i) {
         MixStream *s = work[i];
         if (atomic_load_explicit(&s->retired, memory_order_acquire)) continue;
@@ -301,22 +316,25 @@ static void feeder_pump_once(void) {
         if (used < PS_RING_HIGH_WATER) {
             stream_refill_producer(s, PS_RING_HIGH_WATER - used);
         }
+        if (!atomic_load_explicit(&s->dec_eof, memory_order_relaxed) &&
+            !atomic_load_explicit(&s->retired, memory_order_acquire)) {
+            ++active_work;
+        }
     }
 
     for (int i = 0; i < free_n; ++i) stream_destroy(to_free[i]);
+    return active_work;
 }
 
 #ifdef _WIN32
 static DWORD WINAPI feeder_thread_fn(LPVOID arg) {
     (void)arg;
     while (!atomic_load_explicit(&g_feeder_stop, memory_order_acquire)) {
-        feeder_pump_once();
+        int active_work = feeder_pump_once();
         if (!atomic_load_explicit(&g_feed_needed, memory_order_acquire)) {
-            feed_lock();
-            int idle = (g_stream_count == 0) ||
+            int idle = (active_work == 0) ||
                        atomic_load_explicit(&g_output_paused, memory_order_acquire);
-            feed_unlock();
-            WaitForSingleObject(g_feed_ev, idle ? INFINITE : 25);
+            WaitForSingleObject(g_feed_ev, idle ? INFINITE : 75);
         }
     }
     feeder_pump_once();
@@ -329,25 +347,36 @@ static void *feeder_thread_fn(void *arg) {
     pthread_set_qos_class_self_np(0x11u, 0); // QOS_CLASS_UTILITY (E-cores)
 #endif
     while (!atomic_load_explicit(&g_feeder_stop, memory_order_acquire)) {
-        feeder_pump_once();
+        int active_work = feeder_pump_once();
         if (!atomic_load_explicit(&g_feed_needed, memory_order_acquire)) {
             pthread_mutex_lock(&g_feed_mu);
             if (!atomic_load_explicit(&g_feeder_stop, memory_order_acquire) &&
                 !atomic_load_explicit(&g_feed_needed, memory_order_acquire)) {
-                int idle = (g_stream_count == 0) ||
+                int has_work = active_work;
+                if (!has_work) {
+                    for (int i = 0; i < g_stream_count; ++i) {
+                        MixStream *s = g_streams[i];
+                        if (s && !atomic_load_explicit(&s->retired, memory_order_acquire) &&
+                            !atomic_load_explicit(&s->dec_eof, memory_order_relaxed)) {
+                            has_work = 1;
+                            break;
+                        }
+                    }
+                }
+                int idle = (!has_work) ||
                            atomic_load_explicit(&g_output_paused, memory_order_acquire);
                 if (idle) {
                     pthread_cond_wait(&g_feed_cv, &g_feed_mu);
                 } else {
 #ifdef __APPLE__
-                    struct timespec rel = {0, 25000000L}; // 25 ms relative (40 Hz)
+                    struct timespec rel = {0, 75000000L}; // 75 ms relative (~13 Hz)
                     pthread_cond_timedwait_relative_np(&g_feed_cv, &g_feed_mu, &rel);
 #else
                     struct timeval tv;
                     gettimeofday(&tv, NULL);
                     struct timespec ts;
                     ts.tv_sec = tv.tv_sec;
-                    ts.tv_nsec = (long)tv.tv_usec * 1000L + 25000000L;
+                    ts.tv_nsec = (long)tv.tv_usec * 1000L + 75000000L;
                     if (ts.tv_nsec >= 1000000000L) {
                         ts.tv_sec += 1;
                         ts.tv_nsec -= 1000000000L;
@@ -445,17 +474,6 @@ static MixVoice *find_voice_locked(uint32_t handle) {
     uint32_t slot = handle & 0xFFu;
     if (slot >= PS_AUDIO_MAX_VOICES) return NULL;
     return atomic_load_explicit(&g_voices[slot].handle, memory_order_relaxed) == handle ? &g_voices[slot] : NULL;
-}
-
-static void recalc_active_locked(void) {
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < PS_AUDIO_MAX_VOICES; ++i) {
-        if (atomic_load_explicit(&g_voices[i].handle, memory_order_relaxed) &&
-            !atomic_load_explicit(&g_voices[i].eof, memory_order_relaxed)) {
-            ++n;
-        }
-    }
-    atomic_store_explicit(&g_active_count, n, memory_order_relaxed);
 }
 
 static float clampf(float x, float lo, float hi) {
@@ -755,7 +773,8 @@ uint32_t ps_audio_play(Fsb5Bank *bank, uint32_t sample_index, const PsAudioPlayP
         atomic_store_explicit(&v->eof, 0, memory_order_relaxed);
         // Release-publish handle LAST so lock-free readers observe initialized eof == 0.
         atomic_store_explicit(&v->handle, handle, memory_order_release);
-        recalc_active_locked();
+        g_active_mask |= (1ULL << (uint32_t)slot);
+        atomic_store_explicit(&g_active_count, (uint32_t)__builtin_popcountll(g_active_mask), memory_order_relaxed);
         stream = NULL; // ownership transferred
     }
     mix_unlock();
@@ -803,7 +822,8 @@ void ps_audio_fade_out(uint32_t handle, uint32_t ms) {
         to_retire = v->stream;
         atomic_store_explicit(&v->handle, 0, memory_order_release);
         memset(v, 0, sizeof(*v));
-        recalc_active_locked();
+        g_active_mask &= ~(1ULL << (handle & 0xFFu));
+        atomic_store_explicit(&g_active_count, (uint32_t)__builtin_popcountll(g_active_mask), memory_order_relaxed);
     }
     mix_unlock();
 
@@ -826,6 +846,7 @@ void ps_audio_stop_all(void) {
         atomic_store_explicit(&g_voices[i].handle, 0, memory_order_release);
         memset(&g_voices[i], 0, sizeof(g_voices[i]));
     }
+    g_active_mask = 0;
     atomic_store_explicit(&g_active_count, 0, memory_order_relaxed);
     mix_unlock();
 
@@ -978,21 +999,23 @@ void ps_audio_mix(float *out_lr, uint32_t frames) {
     int finished_n = 0;
 
     mix_lock();
-    uint32_t active = 0;
     int any_mixed = 0;
     const float inv_frames = 1.0f / (float)frames;
 
-    for (uint32_t i = 0; i < PS_AUDIO_MAX_VOICES; ++i) {
+    uint64_t mask = g_active_mask;
+    while (mask) {
+        uint32_t i = (uint32_t)__builtin_ctzll(mask);
+        mask &= mask - 1ULL;
         MixVoice *v = &g_voices[i];
         if (!atomic_load_explicit(&v->handle, memory_order_relaxed) ||
             !v->stream ||
             atomic_load_explicit(&v->eof, memory_order_relaxed)) {
+            g_active_mask &= ~(1ULL << i);
             continue;
         }
 
         uint8_t cat = v->category < PS_AUDIO_CATS ? v->category : 0;
         if (voice_paused(v)) {
-            ++active;
             continue;
         }
 
@@ -1121,12 +1144,11 @@ void ps_audio_mix(float *out_lr, uint32_t frames) {
             // ps_audio_voice_is_finished(handle) still reports true.
             finished_streams[finished_n++] = v->stream;
             v->stream = NULL;
-        } else {
-            ++active;
+            g_active_mask &= ~(1ULL << i);
         }
     }
 
-    atomic_store_explicit(&g_active_count, active, memory_order_release);
+    atomic_store_explicit(&g_active_count, (uint32_t)__builtin_popcountll(g_active_mask), memory_order_release);
     mix_unlock();
 
     // In realtime mode, only flag retired (zero free/close on audio callback thread);

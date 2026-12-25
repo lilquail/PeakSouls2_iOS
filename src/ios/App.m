@@ -503,9 +503,11 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     [hudContainer addSubview:aspectToggle];
 
     [gamepad startPolling];
-    displayPulse = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayPulse:)];
-    displayPulse.preferredFrameRateRange = (CAFrameRateRange){60.0f, 60.0f, 60.0f};
-    [displayPulse addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    if (self.view.window.windowScene.screen.maximumFramesPerSecond > 60) {
+        displayPulse = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayPulse:)];
+        displayPulse.preferredFrameRateRange = (CAFrameRateRange){60.0f, 60.0f, 60.0f};
+        [displayPulse addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    }
     g_activeController = self;
     PSAOTSetKeyboardHandler(psShowKeyboardCallback);
     PSAudioOutStart();
@@ -986,6 +988,8 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     [installer pause];
 #ifdef PS_AOT
     [gamepad stopPolling];
+    [displayPulse invalidate];
+    displayPulse = nil;
     [self logGameEvent:"disconnect"];
 #endif
     [launching cancelLaunch];

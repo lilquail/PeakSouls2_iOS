@@ -41,6 +41,7 @@ typedef struct PSRecompThreadState {
     int        has_exit_jb;
     uint32_t   exit_code;
     void      *held_cs[32];
+    uint64_t   held_cs_va[32];
     uint32_t   held_cs_count;
     void      *wait_cond;
     int32_t    desired_prio;
@@ -93,6 +94,7 @@ const PSRecompSteamInfo *PSRecompSteam(void);
 void PSRecompLog(const char *fmt, ...);
 
 uint32_t PSRecompHostCpuCount(void);
+uint64_t PSRecompMonotonicNs(void);
 
 void PSRecompGetPerfStats(PSRecompPerfStats *out);
 

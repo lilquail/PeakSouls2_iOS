@@ -52,10 +52,19 @@ static PSHandleId obj_alloc(PSD3D11Runtime *rt, PSObjKind kind, PSHandleId paren
     return id;
 }
 
+static PSD3D11SwapChainState *sc_state(PSD3D11Runtime *rt, const PSD3D11Object *o) {
+    if (!o || o->kind != PS_OBJ_SWAPCHAIN ||
+        o->u.swapchain_idx == 0 || o->u.swapchain_idx > PS_D3D11_MAX_SWAPCHAINS)
+        return NULL;
+    return &rt->swapchain_pool[o->u.swapchain_idx - 1u];
+}
+
 static void recycle_object(PSD3D11Runtime *rt, PSHandleId id) {
     PSD3D11Object *o = &rt->objects[id];
     if (o->kind == PS_OBJ_BLEND_STATE && o->u.blend_idx > 0 && o->u.blend_idx <= PS_D3D11_MAX_BLEND_STATES) {
         rt->blend_used[o->u.blend_idx - 1u] = 0;
+    } else if (o->kind == PS_OBJ_SWAPCHAIN && o->u.swapchain_idx > 0 && o->u.swapchain_idx <= PS_D3D11_MAX_SWAPCHAINS) {
+        rt->swapchain_used[o->u.swapchain_idx - 1u] = 0;
     }
     o->kind = PS_OBJ_FREE;
     o->parent = 0;
@@ -98,6 +107,7 @@ static uint32_t default_dsv_format(uint32_t fmt) {
 void PSD3D11Init(PSD3D11Runtime *rt, const PSD3D11Backend *backend, uint32_t display_w, uint32_t display_h) {
     rt_zero(rt, sizeof(*rt));
     rt_zero(rt->blend_used, sizeof(rt->blend_used));
+    rt_zero(rt->swapchain_used, sizeof(rt->swapchain_used));
     rt->next_unused = 1;
     if (backend) rt->backend = *backend;
     rt->display_width  = display_w ? display_w : 1280u;
@@ -122,6 +132,7 @@ void PSD3D11Shutdown(PSD3D11Runtime *rt) {
         }
     }
     rt_zero(rt->blend_used, sizeof(rt->blend_used));
+    rt_zero(rt->swapchain_used, sizeof(rt->swapchain_used));
     rt->next_unused = 1;
     rt->free_head = 0;
     rt->device_id = 0;
@@ -149,9 +160,10 @@ uint32_t PSD3D11Release(PSD3D11Runtime *rt, PSHandleId id) {
         rt->imm_ctx_id = 0;
     } else if (kind == PS_OBJ_SWAPCHAIN) {
         PSHandleId bbs[PS_D3D11_MAX_BACKBUF];
-        uint32_t n = o->u.swapchain.desc.BufferCount;
+        PSD3D11SwapChainState *scs = sc_state(rt, o);
+        uint32_t n = scs ? scs->desc.BufferCount : 0u;
         if (n > PS_D3D11_MAX_BACKBUF) n = PS_D3D11_MAX_BACKBUF;
-        for (uint32_t i = 0; i < n; ++i) bbs[i] = o->u.swapchain.backbuffers[i];
+        for (uint32_t i = 0; i < n; ++i) bbs[i] = scs->backbuffers[i];
         recycle_object(rt, id);
         for (uint32_t i = 0; i < n; ++i) {
             if (bbs[i]) PSD3D11Release(rt, bbs[i]);
@@ -261,33 +273,33 @@ uint32_t PSDxgiGetDisplayModeList(PSD3D11Runtime *rt, PSHandleId output, uint32_
     return PS_S_OK;
 }
 
-static uint32_t create_swapchain_backbuffers(PSD3D11Runtime *rt, PSD3D11Object *sc_obj) {
-    uint32_t n = sc_obj->u.swapchain.desc.BufferCount;
+static uint32_t create_swapchain_backbuffers(PSD3D11Runtime *rt, PSHandleId dev_parent, PSD3D11SwapChainState *scs) {
+    uint32_t n = scs->desc.BufferCount;
     if (n == 0 || n > PS_D3D11_MAX_BACKBUF) return PS_E_INVALIDARG;
     PSD3D11Tex2DDesc td;
     rt_zero(&td, sizeof(td));
-    td.Width = sc_obj->u.swapchain.desc.Width ? sc_obj->u.swapchain.desc.Width : rt->display_width;
-    td.Height = sc_obj->u.swapchain.desc.Height ? sc_obj->u.swapchain.desc.Height : rt->display_height;
+    td.Width = scs->desc.Width ? scs->desc.Width : rt->display_width;
+    td.Height = scs->desc.Height ? scs->desc.Height : rt->display_height;
     td.MipLevels = 1;
     td.ArraySize = 1;
-    td.Format = sc_obj->u.swapchain.desc.Format ? sc_obj->u.swapchain.desc.Format : PS_FMT_R8G8B8A8_UNORM;
+    td.Format = scs->desc.Format ? scs->desc.Format : PS_FMT_R8G8B8A8_UNORM;
     td.SampleCount = 1;
     td.Usage = PS_D3D_USAGE_DEFAULT;
     td.BindFlags = PS_D3D_BIND_RTV | PS_D3D_BIND_SRV;
     for (uint32_t i = 0; i < n; ++i) {
         PSHandleId bb = 0;
-        uint32_t hr = PSD3D11CreateTexture2D(rt, sc_obj->parent, &td, NULL, &bb);
+        uint32_t hr = PSD3D11CreateTexture2D(rt, dev_parent, &td, NULL, &bb);
         if (hr != PS_S_OK) {
             for (uint32_t j = 0; j < i; ++j) {
-                PSD3D11Release(rt, sc_obj->u.swapchain.backbuffers[j]);
-                sc_obj->u.swapchain.backbuffers[j] = 0;
+                PSD3D11Release(rt, scs->backbuffers[j]);
+                scs->backbuffers[j] = 0;
             }
             return hr;
         }
         rt->objects[bb].is_backbuffer = 1;
-        sc_obj->u.swapchain.backbuffers[i] = bb;
+        scs->backbuffers[i] = bb;
     }
-    sc_obj->u.swapchain.current_bb = 0;
+    scs->current_bb = 0;
     return PS_S_OK;
 }
 
@@ -305,14 +317,23 @@ uint32_t PSDxgiCreateSwapChain(PSD3D11Runtime *rt, PSHandleId factory, PSHandleI
     uint32_t count = desc->BufferCount ? desc->BufferCount : 2u;
     if (count > PS_D3D11_MAX_BACKBUF) return PS_E_INVALIDARG;
 
+    uint16_t slot = 0;
+    for (uint16_t i = 0; i < PS_D3D11_MAX_SWAPCHAINS; ++i) {
+        if (!rt->swapchain_used[i]) { slot = (uint16_t)(i + 1u); break; }
+    }
+    if (!slot) return PS_E_OUTOFMEMORY;
+
     PSHandleId id = obj_alloc(rt, PS_OBJ_SWAPCHAIN, device);
     if (!id) return PS_E_OUTOFMEMORY;
-    PSD3D11Object *sc = &rt->objects[id];
-    sc->u.swapchain.desc = *desc;
-    sc->u.swapchain.desc.BufferCount = count;
-    sc->u.swapchain.fullscreen = desc->Windowed ? 0u : 1u;
+    rt->swapchain_used[slot - 1u] = 1;
+    PSD3D11SwapChainState *scs = &rt->swapchain_pool[slot - 1u];
+    rt_zero(scs, sizeof(*scs));
+    rt->objects[id].u.swapchain_idx = slot;
+    scs->desc = *desc;
+    scs->desc.BufferCount = count;
+    scs->fullscreen = desc->Windowed ? 0u : 1u;
 
-    uint32_t hr = create_swapchain_backbuffers(rt, sc);
+    uint32_t hr = create_swapchain_backbuffers(rt, device, scs);
     if (hr != PS_S_OK) {
         PSD3D11Release(rt, id);
         return hr;
@@ -323,12 +344,12 @@ uint32_t PSDxgiCreateSwapChain(PSD3D11Runtime *rt, PSHandleId factory, PSHandleI
 
 uint32_t PSDxgiSwapChainGetBuffer(PSD3D11Runtime *rt, PSHandleId sc_id, uint32_t index,
                                   const uint8_t iid[16], PSHandleId *out_tex) {
-    PSD3D11Object *sc = obj_ptr(rt, sc_id);
-    if (!sc || sc->kind != PS_OBJ_SWAPCHAIN || !iid || !out_tex) return PS_E_INVALIDARG;
+    PSD3D11SwapChainState *scs = sc_state(rt, obj_ptr(rt, sc_id));
+    if (!scs || !iid || !out_tex) return PS_E_INVALIDARG;
     *out_tex = 0;
     if (!rt_guid_eq(iid, PS_IID_ID3D11Texture2D)) return PS_E_NOINTERFACE;
-    if (index >= sc->u.swapchain.desc.BufferCount) return PS_DXGI_ERR_INVALID_CALL;
-    PSHandleId bb = sc->u.swapchain.backbuffers[index];
+    if (index >= scs->desc.BufferCount) return PS_DXGI_ERR_INVALID_CALL;
+    PSHandleId bb = scs->backbuffers[index];
     if (!bb) return PS_E_FAIL;
     PSD3D11AddRef(rt, bb);
     *out_tex = bb;
@@ -336,16 +357,16 @@ uint32_t PSDxgiSwapChainGetBuffer(PSD3D11Runtime *rt, PSHandleId sc_id, uint32_t
 }
 
 uint32_t PSDxgiSwapChainPresent(PSD3D11Runtime *rt, PSHandleId sc_id, uint32_t sync_interval, uint32_t flags) {
-    PSD3D11Object *sc = obj_ptr(rt, sc_id);
-    if (!sc || sc->kind != PS_OBJ_SWAPCHAIN) return PS_E_INVALIDARG;
+    PSD3D11SwapChainState *scs = sc_state(rt, obj_ptr(rt, sc_id));
+    if (!scs) return PS_E_INVALIDARG;
     // D3D11 DXGI_SWAP_EFFECT_DISCARD / SEQUENTIAL always renders to GetBuffer(0).
-    PSHandleId bb = sc->u.swapchain.backbuffers[0];
+    PSHandleId bb = scs->backbuffers[0];
     if (rt->backend.present) {
         if (!rt->backend.present(rt->backend.user, sc_id, bb, sync_interval, flags))
             return PS_E_FAIL;
     }
-    sc->u.swapchain.presents++;
-    sc->u.swapchain.current_bb = 0u;
+    scs->presents++;
+    scs->current_bb = 0u;
     rt->stats.presents++;
     return PS_S_OK;
 }
@@ -353,27 +374,36 @@ uint32_t PSDxgiSwapChainPresent(PSD3D11Runtime *rt, PSHandleId sc_id, uint32_t s
 uint32_t PSDxgiSwapChainResizeBuffers(PSD3D11Runtime *rt, PSHandleId sc_id, uint32_t buffer_count,
                                       uint32_t width, uint32_t height, uint32_t format, uint32_t flags) {
     PSD3D11Object *sc = obj_ptr(rt, sc_id);
-    if (!sc || sc->kind != PS_OBJ_SWAPCHAIN) return PS_E_INVALIDARG;
-    uint32_t old_n = sc->u.swapchain.desc.BufferCount;
+    PSD3D11SwapChainState *scs = sc_state(rt, sc);
+    if (!scs) return PS_E_INVALIDARG;
+    uint32_t old_n = scs->desc.BufferCount;
     // D3D11 requires all application references (including RTVs) to back buffers be released first!
     for (uint32_t i = 0; i < old_n; ++i) {
-        PSHandleId bb = sc->u.swapchain.backbuffers[i];
+        PSHandleId bb = scs->backbuffers[i];
         if (bb && rt->objects[bb].refs > 1) return PS_DXGI_ERR_INVALID_CALL;
     }
     for (uint32_t i = 0; i < old_n; ++i) {
-        if (sc->u.swapchain.backbuffers[i]) {
-            PSD3D11Release(rt, sc->u.swapchain.backbuffers[i]);
-            sc->u.swapchain.backbuffers[i] = 0;
+        if (scs->backbuffers[i]) {
+            PSD3D11Release(rt, scs->backbuffers[i]);
+            scs->backbuffers[i] = 0;
         }
     }
-    if (buffer_count) sc->u.swapchain.desc.BufferCount = buffer_count;
-    if (width)        sc->u.swapchain.desc.Width = width;
-    if (height)       sc->u.swapchain.desc.Height = height;
-    if (format)       sc->u.swapchain.desc.Format = format;
-    sc->u.swapchain.desc.Flags = flags;
-    uint32_t hr = create_swapchain_backbuffers(rt, sc);
+    if (buffer_count) scs->desc.BufferCount = buffer_count;
+    if (width)        scs->desc.Width = width;
+    if (height)       scs->desc.Height = height;
+    if (format)       scs->desc.Format = format;
+    scs->desc.Flags = flags;
+    uint32_t hr = create_swapchain_backbuffers(rt, sc->parent, scs);
     if (hr == PS_S_OK) rt->stats.resizes++;
     return hr;
+}
+
+const PSDxgiSwapChainDesc *PSD3D11GetSwapChainDesc(const PSD3D11Runtime *rt, PSHandleId id) {
+    const PSD3D11Object *o = PSD3D11GetObject(rt, id);
+    if (!o || o->kind != PS_OBJ_SWAPCHAIN ||
+        o->u.swapchain_idx == 0 || o->u.swapchain_idx > PS_D3D11_MAX_SWAPCHAINS)
+        return NULL;
+    return &rt->swapchain_pool[o->u.swapchain_idx - 1u].desc;
 }
 
 uint32_t PSDxgiDeviceGetAdapter(PSD3D11Runtime *rt, PSHandleId dxgi_dev, PSHandleId *out_adapter) {
@@ -862,7 +892,8 @@ uint32_t PSD3D11CheckFormatSupport(PSD3D11Runtime *rt, PSHandleId dev, uint32_t 
 }
 
 // ---- D3D11.0 DeviceContext ----
-static int valid_ctx(PSD3D11Runtime *rt, PSHandleId ctx) {
+static inline int valid_ctx(PSD3D11Runtime *rt, PSHandleId ctx) {
+    if (__builtin_expect(rt && ctx && ctx == rt->imm_ctx_id, 1)) return 1;
     PSD3D11Object *c = obj_ptr(rt, ctx);
     return c && c->kind == PS_OBJ_CONTEXT;
 }

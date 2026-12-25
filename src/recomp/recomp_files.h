@@ -176,7 +176,33 @@ static uint32_t read_archive(GuestHandle *gh, uint8_t *dst, size_t req, size_t *
         clearerr(gh->fp);
     }
 #else
-    error = read_at_offset(gh->fd, dst, req, gh->cursor, got);
+    // Satisfy small sequential/header reads (< 64 KiB) from a per-archive 64 KiB
+    // read-ahead buffer so BDT header/table probes avoid per-read pread() syscalls.
+    enum { PS_RA_SIZE = 65536 };
+    if (req < PS_RA_SIZE) {
+        if (gh->ra_buf && gh->cursor >= gh->ra_off &&
+            gh->cursor - gh->ra_off + req <= gh->ra_len) {
+            memcpy(dst, gh->ra_buf + (gh->cursor - gh->ra_off), req);
+            *got = req;
+        } else {
+            if (!gh->ra_buf) gh->ra_buf = (uint8_t *)malloc(PS_RA_SIZE);
+            if (gh->ra_buf) {
+                size_t want = (gh->size - gh->cursor) < PS_RA_SIZE
+                    ? (size_t)(gh->size - gh->cursor) : PS_RA_SIZE;
+                size_t filled = 0;
+                error = read_at_offset(gh->fd, gh->ra_buf, want, gh->cursor, &filled);
+                gh->ra_off = gh->cursor;
+                gh->ra_len = (uint32_t)filled;
+                size_t take = req < filled ? req : filled;
+                if (take) memcpy(dst, gh->ra_buf, take);
+                *got = take;
+            } else {
+                error = read_at_offset(gh->fd, dst, req, gh->cursor, got);
+            }
+        }
+    } else {
+        error = read_at_offset(gh->fd, dst, req, gh->cursor, got);
+    }
 #endif
     uint64_t offset = 0;
     unsigned length = archive_hint(gh, *got, &offset);
@@ -217,42 +243,62 @@ static void open_guest_file(CPU *c,const char *name) {
         *cur_last_error(c)=c->rax==~0ULL ? 4 : 0;
         return;
     }
+    const char *suffix = strrchr(path,'.');
+    int want_archive = kind==1 && !write && suffix && !strncasecmp(suffix,".bdt",5);
     FILE *fp=NULL;
+    int fd=-1;
     int existed=0;
-    if (disp!=1 && disp!=2) {
-        fp=fopen(path,write?"rb+":"rb");
-        existed=fp!=NULL;
+#ifndef _WIN32
+    if (want_archive && disp==3) {
+        fd = open(path, O_RDONLY);
+        if (fd < 0) { *cur_last_error(c)=guest_fs_error(); return; }
+        existed = 1;
+    } else
+#endif
+    {
+        if (disp!=1 && disp!=2) {
+            fp=fopen(path,write?"rb+":"rb");
+            existed=fp!=NULL;
+        }
+        if (disp==1 || (disp==4 && !fp && errno==ENOENT)) {
+            fp=fopen(path,"wb+x");
+        } else if (disp==2 || (disp==5 && fp)) {
+            if (fp) fclose(fp);
+            struct stat st;
+            existed=stat(path,&st)==0;
+            fp=fopen(path,"wb+");
+        }
+        if (!fp) { *cur_last_error(c)=disp==1 && errno==EEXIST?80:guest_fs_error(); return; }
+#ifndef _WIN32
+        fd = fileno(fp);
+#endif
     }
-    if (disp==1 || (disp==4 && !fp && errno==ENOENT)) {
-        fp=fopen(path,"wb+x");
-    } else if (disp==2 || (disp==5 && fp)) {
-        if (fp) fclose(fp);
-        struct stat st;
-        existed=stat(path,&st)==0;
-        fp=fopen(path,"wb+");
-    }
-    if (!fp) { *cur_last_error(c)=disp==1 && errno==EEXIST?80:guest_fs_error(); return; }
     uint64_t h=alloc_handle(H_FILE);
     GuestHandle *gh=get_handle(h);
-    if (!gh) { fclose(fp); *cur_last_error(c)=4; return; }
+    if (!gh) {
+        if (fp) fclose(fp);
+#ifndef _WIN32
+        else if (fd >= 0) close(fd);
+#endif
+        *cur_last_error(c)=4;
+        return;
+    }
     PSMutex *fl=(PSMutex *)calloc(1,sizeof(PSMutex));
     if (fl) ps_mutex_init(fl);
     gh->writable=write;
     gh->overlapped=(arg6(c) & 0x40000000u)!=0; // FILE_FLAG_OVERLAPPED
     gh->fp=fp;
-#ifdef _WIN32
-    gh->fd=-1;
-#else
-    gh->fd=fileno(fp);
-#endif
+    gh->fd=fd;
     gh->file_lock=fl;
     snprintf(gh->path,sizeof gh->path,"%s",path);
-    const char *suffix = strrchr(path,'.');
-    gh->archive = kind==1 && !write && fl && suffix && !strncasecmp(suffix,".bdt",5);
+    gh->archive = want_archive && fl != NULL;
 #ifndef _WIN32
     if (gh->fd < 0) gh->archive = 0;
     if (kind==1 && have_attr && S_ISREG(attr.st_mode) && attr.st_size>=0) {
         gh->size = (uint64_t)attr.st_size;
+    } else if (!fp && fd >= 0) {
+        struct stat st;
+        gh->size = (fstat(fd, &st) == 0 && st.st_size >= 0) ? (uint64_t)st.st_size : 0;
     } else
 #endif
     {

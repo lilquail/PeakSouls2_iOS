@@ -8,14 +8,6 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#else
-#include <pthread.h>
-#endif
 
 #define STB_VORBIS_NO_STDIO
 #define STB_VORBIS_MAX_CHANNELS 2
@@ -41,44 +33,7 @@
 #pragma GCC diagnostic pop
 #endif
 
-// ---- OggS page serializer (standard Ogg CRC32 poly 0x04C11DB7, MSB-first) ----
-
-static uint32_t g_ogg_crc_table[256];
-
-static void ogg_crc_build(void) {
-    for (uint32_t i = 0; i < 256; ++i) {
-        uint32_t r = i << 24;
-        for (int b = 0; b < 8; ++b) {
-            r = (r & 0x80000000u) ? ((r << 1) ^ 0x04C11DB7u) : (r << 1);
-        }
-        g_ogg_crc_table[i] = r;
-    }
-}
-
-#ifdef _WIN32
-static INIT_ONCE g_ogg_crc_once = INIT_ONCE_STATIC_INIT;
-static BOOL CALLBACK ogg_crc_win_cb(PINIT_ONCE o, PVOID p, PVOID *ctx) {
-    (void)o; (void)p; (void)ctx;
-    ogg_crc_build();
-    return TRUE;
-}
-static void ogg_crc_init(void) {
-    InitOnceExecuteOnce(&g_ogg_crc_once, ogg_crc_win_cb, NULL, NULL);
-}
-#else
-static pthread_once_t g_ogg_crc_once = PTHREAD_ONCE_INIT;
-static void ogg_crc_init(void) {
-    pthread_once(&g_ogg_crc_once, ogg_crc_build);
-}
-#endif
-
-static uint32_t ogg_crc32(const uint8_t *data, size_t len) {
-    uint32_t crc = 0;
-    for (size_t i = 0; i < len; ++i) {
-        crc = (crc << 8) ^ g_ogg_crc_table[((crc >> 24) ^ data[i]) & 0xFFu];
-    }
-    return crc;
-}
+// ---- OggS page serializer (stb_vorbis pushdata does not verify Ogg page CRCs) ----
 
 static void wr_u32_le(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v & 0xFFu);
@@ -126,9 +81,6 @@ static size_t ogg_write_page(uint8_t *dst, size_t dst_cap, uint8_t flags, uint64
     uint8_t *body = dst + 27 + nseg;
     if (len0) memcpy(body, pkt0, len0);
     if (pkt1 && len1) memcpy(body + len0, pkt1, len1);
-
-    uint32_t crc = ogg_crc32(dst, total);
-    wr_u32_le(dst + 22, crc);
     return total;
 }
 
@@ -181,7 +133,7 @@ enum {
     PS_DEC_PCM_CAP = 2304,     // >= max Vorbis block (2048) and MP3 frame (1152)
     PS_DEC_VORB_PKT_MAX = 16384,
     PS_DEC_MP3_BUF_CAP = 8192,
-    PS_DEC_IO_BUF = 4096,
+    PS_DEC_IO_BUF = 16384,
 };
 
 struct PsAudioDecoder {
@@ -218,7 +170,6 @@ struct PsAudioDecoder {
 };
 
 static int vorbis_init_decoder(PsAudioDecoder *dec) {
-    ogg_crc_init();
     uint32_t setup_size = 0;
     const uint8_t *setup = ps_vorbis_find_codebook(dec->info.vorbis_crc32, &setup_size);
     if (!setup || setup_size == 0 || setup_size > 32768u) return 0;
@@ -358,8 +309,8 @@ static int dec_refill_mp3(PsAudioDecoder *dec) {
             size_t want = PS_DEC_MP3_BUF_CAP - dec->mp3_len;
             uint64_t rem = dec->info.data_size - dec->byte_pos;
             if (want > rem) want = (size_t)rem;
-            size_t got = fsb5_read_bytes(dec->bank, dec->info.data_offset + dec->byte_pos,
-                                         dec->mp3_buf + dec->mp3_len, want);
+            size_t got = dec_read_buffered(dec, dec->byte_pos,
+                                           dec->mp3_buf + dec->mp3_len, want);
             dec->byte_pos += got;
             dec->mp3_len += got;
         }
@@ -423,7 +374,7 @@ static int dec_refill_pcm(PsAudioDecoder *dec) {
 
     uint8_t raw[512 * 8];
     size_t want = (size_t)frames * bpf;
-    size_t got = fsb5_read_bytes(dec->bank, dec->info.data_offset + dec->byte_pos, raw, want);
+    size_t got = dec_read_buffered(dec, dec->byte_pos, raw, want);
     frames = (uint32_t)(got / bpf);
     if (frames == 0) {
         dec->eof = 1;
@@ -458,7 +409,7 @@ static int dec_refill_imaadpcm(PsAudioDecoder *dec) {
         return 0;
     }
     uint8_t blk[72];
-    if (fsb5_read_bytes(dec->bank, dec->info.data_offset + dec->byte_pos, blk, block_bytes) != block_bytes) {
+    if (dec_read_buffered(dec, dec->byte_pos, blk, block_bytes) != block_bytes) {
         dec->eof = 1;
         return 0;
     }

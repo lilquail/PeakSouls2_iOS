@@ -119,6 +119,8 @@ template<typename T> inline T rint(T x) { return x; }
 template<typename T> inline T trunc(T x) { return x; }
 template<typename T> inline T sin(T x) { return x; }
 template<typename T> inline T cos(T x) { return x; }
+template<typename T> inline T sincos(T x, T &c) { c = x; return x; }
+template<typename T> inline T fma(T a, T b, T c) { return a * b + c; }
 template<typename T> inline T dfdx(T x) { return x; }
 template<typename T> inline T dfdy(T x) { return x; }
 template<typename T> inline T mulhi(T a, T b) { return a; }
@@ -408,7 +410,9 @@ class DxbcMslTests(unittest.TestCase):
         self.assertIn("texturecube<float> t1", msl)
         self.assertIn("texture3d<float> t2", msl)
         self.assertIn("sample_compare", msl)
-        self.assertIn("is_null_texture(t4)", msl)
+        self.assertIn("is_null_texture(t4) ? 0.0f :", msl)
+        self.assertIn("sincos(", msl)
+        self.assertIn("fma(", msl)
         self.assertNotIn("is_null_texture(t1)", msl)
         self.assertNotIn("is_null_texture(t2)", msl)
         self.assertIn("discard_fragment()", msl)
@@ -443,6 +447,29 @@ class DxbcMslTests(unittest.TestCase):
         self.assertNotIn("[[user(locn1)]]", msl)
         self.assertIn("[[user(locn2)]]", msl)
         self.typecheck_msl_batch([("dead_ps", msl)], "dead_ps")
+
+    def test_interpolation_qualifiers_and_math_ops(self):
+        source = self.tmp / "interp.hlsl"
+        source.write_text("""
+        struct PSIn {
+            nointerpolation float4 flatCol : COLOR0;
+            noperspective float2 screenUv : TEXCOORD0;
+            float2 perspUv : TEXCOORD1;
+        };
+        float4 main(PSIn inp) : SV_Target0 {
+            float s, c;
+            sincos(inp.perspUv.x, s, c);
+            return float4(inp.flatCol.rgb * s + inp.screenUv.x, s + c);
+        }
+        """, encoding="ascii")
+        blob, = self.compile_hlsl_batch([(source, "ps_5_0", "main")])
+        msl, info = self.translate(blob, "psMain")
+        self.assertEqual(info.stage, 0)
+        self.assertIn("[[user(locn0)]] [[flat]]", msl)
+        self.assertIn("[[user(locn1)]] [[center_no_perspective]]", msl)
+        self.assertIn("sincos(", msl)
+        self.assertIn("fma(", msl)
+        self.typecheck_msl_batch([("interp", msl)], "interp")
 
     def test_error_and_overflow_handling(self):
         err = ctypes.create_string_buffer(256)

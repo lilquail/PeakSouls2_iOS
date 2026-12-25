@@ -33,6 +33,9 @@ typedef struct MockSlot {
 
 typedef struct MockBackend {
     MockSlot slots[PS_D3D11_MAX_OBJECTS];
+    PSBufferPool upload_pool;
+    float staging[3][1025];
+    const float *pending_ramp[3];
     uint32_t draws;
     uint32_t clears;
     uint32_t presents;
@@ -117,9 +120,18 @@ static void mk_destroy(void *u, PSHandleId id, PSObjKind kind) {
 
 static int mk_update(void *u, PSHandleId res_id, uint32_t subres, const PSD3D11Box *box,
                      const void *data, uint32_t rp, uint32_t dp) {
-    (void)subres; (void)rp; (void)dp;
+    (void)dp;
     MockBackend *m = (MockBackend *)u;
     MockSlot *s = &m->slots[res_id];
+    if (s->alive && s->kind == PS_OBJ_TEX1D) {
+        assert(!box && s->format == PS_FMT_R32_FLOAT && s->width == 1025 && s->array_size == 3);
+        assert(subres < s->array_size && !m->pending_ramp[subres] && rp == sizeof m->staging[0]);
+        unsigned slot = PSBufferTake(&m->upload_pool, rp);
+        assert(slot && slot <= 3);
+        memcpy(m->staging[slot - 1], data, rp);
+        m->pending_ramp[subres] = m->staging[slot - 1];
+        return 1;
+    }
     if (!s->alive || !s->data) return 0;
     uint32_t off = box ? box->left : 0;
     uint32_t len = box ? (box->right - box->left) : s->size;
@@ -201,7 +213,8 @@ static void check_passes(void) {
     clears.colors[clears.count++] = (PSMetalClear){11, {1,0,0,1}};
     PSMetalQueueDepth(&clears, 12, PS_D3D_CLEAR_DEPTH, 0.75f, 0);
     PSMetalQueueDepth(&clears, 12, PS_D3D_CLEAR_STENCIL, 0, 7);
-    assert(clears.flags == 3 && clears.depth == 0.75f && clears.stencil == 7);
+    const PSMetalDepthClear *dc12 = PSMetalClearDepth(&clears, 12);
+    assert(clears.depthCount == 1 && dc12 && dc12->flags == 3 && dc12->depth == 0.75f && dc12->stencil == 7);
     assert(PSMetalCanFold(&clears, &next));
     assert(!PSMetalClearColor(&clears,10) && PSMetalClearColor(&clears,11)[0] == 1);
     next.dsv = 0;
@@ -215,22 +228,31 @@ static void check_passes(void) {
     next = PSMetalDrawTargets(&state);
     assert(!PSMetalSameTargets(&first,&next) && PSMetalCanFold(&clears,&next));
 
-    // Partial clear extraction & in-place color clear replacement
+    // Partial clear extraction, in-place color replacement, and multi-DSV folding
     PSMetalClears multi = {0};
     float c1[4] = {0.1f, 0.2f, 0.3f, 1.0f}, c2[4] = {0.4f, 0.5f, 0.6f, 1.0f}, c3[4] = {0.7f, 0.8f, 0.9f, 1.0f};
     assert(PSMetalQueueColor(&multi, 10, c1));
     assert(PSMetalQueueColor(&multi, 11, c2));
     assert(PSMetalQueueColor(&multi, 10, c3)); // overwrites 10 in place
     assert(multi.count == 2 && PSMetalClearColor(&multi, 10)[0] == 0.7f);
-    PSMetalQueueDepth(&multi, 12, PS_D3D_CLEAR_DEPTH, 0.5f, 0);
+    assert(PSMetalQueueDepth(&multi, 12, PS_D3D_CLEAR_DEPTH, 0.5f, 0));
+    assert(PSMetalQueueDepth(&multi, 13, PS_D3D_CLEAR_DEPTH, 1.0f, 0));
+    assert(PSMetalQueueDepth(&multi, 14, PS_D3D_CLEAR_DEPTH, 0.25f, 0));
+    assert(multi.depthCount == 3);
     PSMetalTargets only10 = {.rtv = {10}, .dsv = 12};
     PSMetalClears taken;
     assert(PSMetalExtractClears(&multi, &only10, &taken) == 2);
-    assert(taken.count == 1 && taken.colors[0].view == 10 && taken.dsv == 12);
-    assert(multi.count == 1 && multi.colors[0].view == 11 && multi.dsv == 0);
-    PSMetalTargets only11 = {.rtv = {11}};
-    assert(PSMetalExtractClears(&multi, &only11, &taken) == 1);
-    assert(taken.count == 1 && taken.colors[0].view == 11 && multi.count == 0);
+    assert(taken.count == 1 && taken.colors[0].view == 10 && taken.depthCount == 1 && taken.depths[0].dsv == 12);
+    assert(multi.count == 1 && multi.colors[0].view == 11 && multi.depthCount == 2);
+    PSMetalTargets only11 = {.rtv = {11}, .dsv = 13};
+    assert(PSMetalExtractClears(&multi, &only11, &taken) == 2);
+    assert(taken.count == 1 && taken.colors[0].view == 11 && taken.depthCount == 1 && taken.depths[0].dsv == 13);
+    assert(multi.count == 0 && multi.depthCount == 1 && multi.depths[0].dsv == 14);
+    PSMetalTargets only14 = {.dsv = 14};
+    assert(PSMetalExtractClears(&multi, &only14, &taken) == 1);
+    assert(taken.depthCount == 1 && taken.depths[0].dsv == 14 && !PSMetalHasPendingClears(&multi));
+    // Compact handle table invariant (swapchain stored out-of-line)
+    assert(sizeof(PSD3D11Object) <= 80);
 
     // PSO hash distinguishes MRT formats and secondary vertex strides
     PSPsoKey k1 = {.vs = 1, .ps = 2, .layout = 3, .blend = 4, .strides = {32, 16}, .rtv_fmt = {70, 115}, .dsv_fmt = 260};
@@ -410,6 +432,24 @@ int main(int argc, char **argv) {
     PSHandleId gamma_tex = 0, gamma_srv = 0;
     assert(PSD3D11CreateTexture1D(&rt, dev, &t1d, NULL, &gamma_tex) == PS_S_OK);
     assert(PSD3D11CreateSRV(&rt, dev, gamma_tex, NULL, &gamma_srv) == PS_S_OK);
+
+    // Reuse one CPU array for all three uploads, then read the queued copies together.
+    float ramp[1025];
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        for (unsigned c = 0; c < 3; ++c) assert(PSBufferReturn(&mb.upload_pool, sizeof ramp));
+        for (unsigned c = 0; c < 3; ++c) {
+            for (unsigned i = 0; i < 1025; ++i) ramp[i] = (float)i / (1024u << (pass + c));
+            assert(PSD3D11CtxUpdateSubresource(&rt, ctx, gamma_tex, c, NULL, ramp, sizeof ramp, 0) == PS_S_OK);
+        }
+        memset(ramp, 0, sizeof ramp);
+        assert(!PSBufferTake(&mb.upload_pool, sizeof ramp));
+        for (unsigned c = 0; c < 3; ++c) {
+            assert(mb.pending_ramp[c]);
+            for (unsigned i = 0; i < 1025; ++i)
+                assert(mb.pending_ramp[c][i] == (float)i / (1024u << (pass + c)));
+            mb.pending_ramp[c] = NULL;
+        }
+    }
 
     // 5. CSV rows 4, 26, 27: three 1280x720 RGBA8 SRV+RTV targets
     PSD3D11Tex2DDesc rt_desc = { 1280, 720, 1, 1, PS_FMT_R8G8B8A8_UNORM, 1, 0,

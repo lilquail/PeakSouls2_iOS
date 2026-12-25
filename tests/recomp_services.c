@@ -1331,6 +1331,22 @@ int main(void) {
     assert(other_state.held_cs_count == 0);
     c.rcx=PTR(guest_cs); K(DeleteCriticalSection);
 
+    // Nested LIFO and out-of-order LeaveCriticalSection fast-path + monotonic clock
+    uint8_t cs_a[40]={0}, cs_b[40]={0};
+    c.rcx=PTR(cs_a); K(InitializeCriticalSection);
+    c.rcx=PTR(cs_b); K(InitializeCriticalSection);
+    c.rcx=PTR(cs_a); K(EnterCriticalSection);
+    c.rcx=PTR(cs_b); K(EnterCriticalSection);
+    assert(state.held_cs_count == 2 && state.held_cs_va[0] == PTR(cs_a) && state.held_cs_va[1] == PTR(cs_b));
+    c.rcx=PTR(cs_a); K(LeaveCriticalSection); // out-of-order unlock
+    assert(state.held_cs_count == 1 && state.held_cs_va[0] == PTR(cs_b));
+    c.rcx=PTR(cs_b); K(LeaveCriticalSection); // LIFO unlock
+    assert(state.held_cs_count == 0);
+    c.rcx=PTR(cs_a); K(DeleteCriticalSection);
+    c.rcx=PTR(cs_b); K(DeleteCriticalSection);
+    uint64_t t0 = PSRecompMonotonicNs(), t1 = PSRecompMonotonicNs();
+    assert(t0 > 0 && t1 >= t0);
+
     // Heap realloc preserves contents, zero-fills tail, and keeps list intact
     uint64_t hr = heap_alloc_impl(32, 1);
     assert(hr && heap_size_impl(hr) == 32);

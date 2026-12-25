@@ -6,6 +6,7 @@
 #else
 #include <pthread.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 #include "recomp_rt.h"
@@ -469,6 +470,10 @@ void call_ind_tail(CPU *c) {
             __attribute__((musttail)) return fn(c);
         }
     }
+    if (target >= 0x600000000000ULL) {
+        call_ind_slow(c, target);
+        return;
+    }
     gfn fn = find_guest_func(target);
     if (fn) {
         __attribute__((musttail)) return fn(c);
@@ -524,8 +529,11 @@ static void aot_fatal(CPU *c, const char *msg) {
 
 void call_ind_slow(CPU *c, uint64_t target) {
     if (resumes_native_caller(c, target)) return;
-    if (target >= PS_RECOMP_HOSTFN_BASE) {
-        if (target < PS_RECOMP_HOSTFN_BASE + 16ULL * (uint64_t)g_host_fn_count) {
+    // Fast-path synthetic host function & D3D11 COM thunk ranges before probing
+    // guest function tables or the 96 KiB Arxan trampoline cache (avoids 2x LDAR).
+    if (__builtin_expect(target >= 0x600000000000ULL, 1)) {
+        if (target >= PS_RECOMP_HOSTFN_BASE &&
+            target < PS_RECOMP_HOSTFN_BASE + 16ULL * (uint64_t)g_host_fn_count) {
             uint64_t idx = (target - PS_RECOMP_HOSTFN_BASE) / 16ULL;
             g_host_fns[idx].fn(c);
             c->rsp += 8;
@@ -731,11 +739,60 @@ static double round_mode(double v, int rc) {
 double fpu_round(CPU *c, double v) { return round_mode(v, (c->fcw >> 10) & 3); }
 double sse_round(CPU *c, double v) { return round_mode(v, (c->mxcsr >> 13) & 3); }
 
+uint64_t PSRecompMonotonicNs(void) {
+#ifdef _WIN32
+    static LARGE_INTEGER freq;
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    uint64_t f = (uint64_t)freq.QuadPart;
+    uint64_t t = (uint64_t)now.QuadPart;
+    return (t / f) * 1000000000ULL + ((t % f) * 1000000000ULL) / f;
+#elif defined(__APPLE__)
+    typedef struct { uint32_t numer, denom; } PSMachTimebase;
+    extern uint64_t mach_continuous_time(void);
+    extern int mach_timebase_info(PSMachTimebase *info);
+    static uint32_t numer = 0, denom = 0;
+    if (__builtin_expect(!denom, 0)) {
+        PSMachTimebase tb = {0, 0};
+        if (mach_timebase_info(&tb) == 0 && tb.denom) {
+            numer = tb.numer;
+            denom = tb.denom;
+        } else {
+            numer = 125u;
+            denom = 3u;
+        }
+    }
+    uint64_t t = mach_continuous_time();
+    if (__builtin_expect(numer == 125u && denom == 3u, 1)) {
+        // Apple Silicon 24 MHz clock: native 64-bit UMULH (~4 cycles, zero __udivti3).
+        return (t / 3ULL) * 125ULL + ((t % 3ULL) * 125ULL) / 3ULL;
+    }
+    if (numer == denom) return t;
+    return (t / denom) * numer + ((t % denom) * numer) / denom;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
+}
+
 // ---------------- 128-bit div/mod helpers (for MSVC CRT & freestanding iOS) ----------------
 
 static unsigned __int128 udivmod128(unsigned __int128 n, unsigned __int128 d, unsigned __int128 *rem) {
+    if (d == 0) { if (rem) *rem = 0; return 0; }
+    if (d > n) { if (rem) *rem = n; return 0; }
+    uint64_t nhi = (uint64_t)(n >> 64);
+    uint64_t dhi = (uint64_t)(d >> 64);
+    if (nhi == 0 && dhi == 0) {
+        uint64_t n64 = (uint64_t)n, d64 = (uint64_t)d;
+        uint64_t q64 = n64 / d64;
+        if (rem) *rem = n64 - q64 * d64;
+        return q64;
+    }
+    int top = nhi ? (127 - __builtin_clzll(nhi)) : (63 - __builtin_clzll((uint64_t)n));
     unsigned __int128 q = 0, r = 0;
-    for (int i = 127; i >= 0; i--) {
+    for (int i = top; i >= 0; i--) {
         r = (r << 1) | ((n >> i) & 1u);
         if (r >= d) {
             r -= d;
@@ -1017,6 +1074,7 @@ void PSRecompInit(const char *game_dir, const PSRecompSteamInfo *steam) {
     } else {
         g_has_steam = 0;
     }
+    (void)PSRecompMonotonicNs();
     init_fast_table();
     PSRecompWin32Init();
 }
