@@ -3,7 +3,7 @@
 #import "Platform.h"
 #include "d3d11_runtime.h"
 
-#define PS_MOTION_VIEWS PSMotionOff, PSMotionCoverage, PSMotionObjects, PSMotionMetalFX, PSMotionRelative, PSMotionViewCount
+#define PS_MOTION_VIEWS PSMotionOff, PSMotionCoverage, PSMotionObjects, PSMotionMetalFX, PSMotionRelative
 typedef enum { PS_MOTION_VIEWS } PSMotionView;
 enum { PSMotionHasCamera = 1u, PSMotionHasObjects = 2u };
 
@@ -15,7 +15,8 @@ enum { PSMotionHasCamera = 1u, PSMotionHasObjects = 2u };
 - (BOOL)supportsBC;
 - (uint32_t)cachedPipelineCount;
 - (BOOL)attachOutput:(CAMetalLayer *)output;
-- (BOOL)hasMotionViews;
+- (void)requestWidth:(uint32_t)width height:(uint32_t)height completion:(void (^)(BOOL applied))completion;
+- (BOOL)hasMotionViewsForWidth:(uint32_t)width height:(uint32_t)height;
 - (void)setMotionView:(PSMotionView)mode;
 - (unsigned)motionSources;
 - (NSString *)failure;

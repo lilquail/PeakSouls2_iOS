@@ -325,7 +325,7 @@ unsigned ps_archive_hint(GuestHandle *gh, size_t got, uint64_t *offset);
 
 // Input & Windowing (recomp_input.c)
 void ps_recomp_input_init(void);
-void ps_recomp_center_cursor(void);
+void ps_recomp_init_window(void);
 
 // Steamworks (recomp_steam.c)
 void ps_recomp_steam_init(void);

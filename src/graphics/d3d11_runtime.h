@@ -441,6 +441,8 @@ typedef struct PSD3D11Backend {
     int  (*get_query_data)(void *u, PSHandleId id, uint32_t query_type, uint32_t flags, uint64_t *out_value);
     void (*draw)(void *u, const PSD3D11PipelineState *state, const PSD3D11DrawArgs *args);
     int  (*present)(void *u, PSHandleId sc_id, PSHandleId backbuf_id, uint32_t sync_interval, uint32_t flags);
+    // Called after the guest's window procedure finishes rebuilding its targets.
+    void (*display_changed)(void *u, int applied);
     void (*flush)(void *u);
 } PSD3D11Backend;
 
@@ -538,6 +540,7 @@ typedef struct PSD3D11Runtime {
     uint32_t             display_width;
     uint32_t             display_height;
     uint32_t             fixed_display; // one host-selected mode for the borderless guest
+    uint32_t             display_request; // atomic WM_SIZE lParam, consumed by the window thread
     uint32_t             feature_level;
     uint32_t             creation_flags;
     PSHandleId           device_id;
@@ -546,6 +549,14 @@ typedef struct PSD3D11Runtime {
     char                 msl_scratch[PS_D3D11_MSL_SCRATCH_BYTES];
     char                 last_error[256];
 } PSD3D11Runtime;
+
+static inline int PSD3D11RequestDisplaySize(PSD3D11Runtime *rt, uint32_t width, uint32_t height) {
+    if (!rt || !rt->fixed_display || width < 800 || height < 450 ||
+        width > UINT16_MAX || height > UINT16_MAX) return 0;
+    uint32_t empty = 0;
+    return __atomic_compare_exchange_n(&rt->display_request, &empty, width | (height << 16),
+                                       0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
 
 // ---- Initialization & Lifecycle ----
 void PSD3D11Init(PSD3D11Runtime *rt, const PSD3D11Backend *backend, uint32_t display_w, uint32_t display_h);

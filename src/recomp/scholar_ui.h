@@ -13,7 +13,9 @@ enum {
 };
 
 static inline int PSUIWide(uint32_t w, uint32_t h) {
-    return h && w * 9u > h * 16u + 9u;
+    // Fit/Fill first rounds one native axis, then a custom percentage
+    // rounds both axes. Bound all three half-pixel errors in 9w - 16h.
+    return h && w * 9u > h * 16u + (16u + 9u + 16u) / 2u;
 }
 
 typedef struct {

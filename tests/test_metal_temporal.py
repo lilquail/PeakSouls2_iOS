@@ -271,8 +271,8 @@ int main(void) {
     //    non-3D menu gap rearms reset.
     PSMetalTemporalState st;
     memset(&st, 0, sizeof st);
-    st.enabled = 1u; st.activeW = 1311; st.activeH = 603; st.outputW = 2622; st.outputH = 1206;
-    st.resetPending = 1u;
+    PSMetalTemporalConfigure(&st, 1311, 603, 2622, 1206, 1, 1, 3);
+    assert(st.enabled && !st.scalerReady);
     PSMetalTemporalBeginWorldFrame(&st, &prev);
     assert(st.resetPending == 1u);
     st.resolvedThisFrame = 1u;
@@ -294,6 +294,19 @@ int main(void) {
     assert(st.resetPending == 1u);
     PSMetalTemporalBeginWorldFrame(&st, &teleport);
     assert(st.resetPending == 1u);
+
+    // Switch through native and back to a custom scale. Neither the old
+    // history nor a motion view from a prior frame can survive a resize.
+    unsigned worlds = st.stats.worldFrames;
+    st.scalerReady = st.resolvedThisFrame = 1;
+    PSMetalTemporalConfigure(&st, 2622, 1206, 2622, 1206, 1, 1, 3);
+    assert(!st.enabled && !st.scalerReady && !st.resolvedThisFrame && !st.prevCam.valid);
+    assert(!st.jitterX && !st.jitterY && !st.mipBias && st.stats.worldFrames == worlds);
+    PSMetalTemporalConfigure(&st, 1495, 687, 2622, 1206, 1, 1, 3);
+    assert(st.enabled && st.activeW == 1495 && st.activeH == 687 && st.outputW == 2622);
+    assert(st.resetPending && !st.prevHadWorld && !st.currHasWorld);
+    PSMetalTemporalConfigure(&st, 1495, 687, 1495, 687, 0, 1, 3);
+    assert(!st.enabled && st.outputW == 1495 && st.outputH == 687);
 
     puts("OK");
     return 0;

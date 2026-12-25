@@ -76,13 +76,14 @@ static NSString *mib(unsigned long long bytes) {
 #ifdef PS_AOT
     UIView *gameSurface;
     PSGameView *gameView;
-    PSRenderSize renderSize;
+    PSRenderSize nativeSize, renderSize;
     PSRenderSize outputSize;
     UIView *hudContainer;
     UIButton *stopGame;
     UIButton *padToggle;
     UIButton *aspectToggle;
-    UIButton *motionToggle;
+    UIButton *displayToggle;
+    PSGameDisplayMenu *displayMenu;
     UILabel *motionLegend;
     PSMotionView motionView;
     PSGamepadOverlay *gamepad;
@@ -326,6 +327,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
 #ifdef PS_AOT
     if (!gameSurface) return;
     gameSurface.frame=rect;
+    displayMenu.frame=rect;
     BOOL landscape = rect.size.width > rect.size.height;
     double width, height;
     if (renderSize.mode == PS_WIDE) {
@@ -354,10 +356,8 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     // Wide is a distinct game resolution, so an in-session crop toggle
     // only makes sense for the two 16:9 presentation modes.
     aspectToggle.hidden = !landscape || renderSize.mode == PS_WIDE;
-    double buttons = aspectToggle.hidden ? 2 : 3;
+    double buttons = aspectToggle.hidden ? 3 : 4;
     double hudW = buttons * btnW + (buttons - 1) * gap + 2.0 * padX;
-    double mvWidth = 62.0;
-    if (motionToggle) hudW += gap + mvWidth;
     double hudH = btnH + 8.0;
     double hudY = safe.top + (landscape ? 8.0 : 6.0);
     hudContainer.frame = PSBox((rect.size.width - hudW) * 0.5, hudY, hudW, hudH);
@@ -365,8 +365,8 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     stopGame.frame     = PSBox(padX, 4.0, btnW, btnH);
     padToggle.frame    = PSBox(padX + btnW + gap, 4.0, btnW, btnH);
     aspectToggle.frame = PSBox(padX + 2.0 * (btnW + gap), 4.0, btnW, btnH);
-    if (motionToggle) {
-        motionToggle.frame = PSBox(hudW - padX - mvWidth, 4.0, mvWidth, btnH);
+    displayToggle.frame = PSBox(hudW - padX - btnW, 4.0, btnW, btnH);
+    if (motionLegend) {
         double labelW = __builtin_fmin(400.0, rect.size.width - safe.left - safe.right - 12.0);
         motionLegend.frame = PSBox((rect.size.width - labelW) * 0.5, hudY + hudH + 4.0, labelW, 24.0);
     }
@@ -410,7 +410,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
                                           : @"arrow.up.left.and.arrow.down.right";
     aspectToggle.configuration = PSOverlayButtonConfig(nil, aspSym, bg,
                                                        PSPrefAspectFill() ? PSInk(PS_COLOR_GOLD) : PSInk(PS_COLOR_BRIGHT));
-    if (motionToggle) motionToggle.configuration = PSOverlayButtonConfig(@"MV", nil, bg,
+    displayToggle.configuration = PSOverlayButtonConfig(nil, @"gearshape.fill", bg,
         PSInk(motionView == PSMotionOff ? PS_COLOR_BRIGHT : PS_COLOR_GOLD));
 }
 - (void)updateMotionLegend:(PSGameFolder *)attempt {
@@ -430,10 +430,58 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     if (![motionLegend.text isEqualToString:label]) motionLegend.text = label;
     [self performSelector:@selector(updateMotionLegend:) withObject:attempt afterDelay:0.25];
 }
-- (void)cycleMotionView {
-    if (!launching || !motionToggle) return;
+- (void)openGameDisplay {
+    if (!launching || !gameSurface || displayMenu || self.presentedViewController) return;
     PSHapticImpact(PSImpactLight);
-    motionView = (PSMotionView)((motionView + 1u) % PSMotionViewCount);
+    displayMenu = [[PSGameDisplayMenu alloc] initWithRenderer:launching->renderer native:nativeSize
+        current:renderSize motion:motionView target:self apply:@selector(applyGameDisplay) cancel:@selector(closeGameDisplay)];
+    displayMenu.frame = gameSurface.bounds;
+    hudContainer.hidden = 1;
+    motionLegend.hidden = 1;
+    [gamepad setMenuOpen:1];
+    [gameSurface addSubview:displayMenu];
+}
+- (void)closeGameDisplay {
+    [displayMenu removeFromSuperview];
+    displayMenu = nil;
+    hudContainer.hidden = 0;
+    motionLegend.hidden = motionView == PSMotionOff;
+    [gamepad setMenuOpen:0];
+}
+- (void)applyGameDisplay {
+    if (!displayMenu || !launching) return;
+    PSRenderSize next = displayMenu.renderSize;
+    PSMotionView mode = displayMenu.motionView;
+    unsigned preset = displayMenu.preset, percent = displayMenu.percent;
+    [self closeGameDisplay];
+    __weak PSController *owner = self;
+    __weak PSGameFolder *attempt = launching;
+    void (^finish)(BOOL) = ^(BOOL applied) {
+        PSController *controller = owner;
+        if (!controller || !controller->gameSurface || controller->launching != attempt) return;
+        controller->displayToggle.enabled = 1;
+        if (!applied) {
+            PSAOTLogLine("display", "resize rejected");
+            [controller installNotice:@"Scholar could not change resolution. The previous scale is still selected."];
+            return;
+        }
+        PSSaveRenderScale(preset, percent);
+        controller->renderSize = next;
+        controller->outputSize = PSPrefTemporalUpscale() ? controller->nativeSize : next;
+        PSAOTLogLine("display", PSRenderSizeLabel(next, controller->outputSize).UTF8String);
+        [controller selectMotionView:mode];
+        [controller layoutPages];
+        [controller->launcher updateDisplayChoice];
+    };
+    if (PSSameRenderSize(next, renderSize)) {
+        finish(1);
+    } else {
+        displayToggle.enabled = 0;
+        [launching->renderer requestWidth:next.width height:next.height completion:finish];
+    }
+}
+- (void)selectMotionView:(PSMotionView)mode {
+    motionView = mode;
     [launching->renderer setMotionView:motionView];
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(updateMotionLegend:) object:launching];
     motionLegend.hidden = motionView == PSMotionOff;
@@ -510,10 +558,10 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     gameView = [[PSGameView alloc] initWithFrame:self.view.bounds];
     if (!gameView) return;
     gameView.opaque=1;
-    renderSize = PSSelectedRenderSize(self.view);
-    outputSize = PSSelectedOutputSize(self.view);
-    BOOL temporal = PSPrefTemporalUpscale() &&
-                    (outputSize.width > renderSize.width || outputSize.height > renderSize.height);
+    nativeSize = PSSelectedNativeSize(self.view);
+    renderSize = PSChooseRenderSize(nativeSize, PSPrefRenderScale(), PSPrefCustomPercent());
+    BOOL temporal = PSPrefTemporalUpscale();
+    outputSize = temporal ? nativeSize : renderSize;
     attempt->renderer=[[PSMetalD3D11 alloc] initWithDevice:displayDevice
                                                      width:renderSize.width height:renderSize.height
                                                outputWidth:outputSize.width outputHeight:outputSize.height
@@ -539,11 +587,12 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     [hudContainer addSubview:stopGame];
     [hudContainer addSubview:padToggle];
     [hudContainer addSubview:aspectToggle];
+    displayToggle = PSMakeOverlayButton(nil, @"gearshape.fill", hudBg, PSInk(PS_COLOR_BRIGHT),
+                                        self, @selector(openGameDisplay));
+    displayToggle.accessibilityLabel = @"Display settings";
+    [hudContainer addSubview:displayToggle];
     motionView = PSMotionOff;
-    if ([attempt->renderer hasMotionViews]) {
-        motionToggle = PSMakeOverlayButton(@"MV", nil, hudBg, PSInk(PS_COLOR_BRIGHT),
-                                           self, @selector(cycleMotionView));
-        [hudContainer addSubview:motionToggle];
+    if (temporal) {
         motionLegend = [UILabel new];
         motionLegend.userInteractionEnabled = 0;
         motionLegend.textAlignment = NSTextAlignmentCenter;
@@ -854,7 +903,8 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
         gameView=nil;
         hudContainer=nil;
         [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(updateMotionLegend:) object:launching];
-        motionToggle=nil;
+        displayMenu=nil;
+        displayToggle=nil;
         motionLegend=nil;
         stopGame=nil;
         padToggle=nil;

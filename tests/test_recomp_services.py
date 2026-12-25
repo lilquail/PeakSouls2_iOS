@@ -24,6 +24,13 @@ class RecompServices(unittest.TestCase):
                 env = dict(os.environ, PEAKSOULS_TEST_RESOLUTION=dims)
                 env.pop("PEAKSOULS_AUDIO", None)
                 env.pop("PEAKSOULS_TEST_PRESS", None)
+                env.pop("PEAKSOULS_TEST_RESIZE", None)
+                # Exercise the live menu path at 75%, Native, Custom (57%),
+                # then 50% in the same Wide session.
+                changes = [(1967, 905), (2622, 1206), (1495, 687), (width, height)] if width == 1311 else []
+                if changes:
+                    env["PEAKSOULS_TEST_RESIZE"] = ",".join(
+                        f"{15 + i * 10}:{w}x{h}" for i, (w, h) in enumerate(changes))
                 result = subprocess.run([exe, "--game", game, "--frames", "65"],
                                         env=env, cwd=folder, stdout=subprocess.PIPE,
                                         stderr=subprocess.STDOUT, text=True, errors="replace",
@@ -32,6 +39,14 @@ class RecompServices(unittest.TestCase):
                 # The engine pads scene targets to four pixels but presents
                 # exact dimensions. This distinguishes rendering from scaling.
                 self.assertIn(f"target {(width+3)&~3}x{(height+3)&~3} format 44 bind 72", result.stdout)
+                remaining = result.stdout
+                for w, h in changes:
+                    target = f"target {(w+3)&~3}x{(h+3)&~3} format 44 bind 72"
+                    frame = f"client {w}x{h} backbuffer {w}x{h} viewport {w}x{h}"
+                    self.assertIn(target, remaining)
+                    remaining = remaining.split(target, 1)[1]
+                    self.assertIn(frame, remaining)
+                    remaining = remaining.split(frame, 1)[1]
 
     @unittest.skipUnless(os.environ.get("PEAKSOULS_TEST_GAME"), "Set PEAKSOULS_TEST_GAME to a matching Game directory")
     def test_new_game_return(self):

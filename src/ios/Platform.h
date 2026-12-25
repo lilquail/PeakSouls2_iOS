@@ -367,6 +367,13 @@ extern void CGContextSetShouldAntialias(CGContextRef,_Bool);
 @property(nonatomic, getter=isHighlighted) BOOL highlighted;
 @property(nonatomic, getter=isSelected) BOOL selected;
 @end
+@interface UISlider : UIControl
+@property float minimumValue;
+@property float maximumValue;
+@property float value;
+@property(strong) UIColor *minimumTrackTintColor;
+@property(strong) UIColor *maximumTrackTintColor;
+@end
 @interface UIButtonConfiguration : NSObject
 + (instancetype)filledButtonConfiguration;
 @property(copy) NSString *title;

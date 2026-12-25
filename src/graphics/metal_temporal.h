@@ -430,6 +430,19 @@ typedef struct PSMetalTemporalState {
     PSMetalTemporalStats stats;
 } PSMetalTemporalState;
 
+// A resize invalidates every previous projection, even if the padded input
+// extent didn't change. Keep session counters and the shader cache intact.
+static inline void PSMetalTemporalConfigure(PSMetalTemporalState *st, uint32_t w, uint32_t h,
+                                           uint32_t outW, uint32_t outH, int available,
+                                           float minScale, float maxScale) {
+    *st = (PSMetalTemporalState){
+        .frameIndex = st->frameIndex, .stats = st->stats,
+        .activeW = w, .activeH = h, .outputW = outW, .outputH = outH,
+        .enabled = available && PSMetalTemporalConfigValid(w, h, w, h, outW, outH, minScale, maxScale),
+        .resetPending = 1u
+    };
+}
+
 static inline void PSMetalTemporalResetHistory(PSMetalTemporalState *st) {
     if (!st) return;
     st->resetPending = 1u;

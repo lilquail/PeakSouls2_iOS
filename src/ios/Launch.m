@@ -158,13 +158,16 @@ PSHomeStep PSCurrentHomeStep(PSSteamLogin *login, PSGameFolder *folder, BOOL rea
 
 - (void)updateDisplayChoice {
     if (!ready || loading) return;
-    NSString *scale[] = {@"720P", @"50%", @"2/3", @"75%", @"NATIVE"};
-    unsigned viewport = PSPrefLandscapeGame() ? PSPrefViewport() : PS_FIT;
+    PSRenderSize native = PSSelectedNativeSize(self);
+    unsigned viewport = native.mode;
     NSString *aspect = viewport == PS_WIDE ? @"WIDE" : viewport == PS_FILL ? @"FILL" : @"16:9";
     unsigned preset = PSPrefRenderScale();
-    BOOL mfx = PSPrefTemporalUpscale() && preset != PS_NATIVE;
-    NSString *text = mfx ? [NSString stringWithFormat:@"%@ · %@ · MFX", aspect, scale[preset]]
-                         : [NSString stringWithFormat:@"%@ · %@", aspect, scale[preset]];
+    unsigned percent = PSRenderPercent(native, PSPrefCustomPercent());
+    NSString *scale[] = {@"720P", @"50%", @"2/3", @"75%", @"NATIVE",
+                         [NSString stringWithFormat:@"%u%%", percent]};
+    PSRenderSize render = PSChooseRenderSize(native, preset, percent);
+    BOOL mfx = PSPrefTemporalUpscale() && (native.width > render.width || native.height > render.height);
+    NSString *text = [NSString stringWithFormat:@"%@ · %@%@", aspect, scale[preset], mfx ? @" · MFX" : @""];
     PSSetTrackedText(metric, text, PSFontTitle(10.5), PS_COLOR_GOLD_HI, 1.3);
 }
 

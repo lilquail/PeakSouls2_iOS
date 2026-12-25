@@ -2058,6 +2058,6 @@ void PSRecompWin32Init(void) {
     ps_recomp_input_init();
     ps_recomp_steam_init();
     ps_recomp_d3d_init();
-    if (g_d3d_rt_ptr) ps_recomp_center_cursor();
+    if (g_d3d_rt_ptr) ps_recomp_init_window();
     PSRecompUnknownCall = ps_recomp_d3d_unknown_call;
 }

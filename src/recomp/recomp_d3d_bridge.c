@@ -377,6 +377,7 @@ static int hl_present(void *u, PSHandleId sc, PSHandleId bb, uint32_t sync, uint
     static uint16_t prev_buttons;
     static PSRecompGamepadState test_pad;
     static unsigned prev_w, prev_h;
+    static const char *resizes;
     const PSD3D11Tex2DDesc *back = &g_d3d_rt_ptr->objects[bb].u.tex2d;
     if (prev_w != back->Width || prev_h != back->Height || frame == 60) {
         prev_w = back->Width;
@@ -387,6 +388,7 @@ static int hl_present(void *u, PSHandleId sc, PSHandleId bb, uint32_t sync, uint
                     prev_w, prev_h, vp->Width, vp->Height, vp->TopLeftX, vp->TopLeftY);
     }
     if (frame == 1) {
+        resizes = getenv("PEAKSOULS_TEST_RESIZE");
         const char *limit = getenv("PEAKSOULS_TEST_FRAMES");
         if (limit) test_frames = (unsigned)strtoul(limit, NULL, 10);
         const char *press = getenv("PEAKSOULS_TEST_PRESS");
@@ -427,6 +429,18 @@ static int hl_present(void *u, PSHandleId sc, PSHandleId bb, uint32_t sync, uint
                 test_pad.connected = 1;
                 PSRecompSetGamepad(&test_pad);
             }
+        }
+    }
+    if (resizes && *resizes) {
+        unsigned when, w, h;
+        if (sscanf(resizes, "%u:%ux%u", &when, &w, &h) != 3 || when < frame) {
+            PSRecompLog("[headless] expected PEAKSOULS_TEST_RESIZE=frame:WIDTHxHEIGHT[,...]\n");
+            exit(2);
+        }
+        if (when == frame) {
+            if (!PSD3D11RequestDisplaySize(g_d3d_rt_ptr, w, h)) exit(2);
+            resizes = strchr(resizes, ',');
+            if (resizes) ++resizes;
         }
     }
     if (press_count > 0) {

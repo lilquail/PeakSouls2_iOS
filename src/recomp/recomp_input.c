@@ -5,18 +5,29 @@
 
 static const uint64_t MAIN_HWND = 0x00010001ULL;
 static const uint64_t DESKTOP_HWND = 0x00010000ULL;
+static uint64_t g_window_proc;
+static uint32_t g_window_tid;
+static _Atomic uint32_t g_client_extent;
 // Store both coordinates in one word so input and render threads agree.
 static uint64_t g_cursor_pos;
-void ps_recomp_center_cursor(void) {
-    g_cursor_pos = ((uint64_t)(g_d3d_rt_ptr->display_height / 2) << 32) | (g_d3d_rt_ptr->display_width / 2);
+static void set_window_extent(uint32_t w, uint32_t h) {
+    atomic_store_explicit(&g_client_extent, w | (h << 16), memory_order_relaxed);
+    __atomic_store_n(&g_cursor_pos, ((uint64_t)(h / 2) << 32) | (w / 2), __ATOMIC_RELAXED);
+}
+void ps_recomp_init_window(void) {
+    g_window_proc = 0;
+    g_window_tid = 0;
+    set_window_extent(g_d3d_rt_ptr->display_width, g_d3d_rt_ptr->display_height);
 }
 
 void I_user32_dll_RegisterClassExW(CPU *c) {
     uint64_t wndproc = c->rcx ? rd64(c->rcx + 8) : 0;
+    g_window_proc = wndproc;
     PSRecompLog("[recomp/user32] RegisterClassExW(wndproc=0x%llx)\n", (unsigned long long)wndproc);
     c->rax = 0xc001;
 }
 void I_user32_dll_CreateWindowExW(CPU *c) {
+    g_window_tid = cur_tid(c);
     char title[256] = {0};
     if (c->r8) w16_to_utf8(c->r8, title, sizeof title);
     PSRecompLog("[recomp/user32] CreateWindowExW(title=\"%s\", w=%d, h=%d) -> HWND 0x%llx\n",
@@ -30,7 +41,8 @@ void I_user32_dll_SetWindowPos(CPU *c) { (void)c; c->rax = 1; }
 void I_user32_dll_GetWindowRect(CPU *c) {
     if (c->rdx) {
         wr32(c->rdx, 0); wr32(c->rdx+4, 0);
-        wr32(c->rdx+8, g_d3d_rt_ptr->display_width); wr32(c->rdx+12, g_d3d_rt_ptr->display_height);
+        uint32_t size = atomic_load_explicit(&g_client_extent, memory_order_relaxed);
+        wr32(c->rdx+8, size & 0xffffu); wr32(c->rdx+12, size >> 16);
     }
     c->rax = 1;
 }
@@ -60,8 +72,9 @@ int PSRecompInstallDisplay(void) {
 }
 void I_user32_dll_GetSystemMetrics(CPU *c) {
     int idx = (int)c->rcx;
-    if (idx == 0 || idx == 16 || idx == 78) c->rax = g_d3d_rt_ptr->display_width;
-    else if (idx == 1 || idx == 17 || idx == 79) c->rax = g_d3d_rt_ptr->display_height;
+    uint32_t size = atomic_load_explicit(&g_client_extent, memory_order_relaxed);
+    if (idx == 0 || idx == 16 || idx == 78) c->rax = size & 0xffffu;
+    else if (idx == 1 || idx == 17 || idx == 79) c->rax = size >> 16;
     else c->rax = 0;
 }
 void I_user32_dll_LoadCursorW(CPU *c) { (void)c; c->rax = 0x1001; }
@@ -74,6 +87,37 @@ void I_user32_dll_GetDesktopWindow(CPU *c) { c->rax = DESKTOP_HWND; }
 void I_user32_dll_GetActiveWindow(CPU *c) { (void)c; c->rax = MAIN_HWND; }
 void I_user32_dll_IsIconic(CPU *c) { (void)c; c->rax = 0; }
 void I_user32_dll_IsZoomed(CPU *c) { (void)c; c->rax = 0; }
+
+// WM_SIZE reads GetClientRect, presents the old frame, then releases and
+// rebuilds the swapchain, depth, HDR and post-process targets. Never enter
+// the window procedure with the D3D lock held or from the UIKit thread.
+static void resize_window(CPU *c, PSD3D11Runtime *rt, uint32_t size) {
+    uint32_t w = size & 0xffffu, h = size >> 16;
+    int applied = rt->display_width == w && rt->display_height == h;
+    if (!applied && g_window_proc) {
+        set_window_extent(w, h);
+        const uint64_t args[] = { MAIN_HWND, 5 /* WM_SIZE */, 0 /* SIZE_RESTORED */, size };
+        CPU callback = *c;
+        PSRecompGuestCall(&callback, g_window_proc, 4, args);
+    }
+    ps_fast_lock(&g_d3d_lock);
+    for (unsigned i = 0; !applied && i < PS_D3D11_MAX_SWAPCHAINS; ++i) {
+        if (!rt->swapchain_used[i] || rt->swapchain_pool[i].desc.OutputWindow != MAIN_HWND) continue;
+        PSHandleId bb = rt->swapchain_pool[i].backbuffers[0];
+        if (!bb) continue;
+        const PSD3D11Tex2DDesc *desc = &rt->objects[bb].u.tex2d;
+        applied = desc->Width == w && desc->Height == h;
+    }
+    if (applied) {
+        rt->display_width = w;
+        rt->display_height = h;
+    } else {
+        set_window_extent(rt->display_width, rt->display_height);
+    }
+    if (rt->backend.display_changed) rt->backend.display_changed(rt->backend.user, applied);
+    ps_fast_unlock(&g_d3d_lock);
+}
+
 // Scholar pumps messages once per game loop. Discovery and gameplay may
 // both call XInputGetState in that loop, in either order.
 static _Atomic uint32_t g_input_frame;
@@ -86,6 +130,11 @@ void I_user32_dll_PeekMessageW(CPU *c) {
         return;
     }
 #endif
+    PSD3D11Runtime *rt = g_d3d_rt_ptr;
+    if (rt && __atomic_load_n(&rt->display_request, __ATOMIC_RELAXED) && g_window_tid == cur_tid(c)) {
+        uint32_t size = __atomic_exchange_n(&rt->display_request, 0, __ATOMIC_ACQUIRE);
+        if (size) resize_window(c, rt, size);
+    }
     static int peek_log = 0;
     if (peek_log < 5) {
         peek_log++;
@@ -129,7 +178,8 @@ void I_user32_dll_GetCursorPos(CPU *c) {
 }
 void I_user32_dll_SetCursorPos(CPU *c) {
     int32_t x = (int32_t)c->rcx, y = (int32_t)c->rdx;
-    int32_t w = (int32_t)g_d3d_rt_ptr->display_width, h = (int32_t)g_d3d_rt_ptr->display_height;
+    uint32_t size = atomic_load_explicit(&g_client_extent, memory_order_relaxed);
+    int32_t w = size & 0xffffu, h = size >> 16;
     x = x < 0 ? 0 : x >= w ? w-1 : x;
     y = y < 0 ? 0 : y >= h ? h-1 : y;
     __atomic_store_n(&g_cursor_pos, ((uint64_t)y << 32) | (uint32_t)x, __ATOMIC_RELAXED);

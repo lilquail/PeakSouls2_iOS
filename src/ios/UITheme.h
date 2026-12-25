@@ -179,18 +179,24 @@ static inline unsigned PSPrefRenderScale(void) {
     return i >= 0 && i < PS_SCALE_COUNT ? (unsigned)i : PS_720P;
 }
 static inline BOOL PSPrefTemporalUpscale(void) { return PSPrefBool(@"PSPrefTemporalUpscale", 0); }
-static inline PSRenderSize PSSelectedRenderSize(UIView *view) {
+static inline unsigned PSPrefCustomPercent(void) {
+    NSInteger value = [[NSUserDefaults standardUserDefaults] integerForKey:@"PSPrefCustomPercent"];
+    return value > 0 && value <= 100 ? (unsigned)value : 50u;
+}
+static inline void PSSaveRenderScale(unsigned preset, unsigned percent) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if (preset == PS_CUSTOM) [ud setInteger:percent forKey:@"PSPrefCustomPercent"];
+    [ud setInteger:preset forKey:@"PSPrefRenderScale"];
+}
+static inline PSRenderSize PSSelectedNativeSize(UIView *view) {
     // The launcher can still be portrait when a landscape game starts.
     CGSize px = view.window.windowScene.screen.nativeBounds.size;
-    return PSChooseRenderSize((unsigned)px.width, (unsigned)px.height, PSPrefLandscapeGame(),
-                              PSPrefViewport(), PSPrefRenderScale());
+    return PSNativeRenderSize((unsigned)px.width, (unsigned)px.height, PSPrefLandscapeGame(), PSPrefViewport());
 }
-static inline PSRenderSize PSSelectedOutputSize(UIView *view) {
-    PSRenderSize render = PSSelectedRenderSize(view);
-    if (!PSPrefTemporalUpscale()) return render;
-    CGSize px = view.window.windowScene.screen.nativeBounds.size;
-    return PSChooseRenderSize((unsigned)px.width, (unsigned)px.height, PSPrefLandscapeGame(),
-                              render.mode, PS_NATIVE);
+static inline NSString *PSRenderSizeLabel(PSRenderSize render, PSRenderSize output) {
+    if (output.width > render.width || output.height > render.height)
+        return [NSString stringWithFormat:@"%u×%u → %u×%u", render.width, render.height, output.width, output.height];
+    return [NSString stringWithFormat:@"%u × %u", render.width, render.height];
 }
 static inline BOOL PSPrefAutoHidePad(void)   { return PSPrefBool(@"PSPrefAutoHidePad", 1); }
 static inline BOOL PSPrefHaptics(void)       { return PSPrefBool(@"PSPrefHaptics", 1); }

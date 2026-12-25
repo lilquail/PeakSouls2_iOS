@@ -352,6 +352,7 @@ typedef struct {
     PSMetalCameraReproj _motionParams;
     id<MTLTexture> _moviePlanes[3];
     CAMetalLayer *_output;
+    void (^_resizeCompletion)(BOOL applied);
     uint32_t _outputWidth, _outputHeight;
     BOOL _temporalRequested, _temporalSupported, _nativePass;
     float _temporalMinScale, _temporalMaxScale;
@@ -1358,7 +1359,8 @@ static void loadPrewarmedShaders(PSMetalD3D11 *self) {
         job->options = self->_compileOpts;
         job->entry = entry;
         job->info = rec.info;
-        job->captureMotion = self->_temporal.enabled;
+        // A session launched at Native can switch to upscaling during play.
+        job->captureMotion = self->_temporalRequested && self->_temporalSupported;
         job->ready = [NSCondition new];
         self->_shaderKeys[empty] = (PSShaderKey){rec.h1, rec.h2, rec.stage};
         self->_shaderJobs[empty] = job;
@@ -1412,7 +1414,7 @@ static int bkCreateShader(void *u, PSHandleId hid, PSObjKind kind, const void *d
         job->options = self->_compileOpts;
         job->entry = entry;
         job->info = *info;
-        job->captureMotion = self->_temporal.enabled;
+        job->captureMotion = self->_temporalRequested && self->_temporalSupported;
         job->ready = [NSCondition new];
         if (empty < PS_SHADER_SLOTS) {
             self->_shaderKeys[empty] = (PSShaderKey){h1, h2, stage};
@@ -2738,7 +2740,8 @@ static void bkDraw(void *u, const PSD3D11PipelineState *st, const PSD3D11DrawArg
     BOOL samplesWorld = 0;
     __unsafe_unretained id<MTLTexture> overrideSrv0 = nil;
     __unsafe_unretained PSMetalD3D11Slot *color = nil;
-    if (self->_temporalRequested && rtv0Slot && rtv0Slot->pixelFormat == MTLPixelFormatRGBA8Unorm) {
+    if (self->_temporalRequested && (self->_outputWidth > activeW || self->_outputHeight > activeH) &&
+        rtv0Slot && rtv0Slot->pixelFormat == MTLPixelFormatRGBA8Unorm) {
         PSHandleId dst = rtv0Slot->parentRes;
         color = slotOf(self, dst);
         if (dst == self->_gammaTarget) self->_gammaTarget = 0;
@@ -3349,6 +3352,49 @@ static void serializeArchivesNow(PSMetalD3D11 *s) {
     os_unfair_lock_unlock(&s->_archiveLock);
 }
 
+static void releaseTemporalTargets(PSMetalD3D11 *self) {
+    self->_objectMotion = nil;
+    self->_temporalScaler = nil;
+    self->_temporalDepthTex = nil;
+    self->_temporalMotionTex = nil;
+    self->_temporalOutHdrTex = nil;
+    self->_sceneDepthTex = nil;
+    self->_objectsWritten = 0;
+    __atomic_store_n(&self->_motionSources, 0, __ATOMIC_RELAXED);
+}
+
+// UIKit owns the pending completion, while the guest owns all GPU state.
+- (void)requestWidth:(uint32_t)width height:(uint32_t)height completion:(void (^)(BOOL))completion {
+    if (_resizeCompletion || !PSD3D11RequestDisplaySize(&_rt, width, height)) {
+        completion(0);
+        return;
+    }
+    _resizeCompletion = completion;
+}
+- (void)didResize:(NSNumber *)result {
+    void (^completion)(BOOL) = _resizeCompletion;
+    _resizeCompletion = nil;
+    if (completion) completion(result.longLongValue != 0);
+}
+static void bkDisplayChanged(void *u, int applied) {
+    PSMetalD3D11 *self = (__bridge PSMetalD3D11 *)u;
+    @autoreleasepool {
+        if (applied) {
+            releaseTemporalTargets(self);
+            uint32_t w = self->_rt.display_width, h = self->_rt.display_height;
+            if (!self->_temporalRequested) {
+                self->_outputWidth = w;
+                self->_outputHeight = h;
+            }
+            PSMetalTemporalConfigure(&self->_temporal, w, h, self->_outputWidth, self->_outputHeight,
+                                     self->_temporalMotionCS != nil, self->_temporalMinScale, self->_temporalMaxScale);
+            if (!self->_temporal.enabled) [self setMotionView:PSMotionOff];
+        }
+        [self performSelectorOnMainThread:@selector(didResize:) withObject:[NSNumber numberWithBool:applied]
+                            waitUntilDone:0];
+    }
+}
+
 - (instancetype)initWithDevice:(id<MTLDevice>)device width:(uint32_t)width height:(uint32_t)height
                    outputWidth:(uint32_t)outputWidth outputHeight:(uint32_t)outputHeight
                       temporal:(BOOL)temporal {
@@ -3357,20 +3403,14 @@ static void serializeArchivesNow(PSMetalD3D11 *s) {
     _device = device;
     _outputWidth = outputWidth ? outputWidth : width;
     _outputHeight = outputHeight ? outputHeight : height;
-    _temporalRequested = temporal && (_outputWidth > width || _outputHeight > height);
+    _temporalRequested = temporal;
     _temporalSupported = [MTLFXTemporalScalerDescriptor supportsDevice:device];
     if (_temporalSupported) {
         _temporalMinScale = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:device];
         _temporalMaxScale = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:device];
     }
-    _temporal.activeW = width;
-    _temporal.activeH = height;
-    _temporal.outputW = _outputWidth;
-    _temporal.outputH = _outputHeight;
-    _temporal.enabled = _temporalRequested && _temporalSupported &&
-        PSMetalTemporalConfigValid(width, height, width, height, _outputWidth, _outputHeight,
-                                   _temporalMinScale, _temporalMaxScale);
-    _temporal.resetPending = 1u;
+    PSMetalTemporalConfigure(&_temporal, width, height, _outputWidth, _outputHeight,
+                             _temporalRequested && _temporalSupported, _temporalMinScale, _temporalMaxScale);
 #ifdef PS_AOT
     PSAOTBindTemporalState(&_temporal);
 #endif
@@ -3494,6 +3534,7 @@ static void serializeArchivesNow(PSMetalD3D11 *s) {
     bk.draw                = bkDraw;
     bk.flush               = bkFlush;
     bk.present             = bkPresent;
+    bk.display_changed     = bkDisplayChanged;
     PSD3D11Init(&_rt, &bk, width, height);
     _rt.fixed_display = 1;
     return self;
@@ -3501,7 +3542,11 @@ static void serializeArchivesNow(PSMetalD3D11 *s) {
 
 - (PSD3D11Runtime *)runtime { return &_rt; }
 - (BOOL)supportsBC { return _supportsBC; }
-- (BOOL)hasMotionViews { return _temporal.enabled && _motionScreen != nil; }
+- (BOOL)hasMotionViewsForWidth:(uint32_t)width height:(uint32_t)height {
+    return _temporalRequested && _motionScreen &&
+        PSMetalTemporalConfigValid(width, height, width, height, _outputWidth, _outputHeight,
+                                   _temporalMinScale, _temporalMaxScale);
+}
 - (void)setMotionView:(PSMotionView)mode {
     __atomic_store_n(&_motionView, mode, __ATOMIC_RELAXED);
 }
@@ -3657,14 +3702,9 @@ static void stopSubmissionAndCompiler(PSMetalD3D11 *self, BOOL cancelArchives) {
         _movieScreen = nil;
         _temporalMotionCS = nil;
         _motionScreen = nil;
-        _objectMotion = nil;
-        _temporalScaler = nil;
-        _temporalDepthTex = nil;
-        _temporalMotionTex = nil;
-        _temporalOutHdrTex = nil;
+        releaseTemporalTargets(self);
         _scaleColor = nil;
         _gammaSource = nil;
-        _sceneDepthTex = nil;
         _gammaLutTex = nil;
 #ifdef PS_AOT
         PSAOTBindTemporalState(NULL);
@@ -3736,7 +3776,9 @@ static void stopSubmissionAndCompiler(PSMetalD3D11 *self, BOOL cancelArchives) {
     if (_temporalRequested || _temporal.stats.velomapDraws || _temporal.stats.worldFrames) {
         const PSMetalTemporalStats *ts = &_temporal.stats;
         NSString *status = !_temporalRequested ? @"off"
+            : _rt.display_width == _outputWidth && _rt.display_height == _outputHeight ? @"native"
             : !_temporalSupported ? @"unsupported"
+            : !_temporal.enabled ? @"unavailable"
             : _temporal.scalerReady ? @"active" : @"waiting";
         [report appendFormat:
             @"MetalFX Temporal • %@ (%ux%u -> %ux%u, scale %.2f-%.2f), world %u, resolved %u, composited %u, resets %u (cuts %u), "
@@ -3948,7 +3990,7 @@ static void stopSubmissionAndCompiler(PSMetalD3D11 *self, BOOL cancelArchives) {
             return half4(half3(color),1);
         }
     );
-    if (_temporal.enabled) {
+    if (_temporalRequested && _temporalSupported) {
         id<MTLLibrary> motionLib=[_device newLibraryWithSource:motionSrc options:nil error:&error];
         id<MTLFunction> motionFn=[motionLib newFunctionWithName:@"temporalMotionCS"];
         if (motionFn) _temporalMotionCS=[_device newComputePipelineStateWithFunction:motionFn error:&error];

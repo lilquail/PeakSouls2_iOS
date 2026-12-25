@@ -59,7 +59,7 @@ Keep three sizes separate.
 
 1. **Guest window and active viewport.** Keep guest window metrics, cursor and DXGI dimensions at the selected render size. Read the actual world viewport, scissor and UV range. Use its active width and height for jitter and motion.
 2. **Input textures.** Match descriptor `inputWidth` and `inputHeight` to the bound textures. If the valid region begins at the top left and excludes padding, enable `inputContentPropertiesEnabled`, specify the supported scale interval needed, and set `inputContentWidth` and `inputContentHeight` to the active extent. Remap an offset region before scaling. Check the last row and column for padding leaks.
-3. **Output and drawable.** Use [`PSChooseRenderSize`](../src/ios/render_size.h) with `PS_NATIVE` for the selected layout. On the example phone, Fit is 2144 × 1206, Fill is 2622 × 1475 before cropping, and Wide is 2622 × 1206. Account for the in-session Fit/Fill toggle and portrait layout. Reconfigure if the required output extent changes.
+3. **Output and drawable.** Use [`PSNativeRenderSize`](../src/graphics/render_size.h) for the selected layout. On the example phone, Fit is 2144 × 1206, Fill is 2622 × 1475 before cropping, and Wide is 2622 × 1206. Account for the in-session Fit/Fill toggle and portrait layout. Reconfigure if the required output extent changes.
 
 ## Camera projection and history
 

@@ -550,6 +550,13 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
     if (_active) [self publishState];
 }
 
+- (void)setMenuOpen:(BOOL)open {
+    // Keep XInput connected but neutral while the display menu owns input.
+    self.hidden = open;
+    if (open) [self resetTouchInputs];
+    else [self publishState];
+}
+
 - (void)refreshVisibility {
     BOOL shouldShow = _userVisible && !(_hwConnected && PSPrefAutoHidePad() && !_manualOverride);
     if (_touchLayer.hidden == !shouldShow) return;
@@ -711,6 +718,10 @@ static void layoutDiamond(UIButton *top, UIButton *bot, UIButton *left, UIButton
 - (void)publishState {
 #ifdef PS_AOT
     if (!_active) return;
+    if (self.hidden) {
+        PSAOTSetGamepad(1, 0, 0, 0, 0, 0, 0, 0);
+        return;
+    }
     uint16_t buttons = _touchButtons;
     uint8_t lt = _touchLT, rt = _touchRT;
     float flx = [_leftStick axisX], fly = [_leftStick axisY];

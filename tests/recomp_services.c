@@ -10,7 +10,7 @@
 #include "../src/graphics/frame_timing.h"
 #include "../src/graphics/metal_cache.h"
 #include "../src/graphics/metal_pass.h"
-#include "../src/ios/render_size.h"
+#include "../src/graphics/render_size.h"
 #include <assert.h>
 
 // Synthetic branch targets let us test dispatch without a mapped game image.
@@ -400,12 +400,24 @@ static void test_cursor(void) {
     I_user32_dll_SetCursorPos(&c);
 }
 
+static void reject_window_resize(CPU *callback) {
+    assert(callback->rcx == MAIN_HWND && callback->rdx == 5 && callback->r8 == 0);
+    assert(callback->r9 == (1495u | (687u << 16)));
+    uint32_t rect[4];
+    callback->rdx = PTR(rect);
+    I_user32_dll_GetClientRect(callback);
+    assert(rect[2] == 1495 && rect[3] == 687);
+    // The old frame remains valid until Scholar recreates the swapchain.
+    assert(g_d3d_rt_ptr->display_width == 2622 && g_d3d_rt_ptr->display_height == 1206);
+}
+
 static void test_render_size(void) {
-    PSRenderSize fit = PSChooseRenderSize(1206,2622,1,PS_FIT,PS_NATIVE);
-    PSRenderSize wide = PSChooseRenderSize(2622,1206,1,PS_WIDE,PS_NATIVE);
-    PSRenderSize half = PSChooseRenderSize(1206,2622,1,PS_WIDE,PS_HALF);
-    PSRenderSize fill = PSChooseRenderSize(1206,2622,1,PS_FILL,PS_NATIVE);
-    PSRenderSize portrait = PSChooseRenderSize(2622,1206,0,PS_WIDE,PS_HALF);
+    PSRenderSize fit = PSNativeRenderSize(1206,2622,1,PS_FIT);
+    PSRenderSize wide = PSNativeRenderSize(2622,1206,1,PS_WIDE);
+    PSRenderSize half = PSChooseRenderSize(wide,PS_HALF,0);
+    PSRenderSize fill = PSNativeRenderSize(1206,2622,1,PS_FILL);
+    PSRenderSize portraitNative = PSNativeRenderSize(2622,1206,0,PS_WIDE);
+    PSRenderSize portrait = PSChooseRenderSize(portraitNative,PS_HALF,0);
     assert(fit.width == 2144 && fit.height == 1206);
     assert(wide.width == 2622 && wide.height == 1206);
     assert(half.width == 1311 && half.height == 603);
@@ -416,18 +428,33 @@ static void test_render_size(void) {
     assert(PSMetalDrawableMatches(half.width, half.height, 1311, 603));
     assert(fill.width == 2622 && fill.height == 1475);
     assert(portrait.mode == PS_FIT && portrait.width == 800 && portrait.height == 450);
-    assert(PSChooseRenderSize(1206,2622,1,PS_FIT,PS_TWO_THIRDS).height == 804);
-    assert(PSChooseRenderSize(1206,2622,1,PS_WIDE,PS_THREE_QUARTERS).width == 1967);
-    assert(PSChooseRenderSize(0,0,1,PS_WIDE,PS_NATIVE).height == 720);
-    assert(PSChooseRenderSize(1206,2622,1,PS_FIT,99).width == 1280);
-    assert(PSChooseRenderSize(2048,1536,1,PS_WIDE,PS_NATIVE).mode == PS_FIT);
+    assert(PSChooseRenderSize(fit,PS_TWO_THIRDS,0).height == 804);
+    assert(PSChooseRenderSize(wide,PS_THREE_QUARTERS,0).width == 1967);
+    assert(PSNativeRenderSize(0,0,1,PS_WIDE).height == 720);
+    assert(PSChooseRenderSize(fit,99,0).width == 1280);
+    assert(PSNativeRenderSize(2048,1536,1,PS_WIDE).mode == PS_FIT);
+    assert(PSMinimumRenderPercent(wide) == 38 && PSMinimumRenderPercent(portraitNative) == 67);
+    assert(PSRenderPercent(wide, 2) == 38 && PSRenderPercent(wide, 105) == 100);
+    assert(PSSameRenderSize(PSChooseRenderSize(wide,PS_CUSTOM,100),wide));
+    assert(PSSameRenderSize(PSChooseRenderSize(wide,PS_CUSTOM,50),half));
+    PSRenderSize custom = PSChooseRenderSize(wide,PS_CUSTOM,57);
+    assert(custom.width == 1495 && custom.height == 687 && custom.mode == PS_WIDE);
+    for (unsigned percent = 1; percent <= 100; ++percent) {
+        PSRenderSize ps = PSChooseRenderSize(portraitNative, PS_CUSTOM, percent);
+        assert(ps.width >= 800 && ps.height >= 450 && ps.mode == PS_FIT);
+        assert(!PSUIWide(ps.width, ps.height));
+        ps = PSChooseRenderSize(fit, PS_CUSTOM, percent);
+        assert(!PSUIWide(ps.width, ps.height));
+        ps = PSChooseRenderSize(wide, PS_CUSTOM, percent);
+        assert(PSUIWide(ps.width, ps.height));
+    }
 
     CPU c={0};
     uint32_t rect[4]={0}, point[2]={0};
     uint8_t windowed=0;
     g_d3d_rt_ptr->display_width = wide.width;
     g_d3d_rt_ptr->display_height = wide.height;
-    ps_recomp_center_cursor();
+    ps_recomp_init_window();
     c.rcx=PTR(point);
     I_user32_dll_GetCursorPos(&c);
     assert(point[0]==1311 && point[1]==603);
@@ -439,9 +466,30 @@ static void test_render_size(void) {
     c.rdx=PTR(point); c.r8=PTR(point+1); c.r9=PTR(&windowed);
     scholar_window_size(&c);
     assert(c.rax && windowed && point[0]==2622 && point[1]==1206);
+    // Only the window thread may deliver WM_SIZE. A rejected change must
+    // restore the previous client area and leave the queue usable.
+    uint64_t stack[64] = {0};
+    PSRecompThreadState state = {.tid=5};
+    c.thread = &state;
+    c.rsp = PTR(stack+64);
+    g_window_tid = 6;
+    g_window_proc = PSRecompHostFn(reject_window_resize,"test WM_SIZE");
+    g_d3d_rt_ptr->fixed_display = 1;
+    assert(!PSD3D11RequestDisplaySize(g_d3d_rt_ptr, 799, 450));
+    assert(PSD3D11RequestDisplaySize(g_d3d_rt_ptr, custom.width, custom.height));
+    assert(!PSD3D11RequestDisplaySize(g_d3d_rt_ptr, 1280, 720));
+    I_user32_dll_PeekMessageW(&c);
+    assert(g_d3d_rt_ptr->display_request);
+    state.tid = 6;
+    I_user32_dll_PeekMessageW(&c);
+    assert(!g_d3d_rt_ptr->display_request && c.rsp == PTR(stack+64));
+    c.rdx=PTR(rect);
+    I_user32_dll_GetClientRect(&c);
+    assert(rect[2]==2622 && rect[3]==1206);
+    g_d3d_rt_ptr->fixed_display = 0;
     g_d3d_rt_ptr->display_width = 1280;
     g_d3d_rt_ptr->display_height = 720;
-    ps_recomp_center_cursor();
+    ps_recomp_init_window();
 }
 
 static unsigned locale_calls;

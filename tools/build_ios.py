@@ -165,7 +165,7 @@ LIBS = {
                 "Button", "ButtonConfiguration", "Color", "Control", "Device",
                 "DocumentPickerViewController", "Font", "Image",
                 "ImpactFeedbackGenerator", "Label", "NavigationBarAppearance", "NavigationController", "Pasteboard",
-                "Responder", "ScrollView",
+                "Responder", "ScrollView", "Slider",
                 "SheetPresentationControllerDetent", "TextView", "View",
                 "ViewController", "Window",
             )
