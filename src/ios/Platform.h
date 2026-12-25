@@ -13,6 +13,7 @@ enum { CLOCK_REALTIME=0 };
 #if __has_include(<UIKit/UIKit.h>)
 #import <UIKit/UIKit.h>
 #import <Metal/Metal.h>
+#import <MetalFX/MetalFX.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <fcntl.h>
@@ -524,7 +525,9 @@ enum {
     MTLTextureType3D                     = 7,
 
     MTLTextureUsageShaderRead            = 1,
+    MTLTextureUsageShaderWrite           = 2,
     MTLTextureUsageRenderTarget          = 4,
+    MTLTextureUsagePixelFormatView       = 16,
     MTLStorageModeShared                 = 0,
     MTLStorageModePrivate                = 2,
     MTLResourceStorageModeShared         = 0,
@@ -643,6 +646,17 @@ enum {
 - (id<MTLFunction>)newFunctionWithName:(NSString *)name;
 @end
 @protocol MTLRenderPipelineState @end
+@protocol MTLComputePipelineState
+@property(readonly) NSUInteger maxTotalThreadsPerThreadgroup;
+@property(readonly) NSUInteger threadExecutionWidth;
+@end
+@protocol MTLComputeCommandEncoder
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)state;
+- (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index;
+- (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index;
+- (void)dispatchThreads:(MTLSize)threadsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup;
+- (void)endEncoding;
+@end
 @interface MTLVertexAttributeDescriptor : NSObject
 @property NSUInteger format;
 @property NSUInteger offset;
@@ -791,6 +805,7 @@ enum {
 @property(readonly) double GPUEndTime;
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc;
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder;
+- (id<MTLComputeCommandEncoder>)computeCommandEncoder;
 - (void)commit;
 - (void)presentDrawable:(id<MTLDrawable>)drawable;
 - (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(double)duration;
@@ -818,9 +833,57 @@ enum {
                                                            options:(NSUInteger)options
                                                         reflection:(id *)reflection
                                                              error:(NSError **)error;
+- (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)fn error:(NSError **)error;
 - (id<MTLCommandQueue>)newCommandQueue;
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc;
 @property(readonly) NSString *name;
+@end
+@protocol MTLFXTemporalScaler;
+@protocol MTLFence;
+@interface MTLFXTemporalScalerDescriptor : NSObject
+@property(nonatomic) NSUInteger colorTextureFormat;
+@property(nonatomic) NSUInteger depthTextureFormat;
+@property(nonatomic) NSUInteger motionTextureFormat;
+@property(nonatomic) NSUInteger outputTextureFormat;
+@property(nonatomic) NSUInteger inputWidth;
+@property(nonatomic) NSUInteger inputHeight;
+@property(nonatomic) NSUInteger outputWidth;
+@property(nonatomic) NSUInteger outputHeight;
+@property(nonatomic, getter=isAutoExposureEnabled) BOOL autoExposureEnabled;
+@property(nonatomic) BOOL requiresSynchronousInitialization;
+@property(nonatomic, getter=isInputContentPropertiesEnabled) BOOL inputContentPropertiesEnabled;
+@property(nonatomic) float inputContentMinScale;
+@property(nonatomic) float inputContentMaxScale;
+@property(nonatomic, getter=isReactiveMaskTextureEnabled) BOOL reactiveMaskTextureEnabled;
+@property(nonatomic) NSUInteger reactiveMaskTextureFormat;
+- (id<MTLFXTemporalScaler>)newTemporalScalerWithDevice:(id<MTLDevice>)device;
++ (BOOL)supportsDevice:(id<MTLDevice>)device;
++ (float)supportedInputContentMinScaleForDevice:(id<MTLDevice>)device;
++ (float)supportedInputContentMaxScaleForDevice:(id<MTLDevice>)device;
+@end
+@protocol MTLFXTemporalScaler
+@property(readonly, nonatomic) NSUInteger colorTextureUsage;
+@property(readonly, nonatomic) NSUInteger depthTextureUsage;
+@property(readonly, nonatomic) NSUInteger motionTextureUsage;
+@property(readonly, nonatomic) NSUInteger outputTextureUsage;
+@property(readonly, nonatomic) NSUInteger reactiveTextureUsage;
+@property(nonatomic) NSUInteger inputContentWidth;
+@property(nonatomic) NSUInteger inputContentHeight;
+@property(nonatomic, retain) id<MTLTexture> colorTexture;
+@property(nonatomic, retain) id<MTLTexture> depthTexture;
+@property(nonatomic, retain) id<MTLTexture> motionTexture;
+@property(nonatomic, retain) id<MTLTexture> outputTexture;
+@property(nonatomic, retain) id<MTLTexture> exposureTexture;
+@property(nonatomic, retain) id<MTLTexture> reactiveMaskTexture;
+@property(nonatomic) float preExposure;
+@property(nonatomic) float jitterOffsetX;
+@property(nonatomic) float jitterOffsetY;
+@property(nonatomic) float motionVectorScaleX;
+@property(nonatomic) float motionVectorScaleY;
+@property(nonatomic) BOOL reset;
+@property(nonatomic, getter=isDepthReversed) BOOL depthReversed;
+@property(nonatomic, retain) id<MTLFence> fence;
+- (void)encodeToCommandBuffer:(id<MTLCommandBuffer>)commandBuffer;
 @end
 extern id<MTLDevice> MTLCreateSystemDefaultDevice(void) __attribute__((ns_returns_retained));
 extern double CACurrentMediaTime(void);

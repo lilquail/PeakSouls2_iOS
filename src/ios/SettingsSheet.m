@@ -8,9 +8,9 @@
     PSDS2Panel *_cardDisplay, *_cardControls;
     UILabel *_lblOrient, *_lblAspect, *_lblAutoHide, *_lblHaptics;
     PSDS2SegmentedControl *_segOrient, *_segAspect, *_segScale;
-    UILabel *_lblScale, *_resolution, *_scaleHint;
-    PSDS2Switch *_swAutoHide, *_swHaptics;
-    PSDS2Rule *_sepDisplay, *_sepControls, *_sepScale;
+    UILabel *_lblScale, *_resolution, *_lblTemporal, *_scaleHint;
+    PSDS2Switch *_swTemporal, *_swAutoHide, *_swHaptics;
+    PSDS2Rule *_sepDisplay, *_sepControls, *_sepScale, *_sepTemporal;
     PSDS2Button *_btnSteam, *_btnReport, *_btnGameDir, *_btnSteamDir, *_btnDownload, *_btnDiscard;
 }
 
@@ -85,6 +85,12 @@
     _segScale.selectedSegmentIndex = PSPrefRenderScale();
     [_segScale addTarget:self action:@selector(scaleChanged:) forControlEvents:UIControlEventValueChanged];
     [_cardDisplay addSubview:_segScale];
+    _sepTemporal = [self separatorInCard:_cardDisplay];
+    _lblTemporal = [self rowLabel:@"MetalFX Temporal β" inCard:_cardDisplay];
+    _swTemporal = [PSDS2Switch new];
+    _swTemporal.on = PSPrefTemporalUpscale();
+    [_swTemporal addTarget:self action:@selector(temporalChanged:) forControlEvents:UIControlEventValueChanged];
+    [_cardDisplay addSubview:_swTemporal];
     _scaleHint = [self rowLabel:nil inCard:_cardDisplay];
     _scaleHint.font = PSFontBody(13.5);
     _scaleHint.textColor = PSInk(PS_COLOR_QUIET);
@@ -139,8 +145,15 @@
     PSRenderSize wide = PSChooseRenderSize((unsigned)px.width, (unsigned)px.height, 1, PS_WIDE, PS_NATIVE);
     [_segAspect setEnabled:wide.mode == PS_WIDE forSegmentAtIndex:PS_WIDE];
     _segAspect.selectedSegmentIndex = size.mode;
-    _resolution.text = [NSString stringWithFormat:@"%u × %u", size.width, size.height];
-    if (size.mode == PS_WIDE)
+    PSRenderSize out = PSSelectedOutputSize(self.view);
+    BOOL upscaling = PSPrefTemporalUpscale() && (out.width > size.width || out.height > size.height);
+    if (upscaling)
+        _resolution.text = [NSString stringWithFormat:@"%u×%u → %u×%u", size.width, size.height, out.width, out.height];
+    else
+        _resolution.text = [NSString stringWithFormat:@"%u × %u", size.width, size.height];
+    if (upscaling)
+        _scaleHint.text = @"Temporal MetalFX upscales HDR 3D to native and draws HUD at native res.";
+    else if (size.mode == PS_WIDE)
         _scaleHint.text = @"Experimental ultrawide. Menus and HUD stay centered at 16:9.";
     else if (!landscape)
         _scaleHint.text = @"Portrait uses 16:9 Fit. Minimum resolution is 800 × 450.";
@@ -167,7 +180,8 @@
     _secDisplay.frame = PSBox(x, y, w, 24.0);
     y += 28.0;
     [self refreshRenderSize];
-    double displayH = rowH + 208.0;
+    double swW = 54.0, swH = 28.0;
+    double displayH = rowH + 266.0;
     _cardDisplay.frame = PSBox(x, y, w, displayH);
     double segW = w < 340.0 ? 156.0 : 178.0;
     _lblOrient.frame = PSBox(14.0, 2.0, w - segW - 28.0, rowH);
@@ -176,17 +190,19 @@
     _lblAspect.frame = PSBox(14.0, rowH + 8.0, w - 28.0, 24.0);
     _segAspect.frame = PSBox(14.0, rowH + 37.0, w - 28.0, 34.0);
     _sepScale.frame = PSBox(14.0, rowH + 81.0, w - 28.0, 2.0);
-    _lblScale.frame = PSBox(14.0, rowH + 88.0, w * 0.55 - 14.0, 26.0);
-    _resolution.frame = PSBox(w * 0.55, rowH + 88.0, w * 0.45 - 14.0, 26.0);
+    _lblScale.frame = PSBox(14.0, rowH + 88.0, w * 0.44 - 14.0, 26.0);
+    _resolution.frame = PSBox(w * 0.44, rowH + 88.0, w * 0.56 - 14.0, 26.0);
     _segScale.frame = PSBox(14.0, rowH + 120.0, w - 28.0, 34.0);
-    _scaleHint.frame = PSBox(14.0, rowH + 160.0, w - 28.0, 38.0);
+    _sepTemporal.frame = PSBox(14.0, rowH + 162.0, w - 28.0, 2.0);
+    _lblTemporal.frame = PSBox(14.0, rowH + 166.0, w - swW - 28.0, rowH);
+    _swTemporal.frame = PSBox(w - swW - 14.0, rowH + 166.0 + (rowH - swH) * 0.5, swW, swH);
+    _scaleHint.frame = PSBox(14.0, rowH + 220.0, w - 28.0, 40.0);
     y += displayH + 22.0;
 
     // Controls
     _secControls.frame = PSBox(x, y, w, 24.0);
     y += 28.0;
     _cardControls.frame = PSBox(x, y, w, rowH * 2.0 + 4.0);
-    double swW = 54.0, swH = 28.0;
     _lblAutoHide.frame = PSBox(14.0, 2.0, w - swW - 28.0, rowH);
     _swAutoHide.frame = PSBox(w - swW - 14.0, 2.0 + (rowH - swH) * 0.5, swW, swH);
     _sepControls.frame = PSBox(14.0, rowH + 2.0, w - 28.0, 2.0);
@@ -224,6 +240,14 @@
 
 - (void)scaleChanged:(PSDS2SegmentedControl *)seg {
     [[NSUserDefaults standardUserDefaults] setInteger:seg.selectedSegmentIndex forKey:@"PSPrefRenderScale"];
+    [self refreshRenderSize];
+    id<PSSettingsSheetDelegate> d = delegate;
+    if (d) [d settingsDidChangePreferences];
+}
+
+- (void)temporalChanged:(PSDS2Switch *)sw {
+    PSPrefSetBool(@"PSPrefTemporalUpscale", sw.on);
+    PSHapticImpact(PSImpactLight);
     [self refreshRenderSize];
     id<PSSettingsSheetDelegate> d = delegate;
     if (d) [d settingsDidChangePreferences];

@@ -14,11 +14,24 @@ Start in landscape. In **Options → Display**, choose a viewport and render res
 
 At **50%** each dimension is halved, so the renderer shades roughly a quarter as many pixels. On this display Wide β at 50% requests 1311 × 603. Try this first, then raise the scale if your phone sustains a comfortable frame rate.
 
+## Checking motion vectors
+
+Turn on **MetalFX Temporal β** and select a render resolution below native. In gameplay, tap **MV** in the top bar to cycle through four views. Tap once more to return to the game.
+
+| View | What to look for |
+|---|---|
+| Coverage | Cyan marks skinned geometry and gold marks rigid geometry. Red marks samples rejected because their depth does not match the scene. |
+| Object vectors | Motion calculated from the current and previous geometry positions at each velocity pixel, before filtering. Hue shows direction and brightness shows speed. Gray indicates no visible motion. |
+| MetalFX input | The motion texture sent to the upscaler. It blends neighboring vectors with matching depth and mesh type and uses camera motion where object coverage is missing. |
+| Object motion | The difference between the MetalFX input and camera motion on matching geometry. A stationary wall should stay gray during a pan. |
+
+Hold the camera still while an enemy walks or swings a weapon. Compare the moving edges in **Object vectors** and **MetalFX input**. Then pan the camera and check **Object motion**. Coverage identifies a shader path. It cannot tell you whether the previous bone transforms are correct.
+
 ## Comparing battery life at 60 FPS
 
 Use the same route, brightness, render preset and starting thermal state for each run. Warm the shader cache first, let the phone cool, then play unplugged for 20 minutes. Record the battery percentage at both ends. Repeat the run to check whether a small change holds up.
 
-After stopping, check **Resolution** and **Thermal samples** in the startup report. The drawable should match the requested size throughout the session, including after an app switch. The mismatch count covers all submitted frames. Thermal state is sampled on the first frame and every 128 submissions. The first serious or critical sample is timed from the first submission and excludes background pauses.
+Turn off the motion views before measuring. After stopping, check **Resolution** and **Thermal samples** in the startup report. With temporal upscaling, the backbuffer should match the requested size and the drawable should match the native output size. The mismatch count covers all submitted frames, including after an app switch. Thermal state is sampled on the first frame and every 128 submissions. The first serious or critical sample is timed from the first submission and excludes background pauses.
 
 For a gameplay timing comparison, stop in the same scene each time. The FPS and display timing figures cover the last 240 display intervals, so waiting at the title screen can replace gameplay samples.
 

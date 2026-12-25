@@ -178,11 +178,19 @@ static inline unsigned PSPrefRenderScale(void) {
     NSInteger i = [[NSUserDefaults standardUserDefaults] integerForKey:@"PSPrefRenderScale"];
     return i >= 0 && i < PS_SCALE_COUNT ? (unsigned)i : PS_720P;
 }
+static inline BOOL PSPrefTemporalUpscale(void) { return PSPrefBool(@"PSPrefTemporalUpscale", 0); }
 static inline PSRenderSize PSSelectedRenderSize(UIView *view) {
     // The launcher can still be portrait when a landscape game starts.
     CGSize px = view.window.windowScene.screen.nativeBounds.size;
     return PSChooseRenderSize((unsigned)px.width, (unsigned)px.height, PSPrefLandscapeGame(),
                               PSPrefViewport(), PSPrefRenderScale());
+}
+static inline PSRenderSize PSSelectedOutputSize(UIView *view) {
+    PSRenderSize render = PSSelectedRenderSize(view);
+    if (!PSPrefTemporalUpscale()) return render;
+    CGSize px = view.window.windowScene.screen.nativeBounds.size;
+    return PSChooseRenderSize((unsigned)px.width, (unsigned)px.height, PSPrefLandscapeGame(),
+                              render.mode, PS_NATIVE);
 }
 static inline BOOL PSPrefAutoHidePad(void)   { return PSPrefBool(@"PSPrefAutoHidePad", 1); }
 static inline BOOL PSPrefHaptics(void)       { return PSPrefBool(@"PSPrefHaptics", 1); }

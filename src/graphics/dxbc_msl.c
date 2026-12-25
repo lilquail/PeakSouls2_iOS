@@ -22,6 +22,178 @@ static int ps_streq(const char *a, const char *b) {
     return *a == *b;
 }
 
+static int ps_strcontains_ci(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return 0;
+    for (; *hay; ++hay) {
+        const char *h = hay, *n = needle;
+        while (*h && *n) {
+            char hc = *h, nc = *n;
+            if (hc >= 'A' && hc <= 'Z') hc = (char)(hc - 'A' + 'a');
+            if (nc >= 'A' && nc <= 'Z') nc = (char)(nc - 'A' + 'a');
+            if (hc != nc) break;
+            ++h;
+            ++n;
+        }
+        if (!*n) return 1;
+    }
+    return 0;
+}
+
+static int ps_rdef_str(const uint8_t *rdef, size_t rdef_len, uint32_t off, char *out, size_t cap) {
+    if (!cap || off >= rdef_len) {
+        if (cap) out[0] = '\0';
+        return 0;
+    }
+    size_t n = 0;
+    while (off + n < rdef_len && rdef[off + n] != '\0') {
+        if (n + 1 < cap) out[n] = (char)rdef[off + n];
+        ++n;
+        if (n > 256u) break;
+    }
+    out[n < cap ? n : cap - 1] = '\0';
+    return 1;
+}
+
+typedef struct RdefInfo {
+    uint8_t  prev_clip_slot;
+    uint32_t prev_clip_row;
+    uint8_t  velocity_weight, other_pixel_uniform;
+    uint8_t  is_filter;
+    uint8_t  is_ui;
+    uint8_t  is_tonemap;
+    uint8_t  is_fxaa;
+    uint8_t  is_world_cb;
+    uint8_t  has_cur_to_prev;
+    uint8_t  cur_to_prev_slot;
+    uint16_t cur_to_prev_offset;
+} RdefInfo;
+
+static uint32_t rd_u32(const uint8_t *p);
+
+static void parse_rdef(const uint8_t *rdef, size_t rdef_len, uint32_t stage, RdefInfo *out) {
+    ps_zero(out, sizeof(*out));
+    out->prev_clip_slot = 0xffu;
+    out->cur_to_prev_slot = 0xffu;
+    out->cur_to_prev_offset = 0xffffu;
+    if (!rdef || rdef_len < 28u) return;
+
+    uint32_t cb_cnt = rd_u32(rdef + 0);
+    uint32_t cb_off = rd_u32(rdef + 4);
+    uint32_t res_cnt = rd_u32(rdef + 8);
+    uint32_t res_off = rd_u32(rdef + 12);
+
+    uint32_t cb_stride = 24u;
+    uint32_t res_stride = 32u;
+    uint32_t var_stride = 24u;
+    if (rdef_len >= 60u && ps_memeq(rdef + 28, "RD11", 4)) {
+        uint32_t cs = rd_u32(rdef + 36);
+        uint32_t rs = rd_u32(rdef + 40);
+        uint32_t vs = rd_u32(rdef + 44);
+        if (cs >= 24u && cs <= 64u) cb_stride = cs;
+        if (rs >= 32u && rs <= 64u) res_stride = rs;
+        if (vs >= 24u && vs <= 64u) var_stride = vs;
+    }
+
+    // Map constant buffer names to bind slots from the resource binding table.
+    char res_cb_names[16][64];
+    uint8_t res_cb_slots[16];
+    uint32_t res_cb_cnt = 0;
+    if (res_cnt <= 256u && res_off <= rdef_len) {
+        for (uint32_t i = 0; i < res_cnt; ++i) {
+            size_t ro = (size_t)res_off + (size_t)i * res_stride;
+            if (ro + 32u > rdef_len) break;
+            uint32_t name_off = rd_u32(rdef + ro + 0);
+            uint32_t res_type = rd_u32(rdef + ro + 4);
+            uint32_t bind_pt  = rd_u32(rdef + ro + 20);
+            char name[64];
+            if (!ps_rdef_str(rdef, rdef_len, name_off, name, sizeof(name))) continue;
+            if (res_type == 0u && res_cb_cnt < 16u && bind_pt < 16u) {
+                ps_copy(res_cb_names[res_cb_cnt], name, sizeof(res_cb_names[0]));
+                res_cb_slots[res_cb_cnt] = (uint8_t)bind_pt;
+                ++res_cb_cnt;
+            } else if (stage == PS_DXBC_PIXEL) {
+                // Scholar's font, GUI and unmasked FeShader variants can have
+                // no pixel constant buffer at all. Their t0 names survive RDEF.
+                if (res_type == 2u && bind_pt == 0u &&
+                    (ps_streq(name, "g_DiffuseTexture") ||
+                     ps_streq(name, "g_ColorTexSampler_texture") ||
+                     ps_streq(name, "g_Texture0")))
+                    out->is_ui = 1u;
+                if (ps_strcontains_ci(name, "bloom") || ps_strcontains_ci(name, "tonemap") ||
+                    ps_strcontains_ci(name, "colorgrading") || ps_strcontains_ci(name, "lumi"))
+                    out->is_tonemap = 1u;
+                if (ps_strcontains_ci(name, "fxaa") || ps_strcontains_ci(name, "lumihist") ||
+                    ps_strcontains_ci(name, "prevtex1"))
+                    out->is_fxaa = 1u;
+            }
+        }
+    }
+
+    if (cb_cnt > 32u || cb_off > rdef_len) return;
+    for (uint32_t i = 0; i < cb_cnt; ++i) {
+        size_t co = (size_t)cb_off + (size_t)i * cb_stride;
+        if (co + 24u > rdef_len) break;
+        uint32_t name_off = rd_u32(rdef + co + 0);
+        uint32_t var_cnt  = rd_u32(rdef + co + 4);
+        uint32_t var_off  = rd_u32(rdef + co + 8);
+        char cname[64];
+        if (!ps_rdef_str(rdef, rdef_len, name_off, cname, sizeof(cname))) continue;
+
+        uint8_t slot = 0xffu;
+        for (uint32_t k = 0; k < res_cb_cnt; ++k) {
+            if (ps_streq(res_cb_names[k], cname)) { slot = res_cb_slots[k]; break; }
+        }
+
+        if (stage == PS_DXBC_PIXEL) {
+            if (ps_streq(cname, "cbFilter")) out->is_filter = 1u;
+            else if (ps_streq(cname, "cbFeShaderPS") || ps_streq(cname, "cbPixel") ||
+                     ps_streq(cname, "cbParam"))
+                out->is_ui = 1u;
+            else if (ps_streq(cname, "cbBasePS") || ps_streq(cname, "cbDecal") ||
+                     ps_strcontains_ci(cname, "flver") || ps_strcontains_ci(cname, "sfx") ||
+                     ps_strcontains_ci(cname, "material"))
+                out->is_world_cb = 1u;
+        }
+
+        if (var_cnt > 256u || var_off > rdef_len) continue;
+        for (uint32_t v = 0; v < var_cnt; ++v) {
+            size_t vo = (size_t)var_off + (size_t)v * var_stride;
+            if (vo + 16u > rdef_len) break;
+            uint32_t vname_off = rd_u32(rdef + vo + 0);
+            uint32_t start_off = rd_u32(rdef + vo + 4);
+            uint32_t vflags    = rd_u32(rdef + vo + 12);
+            char vname[64];
+            if (!ps_rdef_str(rdef, rdef_len, vname_off, vname, sizeof(vname))) continue;
+            if (stage == PS_DXBC_VERTEX) {
+                if (ps_streq(vname, "VC_PrevMatrixWVPT") && (vflags & 2u) &&
+                    slot < 16u && start_off % 16u == 0 && rd_u32(rdef + vo + 8) == 64u) {
+                    out->prev_clip_slot = slot;
+                    out->prev_clip_row = start_off / 16u;
+                }
+            } else {
+                // Both solid and cutout Velomap shaders use the diffuse alpha
+                // multiplier. Only the cutout also uses tiling and alpha ref.
+                if (vflags & 2u) {
+                    if (slot == 0 && start_off == 0 && ps_streq(vname, "FC_DifColMul"))
+                        out->velocity_weight = 1u;
+                    else if (!ps_streq(vname, "FC_AlphaRef") && !ps_streq(vname, "FC_TextureTilingScale"))
+                        out->other_pixel_uniform = 1u;
+                }
+                if (ps_streq(vname, "g_mCurToPrevScreen") && (vflags & 2u) != 0u &&
+                    start_off < 0xffffu) {
+                    out->has_cur_to_prev = 1u;
+                    out->cur_to_prev_offset = (uint16_t)start_off;
+                    out->cur_to_prev_slot = slot;
+                }
+                if (ps_strcontains_ci(vname, "tonemap") || ps_strcontains_ci(vname, "bloom"))
+                    out->is_tonemap = 1u;
+                if (ps_strcontains_ci(vname, "fxaa") || ps_strcontains_ci(vname, "rcpframe"))
+                    out->is_fxaa = 1u;
+            }
+        }
+    }
+}
+
 // ---- Opcode IDs (D3D10/11 SM4/SM5) ----
 enum {
     OP_ADD              = 0,
@@ -587,6 +759,25 @@ static void fmt_dest(const Operand *op, char *out, size_t cap) {
     else buf_fmt(out, cap, "_invalid");
 }
 
+// Recognize the four dot products that project the previous skinned position.
+// The register allocation and row order differ between velocity programs.
+static int previous_clip_lane(const RdefInfo *rdi, const Operand *args) {
+    uint8_t mask = args[0].mask;
+    if (!mask || (mask & (mask - 1u)) || rdi->prev_clip_slot == 0xffu) return -1;
+    for (unsigned i = 1; i <= 2; ++i) {
+        const Operand *src = &args[i];
+        if (src->type != OPER_CBUFFER || src->idx_val[0] != rdi->prev_clip_slot ||
+            src->has_rel[1]) continue;
+        uint32_t row = src->idx_val[1] - rdi->prev_clip_row;
+        if (row < 4u) return (int)row;
+    }
+    return -1;
+}
+
+#define PS_MOTION_VARYINGS "#ifdef PS_CAPTURE_MOTION\n" \
+    "    float3 motionCurrent [[user(ps_curr_clip)]];\n" \
+    "    float4 motionPrevious [[user(ps_prev_clip)]];\n#endif\n"
+
 static void fmt_indent(StrBuf *sb, int depth) {
     for (int i = 0; i < depth; ++i) sb_puts(sb, "    ");
 }
@@ -628,8 +819,8 @@ int PSDxbcToMsl(
         return -1;
     }
 
-    const uint8_t *isgn = NULL, *osgn = NULL, *shex = NULL;
-    size_t isgn_len = 0, osgn_len = 0, shex_len = 0;
+    const uint8_t *isgn = NULL, *osgn = NULL, *shex = NULL, *rdef = NULL;
+    size_t isgn_len = 0, osgn_len = 0, shex_len = 0, rdef_len = 0;
 
     for (uint32_t i = 0; i < chunk_cnt; ++i) {
         uint32_t off = rd_u32(b + 32u + (size_t)i * 4u);
@@ -644,6 +835,7 @@ int PSDxbcToMsl(
         }
         if (ps_memeq(b + off, "ISGN", 4)) { isgn = b + off + 8u; isgn_len = clen; }
         else if (ps_memeq(b + off, "OSGN", 4)) { osgn = b + off + 8u; osgn_len = clen; }
+        else if (ps_memeq(b + off, "RDEF", 4)) { rdef = b + off + 8u; rdef_len = clen; }
         else if (ps_memeq(b + off, "SHEX", 4) || ps_memeq(b + off, "SHDR", 4)) {
             shex = b + off + 8u; shex_len = clen;
         }
@@ -682,9 +874,12 @@ int PSDxbcToMsl(
     info.stage = stage;
     info.major = major;
     info.minor = minor;
+    info.cur_to_prev_slot = 0xffu;
+    info.cur_to_prev_offset = 0xffffu;
 
     uint32_t temp_count = 0;
     int uses_bfi = 0;
+    int has_implicit_2d_sample = 0;
     uint32_t in_reg_mask = 0;
     uint32_t out_reg_mask = 0;
     uint32_t ps_sig_seen = 0;
@@ -766,7 +961,10 @@ int PSDxbcToMsl(
         }
     }
 
-    // Pass 1: Scan declarations & sample_c / bfi
+    RdefInfo rdi;
+    parse_rdef(rdef, rdef_len, stage, &rdi);
+    uint32_t prev_clip_mask = 0;
+    // Pass 1: Scan declarations, projection rows, sample_c and bfi.
     size_t p = 2;
     uint32_t tok = 0;
     size_t q = 0, end_p = 0;
@@ -775,6 +973,14 @@ int PSDxbcToMsl(
         uint32_t op = tok & 0x7ffu;
         if (op == OP_DCL_TEMPS) {
             if (q < end_p) temp_count = shex_word(shex, q);
+        } else if (op == OP_DP4 && rdi.prev_clip_slot != 0xffu) {
+            Operand args[3];
+            if (decode_operand(shex, end_p, &q, &args[0]) == 0 &&
+                decode_operand(shex, end_p, &q, &args[1]) == 0 &&
+                decode_operand(shex, end_p, &q, &args[2]) == 0) {
+                int lane = previous_clip_lane(&rdi, args);
+                if (lane >= 0) prev_clip_mask |= 1u << lane;
+            }
         } else if (op == OP_DCL_CONSTANTBUF) {
             Operand cb;
             if (decode_operand(shex, end_p, &q, &cb) == 0 && cb.type == OPER_CBUFFER && cb.idx_val[0] < 16) {
@@ -838,11 +1044,51 @@ int PSDxbcToMsl(
                 res.type == OPER_RESOURCE && res.idx_val[0] < 32) {
                 info.ld_srv_mask |= (1u << res.idx_val[0]);
             }
+        } else if (op == OP_SAMPLE) {
+            Operand dst, coord, res;
+            if (decode_operand(shex, end_p, &q, &dst) == 0 &&
+                decode_operand(shex, end_p, &q, &coord) == 0 &&
+                decode_operand(shex, end_p, &q, &res) == 0 &&
+                res.type == OPER_RESOURCE && res.idx_val[0] < 32 &&
+                info.srv_dim[res.idx_val[0]] == PS_DXBC_DIM_TEXTURE2D) {
+                has_implicit_2d_sample = 1;
+            }
         } else if (op == OP_BFI) {
             uses_bfi = 1;
         }
     }
     if (step < 0) return -1;
+
+    // Classify shader role from live RDEF reflection (no magic shader hashes).
+    info.cur_to_prev_slot = rdi.cur_to_prev_slot;
+    info.cur_to_prev_offset = rdi.cur_to_prev_offset;
+    if (stage == PS_DXBC_VERTEX) {
+        if (pos_out_reg >= 0 && prev_clip_mask == 15u) info.shader_role = PS_DXBC_ROLE_VELOMAP_VS;
+    } else {
+        int has_tex3d = 0, has_tex1d_arr = 0;
+        for (uint32_t i = 0; i < 32; ++i) {
+            if (!(info.srv_mask & (1u << i))) continue;
+            if (info.srv_dim[i] == PS_DXBC_DIM_TEXTURE3D) has_tex3d = 1;
+            if (info.srv_dim[i] == PS_DXBC_DIM_TEXTURE1DARRAY) has_tex1d_arr = 1;
+        }
+        if (rdi.is_fxaa) {
+            info.shader_role = PS_DXBC_ROLE_FXAA_PS;
+        } else if (rdi.has_cur_to_prev) {
+            info.shader_role = PS_DXBC_ROLE_CMB_PS;
+        } else if ((has_tex3d && !rdi.is_world_cb && !rdi.is_ui) ||
+                   (rdi.is_filter && rdi.is_tonemap)) {
+            info.shader_role = PS_DXBC_ROLE_TONEMAP_PS;
+        } else if (rdi.is_ui && !rdi.is_filter && !rdi.is_world_cb) {
+            info.shader_role = PS_DXBC_ROLE_UI_PS;
+        } else if (!rdi.is_filter && !rdi.is_ui && !has_tex1d_arr && !info.depth_srv_mask &&
+                   has_implicit_2d_sample && rdi.is_world_cb && !(info.cb_mask & (1u << 15))) {
+            info.shader_role = PS_DXBC_ROLE_WORLD_PS;
+            info.has_mip_bias = 1u;
+        }
+        if (rdi.velocity_weight && !rdi.other_pixel_uniform && (in_reg_mask & 6u) == 6u &&
+            info.rtv_mask == 1u && !info.writes_depth && !(info.cb_mask & (1u << 14)))
+            info.shader_role = PS_DXBC_ROLE_VELOMAP_PS;
+    }
 
     const char *fn_name = (entry_name && entry_name[0]) ? entry_name :
                           (stage == PS_DXBC_VERTEX ? "vsMain" : "psMain");
@@ -887,6 +1133,7 @@ int PSDxbcToMsl(
                 sb_appendf(&sb, "    float4 o%u [[user(locn%u)]];\n", r, r);
             }
         }
+        if (info.shader_role == PS_DXBC_ROLE_VELOMAP_VS) sb_puts(&sb, PS_MOTION_VARYINGS);
         sb_puts(&sb, "};\n\n");
     } else {
         int has_stage_in = (in_reg_mask != 0) || (pos_in_reg >= 0);
@@ -909,6 +1156,7 @@ int PSDxbcToMsl(
                 }
                 sb_appendf(&sb, "    float4 v%u [[user(locn%u)]]%s;\n", r, r, iq);
             }
+            if (info.shader_role == PS_DXBC_ROLE_VELOMAP_PS) sb_puts(&sb, PS_MOTION_VARYINGS);
             sb_puts(&sb, "};\n\n");
         }
         sb_appendf(&sb, "struct %s_Out {\n", fn_name);
@@ -920,6 +1168,8 @@ int PSDxbcToMsl(
         if (info.writes_depth) {
             sb_puts(&sb, "    float depth [[depth(any)]];\n");
         }
+        if (info.shader_role == PS_DXBC_ROLE_VELOMAP_PS)
+            sb_puts(&sb, "#ifdef PS_CAPTURE_MOTION\n    float4 motion [[color(1)]];\n#endif\n");
         sb_puts(&sb, "};\n\n");
     }
 
@@ -954,6 +1204,12 @@ int PSDxbcToMsl(
             arg_n++;
         }
     }
+    if (stage == PS_DXBC_PIXEL && info.has_mip_bias) {
+        sb_appendf(&sb, "%s\n    constant float &ps_mip_bias [[buffer(15)]]", arg_n ? "," : "");
+        arg_n++;
+    }
+    if (info.shader_role == PS_DXBC_ROLE_VELOMAP_PS)
+        sb_puts(&sb, "\n#ifdef PS_CAPTURE_MOTION\n    , constant float &ps_mesh_sign [[buffer(14)]]\n#endif\n");
     for (uint32_t i = 0; i < 32; ++i) {
         if (!(info.srv_mask & (1u << i))) continue;
         const char *tt = "texture2d<float>";
@@ -982,6 +1238,13 @@ int PSDxbcToMsl(
         }
     }
     sb_puts(&sb, ") {\n");
+    if (info.shader_role == PS_DXBC_ROLE_VELOMAP_VS)
+        sb_puts(&sb, "#ifdef PS_CAPTURE_MOTION\n    float4 ps_prev_clip = float4(0.0f);\n#endif\n");
+    if (info.shader_role == PS_DXBC_ROLE_VELOMAP_PS)
+        sb_puts(&sb, "#ifdef PS_CAPTURE_MOTION\n"
+                     "    float ps_view_z = stage.motionCurrent.z;\n"
+                     "    float ps_footprint = 0.5f * fwidth(ps_view_z) + abs(ps_view_z) / 1024.0f;\n"
+                     "#endif\n");
 
     for (uint32_t i = 0; i < temp_count; ++i) {
         sb_appendf(&sb, "    float4 r%u = float4(0.0f);\n", i);
@@ -1061,6 +1324,10 @@ int PSDxbcToMsl(
                         else
                             sb_appendf(&sb, "_res.o%u = o%u;\n", r, r);
                     }
+                    if (info.shader_role == PS_DXBC_ROLE_VELOMAP_VS)
+                        sb_appendf(&sb, "#ifdef PS_CAPTURE_MOTION\n"
+                                       "    _res.motionCurrent = o%d.xyw;\n"
+                                       "    _res.motionPrevious = ps_prev_clip;\n#endif\n", pos_out_reg);
                     fmt_indent(&sb, indent); sb_puts(&sb, "return _res;\n");
                 } else {
                     fmt_indent(&sb, indent); sb_appendf(&sb, "%s_Out _res;\n", fn_name);
@@ -1074,6 +1341,16 @@ int PSDxbcToMsl(
                         fmt_indent(&sb, indent);
                         sb_puts(&sb, "_res.depth = oDepth;\n");
                     }
+                    // Interpolate both homogeneous positions before dividing.
+                    // Keep the original blur output, alpha test and depth test.
+                    if (info.shader_role == PS_DXBC_ROLE_VELOMAP_PS)
+                        sb_puts(&sb, "#ifdef PS_CAPTURE_MOTION\n"
+                                     "    float4 prev = stage.motionPrevious;\n"
+                                     "    _res.motion = float4(0.0f);\n"
+                                     "    if (ps_view_z > 0.0f && prev.w > 0.0f && prev.z >= 0.0f) {\n"
+                                     "        float2 delta = stage.motionCurrent.xy / ps_view_z - prev.xy / prev.w;\n"
+                                     "        _res.motion = float4(delta.x, delta.y, ps_view_z, ps_mesh_sign * ps_footprint);\n"
+                                     "    }\n#endif\n");
                     fmt_indent(&sb, indent); sb_puts(&sb, "return _res;\n");
                 }
                 break;
@@ -1138,6 +1415,15 @@ int PSDxbcToMsl(
                 if (n == 1) buf_fmt(expr, sizeof(expr), "dot(%s, %s)", s0, s1);
                 else buf_fmt(expr, sizeof(expr), "%s(dot(%s, %s))", vec_type("float", n), s0, s1);
                 emit_assign(&sb, indent, &a[0], sat, expr);
+                if (op == OP_DP4 && info.shader_role == PS_DXBC_ROLE_VELOMAP_VS) {
+                    int lane = previous_clip_lane(&rdi, a);
+                    if (lane >= 0) {
+                        char dest[32];
+                        fmt_dest(&a[0], dest, sizeof dest);
+                        sb_appendf(&sb, "#ifdef PS_CAPTURE_MOTION\n    ps_prev_clip.%c = %s;\n#endif\n",
+                                   LANES[lane], dest);
+                    }
+                }
                 break;
             }
 
@@ -1539,6 +1825,8 @@ int PSDxbcToMsl(
                         buf_fmt(call, sizeof(call), "t%u.sample(s%u, %s, bias(%s))", tid, sid, s0, s1);
                     } else if (stage == PS_DXBC_VERTEX) {
                         buf_fmt(call, sizeof(call), "t%u.sample(s%u, %s, level(0.0f))", tid, sid, s0);
+                    } else if (info.has_mip_bias && dim == PS_DXBC_DIM_TEXTURE2D) {
+                        buf_fmt(call, sizeof(call), "t%u.sample(s%u, %s, bias(ps_mip_bias))", tid, sid, s0);
                     } else {
                         buf_fmt(call, sizeof(call), "t%u.sample(s%u, %s)", tid, sid, s0);
                     }

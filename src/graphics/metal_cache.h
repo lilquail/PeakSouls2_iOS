@@ -47,6 +47,12 @@ static inline int PSSemanticEq(const char *a, const char *b) {
     return 0;
 }
 
+static inline int PSVelocityMeshSign(const PSDxbcShaderInfo *vs) {
+    for (unsigned i = 0; i < vs->vs_input_count; ++i)
+        if (PSSemanticEq(vs->vs_inputs[i].name, "BLENDWEIGHT")) return -1;
+    return 1;
+}
+
 typedef struct {
     PSD3D11InputLayoutDesc items[PS_CANON_LAYOUT_MAX];
     unsigned count;
@@ -268,7 +274,9 @@ typedef struct {
     float blendFactor[4];
     double vp[6];
     uint64_t scissor[4];
-    uint8_t hasStencil, hasBlend, hasVp, hasScissor;
+    float mipBias;
+    uint8_t hasStencil, hasBlend, hasVp, hasScissor, hasMipBias;
+    int8_t meshSign;
     unsigned skipped;
 } PSEncoderBindings;
 

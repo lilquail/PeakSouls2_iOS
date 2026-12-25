@@ -77,10 +77,14 @@ static NSString *mib(unsigned long long bytes) {
     UIView *gameSurface;
     PSGameView *gameView;
     PSRenderSize renderSize;
+    PSRenderSize outputSize;
     UIView *hudContainer;
     UIButton *stopGame;
     UIButton *padToggle;
     UIButton *aspectToggle;
+    UIButton *motionToggle;
+    UILabel *motionLegend;
+    PSMotionView motionView;
     PSGamepadOverlay *gamepad;
     PSGameFolder *compiledSession;
     PSMemorySample gameMemory;
@@ -310,8 +314,8 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
 - (void)syncGameDrawable {
     CAMetalLayer *layer = (CAMetalLayer *)gameView.layer;
     CGSize current = layer.drawableSize;
-    if (!PSMetalDrawableMatches(renderSize.width, renderSize.height, current.width, current.height))
-        layer.drawableSize = (CGSize){renderSize.width, renderSize.height};
+    if (!PSMetalDrawableMatches(outputSize.width, outputSize.height, current.width, current.height))
+        layer.drawableSize = (CGSize){outputSize.width, outputSize.height};
 }
 #endif
 - (void)layoutPages {
@@ -345,13 +349,15 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     [self syncGameDrawable];
     [gamepad layoutForBounds:rect safe:safe];
 
-    // Centered top Liquid Glass HUD pill cluster (Stop · Pad · Fit/Fill).
+    // Keep diagnostics within the existing HUD, including in Wide mode.
     double btnW = 42.0, btnH = 34.0, gap = 8.0, padX = 8.0;
     // Wide is a distinct game resolution, so an in-session crop toggle
     // only makes sense for the two 16:9 presentation modes.
     aspectToggle.hidden = !landscape || renderSize.mode == PS_WIDE;
     double buttons = aspectToggle.hidden ? 2 : 3;
     double hudW = buttons * btnW + (buttons - 1) * gap + 2.0 * padX;
+    double mvWidth = 62.0;
+    if (motionToggle) hudW += gap + mvWidth;
     double hudH = btnH + 8.0;
     double hudY = safe.top + (landscape ? 8.0 : 6.0);
     hudContainer.frame = PSBox((rect.size.width - hudW) * 0.5, hudY, hudW, hudH);
@@ -359,6 +365,11 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     stopGame.frame     = PSBox(padX, 4.0, btnW, btnH);
     padToggle.frame    = PSBox(padX + btnW + gap, 4.0, btnW, btnH);
     aspectToggle.frame = PSBox(padX + 2.0 * (btnW + gap), 4.0, btnW, btnH);
+    if (motionToggle) {
+        motionToggle.frame = PSBox(hudW - padX - mvWidth, 4.0, mvWidth, btnH);
+        double labelW = __builtin_fmin(400.0, rect.size.width - safe.left - safe.right - 12.0);
+        motionLegend.frame = PSBox((rect.size.width - labelW) * 0.5, hudY + hudH + 4.0, labelW, 24.0);
+    }
 #endif
 }
 - (void)launchWillVerify:(PSGameFolder *)attempt {
@@ -399,6 +410,35 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
                                           : @"arrow.up.left.and.arrow.down.right";
     aspectToggle.configuration = PSOverlayButtonConfig(nil, aspSym, bg,
                                                        PSPrefAspectFill() ? PSInk(PS_COLOR_GOLD) : PSInk(PS_COLOR_BRIGHT));
+    if (motionToggle) motionToggle.configuration = PSOverlayButtonConfig(@"MV", nil, bg,
+        PSInk(motionView == PSMotionOff ? PS_COLOR_BRIGHT : PS_COLOR_GOLD));
+}
+- (void)updateMotionLegend:(PSGameFolder *)attempt {
+    if (!motionLegend || attempt != launching || motionView == PSMotionOff) return;
+    unsigned sources = [attempt->renderer motionSources];
+    NSString *label = nil;
+    switch (motionView) {
+        case PSMotionCoverage: label = @"Coverage · cyan skinned · gold rigid · red depth mismatch"; break;
+        case PSMotionObjects: label = @"Object vectors · hue shows direction · brightness shows speed"; break;
+        case PSMotionMetalFX: label = @"MetalFX input · final motion vectors"; break;
+        case PSMotionRelative: label = @"Object motion · camera motion removed"; break;
+        default: return;
+    }
+    if (!(sources & PSMotionHasCamera)) label = @"Motion vectors · waiting for world";
+    else if (!(sources & PSMotionHasObjects))
+        label = motionView == PSMotionMetalFX ? @"MetalFX input · camera only" : @"No object vectors this frame";
+    if (![motionLegend.text isEqualToString:label]) motionLegend.text = label;
+    [self performSelector:@selector(updateMotionLegend:) withObject:attempt afterDelay:0.25];
+}
+- (void)cycleMotionView {
+    if (!launching || !motionToggle) return;
+    PSHapticImpact(PSImpactLight);
+    motionView = (PSMotionView)((motionView + 1u) % PSMotionViewCount);
+    [launching->renderer setMotionView:motionView];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(updateMotionLegend:) object:launching];
+    motionLegend.hidden = motionView == PSMotionOff;
+    [self updateMotionLegend:launching];
+    [self refreshHudIcons];
 }
 - (void)logGameEvent:(const char *)event {
     if (!gameSurface || !launching) return;
@@ -471,7 +511,13 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     if (!gameView) return;
     gameView.opaque=1;
     renderSize = PSSelectedRenderSize(self.view);
-    attempt->renderer=[[PSMetalD3D11 alloc] initWithDevice:displayDevice width:renderSize.width height:renderSize.height];
+    outputSize = PSSelectedOutputSize(self.view);
+    BOOL temporal = PSPrefTemporalUpscale() &&
+                    (outputSize.width > renderSize.width || outputSize.height > renderSize.height);
+    attempt->renderer=[[PSMetalD3D11 alloc] initWithDevice:displayDevice
+                                                     width:renderSize.width height:renderSize.height
+                                               outputWidth:outputSize.width outputHeight:outputSize.height
+                                                  temporal:temporal];
     if (![attempt->renderer attachOutput:(CAMetalLayer *)gameView.layer]) return;
     gameSurface=[UIView new];
     gameSurface.backgroundColor=[UIColor colorWithRed:0 green:0 blue:0 alpha:1];
@@ -493,6 +539,23 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     [hudContainer addSubview:stopGame];
     [hudContainer addSubview:padToggle];
     [hudContainer addSubview:aspectToggle];
+    motionView = PSMotionOff;
+    if ([attempt->renderer hasMotionViews]) {
+        motionToggle = PSMakeOverlayButton(@"MV", nil, hudBg, PSInk(PS_COLOR_BRIGHT),
+                                           self, @selector(cycleMotionView));
+        [hudContainer addSubview:motionToggle];
+        motionLegend = [UILabel new];
+        motionLegend.userInteractionEnabled = 0;
+        motionLegend.textAlignment = NSTextAlignmentCenter;
+        motionLegend.font = [UIFont systemFontOfSize:12.0 weight:0.4];
+        motionLegend.textColor = PSInk(PS_COLOR_BRIGHT);
+        motionLegend.backgroundColor = PSInkAlpha(0x101419, 0.88);
+        motionLegend.adjustsFontSizeToFitWidth = 1;
+        motionLegend.minimumScaleFactor = 0.7;
+        motionLegend.hidden = 1;
+        PSSetCapsuleCorners(motionLegend, 12.0);
+        [gameSurface addSubview:motionLegend];
+    }
 
     [gamepad startPolling];
     g_activeController = self;
@@ -790,6 +853,9 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
         gameSurface=nil;
         gameView=nil;
         hudContainer=nil;
+        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(updateMotionLegend:) object:launching];
+        motionToggle=nil;
+        motionLegend=nil;
         stopGame=nil;
         padToggle=nil;
         aspectToggle=nil;

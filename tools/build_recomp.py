@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools import config, recomp_ui
+from tools import config, recomp_camera, recomp_ui
 
 FW_RT = config.FW_RT
 RECOMP_SRC = config.SRC_RECOMP
@@ -146,7 +146,11 @@ def main() -> int:
 
     if args.target == "windows":
         ui_sources = recomp_ui.stage(GEN_DIR, out_root / "ui")
-        code_files = [ui_sources.get(path, path) for path in code_files]
+        cam_sources = recomp_camera.stage(GEN_DIR, out_root / "cam")
+        if set(ui_sources) & set(cam_sources):
+            raise SystemExit("UI and temporal camera specializations overlap.")
+        staged = {**ui_sources, **cam_sources}
+        code_files = [staged.get(path, path) for path in code_files]
         common = [
             str(clang),
             "-std=gnu11",
@@ -165,7 +169,8 @@ def main() -> int:
             common += ["-gline-tables-only", "-gcodeview"]
         gen_deps = [FW_RT / "cpu.h", GEN_DIR / "funcs.h", GEN_DIR / "caves.h"]
         for src in code_files:
-            obj = obj_dir / (("ui_" if src.parent != GEN_DIR else "") + src.stem + ".obj")
+            prefix = "cam_" if src.parent == out_root / "cam" else ("ui_" if src.parent != GEN_DIR else "")
+            obj = obj_dir / (prefix + src.stem + ".obj")
             all_objs.append(obj)
             jobs.append(([*common, args.opt, "-c", str(src), "-o", str(obj)], src, obj, gen_deps))
         # tables.c

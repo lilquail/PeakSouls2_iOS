@@ -30,3 +30,5 @@ void PSRecompD3DBeginWait(void);
 void PSRecompD3DEndWait(void);
 void PSAOTSetGamepad(uint8_t connected, uint16_t buttons, uint8_t lt, uint8_t rt,
                      int16_t lx, int16_t ly, int16_t rx, int16_t ry);
+struct PSMetalTemporalState;
+void PSAOTBindTemporalState(struct PSMetalTemporalState *state);

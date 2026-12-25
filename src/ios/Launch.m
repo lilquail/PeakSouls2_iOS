@@ -161,7 +161,10 @@ PSHomeStep PSCurrentHomeStep(PSSteamLogin *login, PSGameFolder *folder, BOOL rea
     NSString *scale[] = {@"720P", @"50%", @"2/3", @"75%", @"NATIVE"};
     unsigned viewport = PSPrefLandscapeGame() ? PSPrefViewport() : PS_FIT;
     NSString *aspect = viewport == PS_WIDE ? @"WIDE" : viewport == PS_FILL ? @"FILL" : @"16:9";
-    NSString *text = [NSString stringWithFormat:@"%@ · %@", aspect, scale[PSPrefRenderScale()]];
+    unsigned preset = PSPrefRenderScale();
+    BOOL mfx = PSPrefTemporalUpscale() && preset != PS_NATIVE;
+    NSString *text = mfx ? [NSString stringWithFormat:@"%@ · %@ · MFX", aspect, scale[preset]]
+                         : [NSString stringWithFormat:@"%@ · %@", aspect, scale[preset]];
     PSSetTrackedText(metric, text, PSFontTitle(10.5), PS_COLOR_GOLD_HI, 1.3);
 }
 

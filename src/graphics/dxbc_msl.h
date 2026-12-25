@@ -43,6 +43,17 @@ typedef struct PSDxbcInputAttr {
     uint8_t  rw_mask;   // 4-bit used mask
 } PSDxbcInputAttr;
 
+typedef enum PSDxbcShaderRole {
+    PS_DXBC_ROLE_GENERIC    = 0,
+    PS_DXBC_ROLE_WORLD_PS   = 1,
+    PS_DXBC_ROLE_VELOMAP_VS = 2,
+    PS_DXBC_ROLE_CMB_PS     = 3,
+    PS_DXBC_ROLE_TONEMAP_PS = 4,
+    PS_DXBC_ROLE_FXAA_PS    = 5,
+    PS_DXBC_ROLE_UI_PS      = 6,
+    PS_DXBC_ROLE_VELOMAP_PS = 7
+} PSDxbcShaderRole;
+
 typedef struct PSDxbcShaderInfo {
     uint32_t stage;              // PSDxbcStage
     uint32_t major;              // 4 or 5
@@ -61,6 +72,10 @@ typedef struct PSDxbcShaderInfo {
     uint8_t  uses_vertex_id;     // VS reads SV_VertexID
     uint8_t  uses_front_face;    // PS reads SV_IsFrontFace
     uint8_t  uses_position_in;   // PS reads SV_Position
+    uint8_t  shader_role;        // PSDxbcShaderRole (derived from RDEF)
+    uint8_t  has_mip_bias;       // PS binds constant float &ps_mip_bias [[buffer(15)]]
+    uint8_t  cur_to_prev_slot;   // CB slot of g_mCurToPrevScreen (0xFF if absent)
+    uint16_t cur_to_prev_offset; // Byte offset of g_mCurToPrevScreen (0xFFFF if absent)
 } PSDxbcShaderInfo;
 
 // Deterministic 128-bit content hash and entry-point naming ("vs_<16hex>" / "ps_<16hex>")

@@ -15,6 +15,98 @@ int g_d3d_com_mapped;
 uint8_t g_ps_ui_wide;
 uint32_t g_ps_ui_stats[4];
 
+static PSMetalTemporalState *g_ps_temporal;
+static PSMetalTemporalState  g_ps_temporal_fallback;
+
+void PSAOTBindTemporalState(PSMetalTemporalState *state) {
+    g_ps_temporal = state;
+}
+
+static inline PSMetalTemporalState *ps_temporal_state(void) {
+    return g_ps_temporal ? g_ps_temporal : &g_ps_temporal_fallback;
+}
+
+static int ps_read_camera_pose(uint64_t cam_va, PSMetalCameraPose *out) {
+    if (!cam_va || !out) return 0;
+    for (int i = 0; i < 16; ++i) out->matrix[i] = rdf(cam_va + (uint64_t)(i * 4));
+    out->fov    = rdf(cam_va + 0x50ull);
+    out->nearZ  = rdf(cam_va + 0x54ull);
+    out->farZ   = rdf(cam_va + 0x58ull);
+    out->width  = rd32(cam_va + 0x5cull);
+    out->height = rd32(cam_va + 0x60ull);
+    out->aspect = rdf(cam_va + 0x64ull);
+    out->valid  = (out->width >= 64u && out->height >= 64u && out->fov > 0.0f) ? 1u : 0u;
+    return out->valid;
+}
+
+static int ps_same_camera_pose(const PSMetalCameraPose *a, const PSMetalCameraPose *b) {
+    if (!a->valid || !b->valid) return 0;
+    if (a->width != b->width || a->height != b->height) return 0;
+    if (a->fov != b->fov || a->nearZ != b->nearZ || a->farZ != b->farZ) return 0;
+    return a->matrix[12] == b->matrix[12] &&
+           a->matrix[13] == b->matrix[13] &&
+           a->matrix[14] == b->matrix[14] &&
+           a->matrix[8]  == b->matrix[8]  &&
+           a->matrix[9]  == b->matrix[9]  &&
+           a->matrix[10] == b->matrix[10];
+}
+
+void PSRecompWorldCameraBegin(uint64_t cam_va) {
+    PSMetalTemporalState *st = ps_temporal_state();
+    PSMetalCameraPose pose;
+    if (!ps_read_camera_pose(cam_va, &pose)) return;
+    PSMetalTemporalBeginWorldFrame(st, &pose);
+    if (!st->enabled) return;
+    // Only tag the standard projection branch (+0x70 == 0). Keep a strictly
+    // non-zero tag in +0x74 so copies inherit it while unjittered copies
+    // (e.g. 0x140b82c00 which explicitly zeros +0x74) remain unjittered.
+    if (rd8(cam_va + 0x70ull) == 0u) {
+        float tag = (st->jitterX != 0.0f) ? st->jitterX : 1e-6f;
+        wrf(cam_va + 0x74ull, tag);
+    }
+}
+
+int PSRecompCameraJitterXY(uint64_t cam_va, float *jx_out, float *jy_out) {
+    PSMetalTemporalState *st = ps_temporal_state();
+    if (!st->enabled || !cam_va) return 0;
+    // Explicitly zeroed +0x74 (shadow, cubemap, menu, or 0x140b82c00 unjittered copy).
+    if (rdf(cam_va + 0x74ull) == 0.0f) return 0;
+    PSMetalCameraPose pose;
+    if (!ps_read_camera_pose(cam_va, &pose)) return 0;
+    if (ps_same_camera_pose(&pose, &st->currCam)) {
+        *jx_out = st->jitterX;
+        *jy_out = st->jitterY;
+        return 1;
+    }
+    if (ps_same_camera_pose(&pose, &st->prevCam)) {
+        *jx_out = st->prevJitterX;
+        *jy_out = st->prevJitterY;
+        return 1;
+    }
+    return 0;
+}
+
+uint8_t PSRecompVelocityGate(int inner, uint8_t stock_enabled) {
+    PSMetalTemporalState *st = ps_temporal_state();
+    if (inner) {
+        if (stock_enabled) st->stats.gateInnerOpen++;
+        else st->stats.gateInnerClosed++;
+    } else {
+        if (stock_enabled) st->stats.gateOuterOpen++;
+        else st->stats.gateOuterClosed++;
+    }
+    // Respect Scholar's history and allocation gates. The renderer only
+    // consumes object motion captured during the current frame.
+    return stock_enabled;
+}
+
+int PSRecompSkipFXAA(void) {
+    PSMetalTemporalState *st = ps_temporal_state();
+    if (!st->resolvedThisFrame) return 0;
+    st->stats.fxaaSkipped++;
+    return 1;
+}
+
 PSUILayoutStats PSRecompUILayoutStats(void) {
     return (PSUILayoutStats){g_ps_ui_stats[0], g_ps_ui_stats[1],
                              g_ps_ui_stats[2], g_ps_ui_stats[3]};
@@ -369,6 +461,8 @@ static int hl_present(void *u, PSHandleId sc, PSHandleId bb, uint32_t sync, uint
 void ps_recomp_d3d_reset(void) {
     g_d3d_com_mapped = 0;
     g_ps_ui_wide = 0;
+    g_ps_temporal = NULL;
+    memset(&g_ps_temporal_fallback, 0, sizeof g_ps_temporal_fallback);
     memset(g_ps_ui_stats, 0, sizeof g_ps_ui_stats);
     memset(&g_d3d_bridge, 0, sizeof g_d3d_bridge);
     free(g_d3d_obj_mem);

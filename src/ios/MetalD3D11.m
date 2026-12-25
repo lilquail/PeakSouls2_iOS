@@ -3,6 +3,7 @@
 #include "texture_bc.h"
 #include "metal_blend.h"
 #include "metal_pass.h"
+#include "metal_temporal.h"
 #include "scholar_ui.h"
 #include "frame_timing.h"
 #include "metal_cache.h"
@@ -111,7 +112,8 @@ static NSUInteger d3dAddressToMetal(uint32_t a) {
     MTLCompileOptions *options;
     NSString *source, *entry;
     PSDxbcShaderInfo info;
-    id<MTLFunction> result;
+    id<MTLFunction> result, motionResult;
+    BOOL captureMotion;
     NSError *failure;
     int claimed;
     int done;
@@ -130,6 +132,14 @@ static void compileShaderJobBody(PSShaderJob *job) {
         id<MTLLibrary> lib = [job->device newLibraryWithSource:job->source options:job->options error:&error];
         job->result = [lib newFunctionWithName:job->entry];
         if (!job->result) job->failure = error;
+        if (job->result && job->captureMotion &&
+            (job->info.shader_role == PS_DXBC_ROLE_VELOMAP_VS ||
+             job->info.shader_role == PS_DXBC_ROLE_VELOMAP_PS)) {
+            NSString *source = [NSString stringWithFormat:@"#define PS_CAPTURE_MOTION 1\n%@", job->source];
+            id<MTLLibrary> motion = [job->device newLibraryWithSource:source options:job->options error:&error];
+            job->motionResult = [motion newFunctionWithName:job->entry];
+            if (!job->motionResult) job->failure = error;
+        }
         job->source = nil;
         job->options = nil;
         job->device = nil;
@@ -153,7 +163,7 @@ static void compileShaderJob(PSShaderJob *job) {
 }
 @end
 
-enum { PS_SHADER_SLOTS = 4096, PS_SHADER_CACHE_MAGIC = 0x50535348u, PS_SHADER_CACHE_VER = 1u };
+enum { PS_SHADER_SLOTS = 4096, PS_SHADER_CACHE_MAGIC = 0x50535348u, PS_SHADER_CACHE_VER = 5u };
 typedef struct {
     uint64_t h1, h2;
     uint8_t  stage;
@@ -182,6 +192,10 @@ typedef struct {
 @public
     id<MTLBuffer>              buffer;
     id<MTLTexture>             texture;
+    // Only the owning 2D resource holds a native rendition, never individual views.
+    id<MTLTexture>             nativeColor;
+    uint64_t                   nativeStamp; // nonzero while nativeColor owns the latest pixels
+    uint32_t                   nativeWorldFrame;
     id<MTLFunction>            function;
     PSShaderJob               *shader;
     const PSDxbcShaderInfo    *shaderInfo;
@@ -214,6 +228,7 @@ typedef struct {
     uint8_t                    visState; // 0=idle, 1=active, 2=pending, 3=resolved
     uint8_t                    visDrew;
     uint8_t                    visPolls;
+    int8_t                     meshSign;
 }
 @end
 @implementation PSMetalD3D11Slot @end
@@ -327,9 +342,28 @@ typedef struct {
     BOOL _paused;
     unsigned _inFlight;
     id<MTLRenderPipelineState> _screen;
+    id<MTLRenderPipelineState> _screenGamma, _scaleColor;
     id<MTLRenderPipelineState> _movieScreen;
+    id<MTLComputePipelineState> _temporalMotionCS;
+    id<MTLRenderPipelineState> _motionScreen;
+    id<MTLTexture> _objectMotion;
+    BOOL _motionPass, _objectsWritten;
+    unsigned _motionView, _motionSources;
+    PSMetalCameraReproj _motionParams;
     id<MTLTexture> _moviePlanes[3];
     CAMetalLayer *_output;
+    uint32_t _outputWidth, _outputHeight;
+    BOOL _temporalRequested, _temporalSupported, _nativePass;
+    float _temporalMinScale, _temporalMaxScale;
+    PSMetalTemporalState _temporal;
+    id<MTLFXTemporalScaler> _temporalScaler;
+    uint32_t _temporalInW, _temporalInH, _temporalOutW, _temporalOutH;
+    id<MTLTexture> _temporalDepthTex, _temporalMotionTex;
+    id<MTLTexture> _temporalOutHdrTex, _sceneDepthTex;
+    id<MTLTexture> _gammaSource, _gammaLutTex;
+    PSHandleId _gammaTarget;
+    BOOL _gammaHasWorld;
+    uint32_t _sceneW, _sceneH, _velomapLastW, _velomapLastH;
     unsigned _batchSize, _retiredCount, _retiredBytes;
     NSString *_failure, *_gpuFailure;
     unsigned _scheduled, _displayed, _missed, _gpuErrors, _suspended;
@@ -422,6 +456,7 @@ static void endPass(PSMetalD3D11 *self) {
     [self->_render endEncoding];
     self->_skippedBinds += self->_bindings.skipped;
     self->_render = nil;
+    self->_nativePass = 0;
     self->_targets = (PSMetalTargets){0};
 }
 
@@ -1323,6 +1358,7 @@ static void loadPrewarmedShaders(PSMetalD3D11 *self) {
         job->options = self->_compileOpts;
         job->entry = entry;
         job->info = rec.info;
+        job->captureMotion = self->_temporal.enabled;
         job->ready = [NSCondition new];
         self->_shaderKeys[empty] = (PSShaderKey){rec.h1, rec.h2, rec.stage};
         self->_shaderJobs[empty] = job;
@@ -1376,6 +1412,7 @@ static int bkCreateShader(void *u, PSHandleId hid, PSObjKind kind, const void *d
         job->options = self->_compileOpts;
         job->entry = entry;
         job->info = *info;
+        job->captureMotion = self->_temporal.enabled;
         job->ready = [NSCondition new];
         if (empty < PS_SHADER_SLOTS) {
             self->_shaderKeys[empty] = (PSShaderKey){h1, h2, stage};
@@ -1481,6 +1518,7 @@ static int bkCreateSampler(void *u, PSHandleId hid, const PSD3D11SamplerDesc *de
 
 static void bkDestroyObject(void *u, PSHandleId hid, PSObjKind kind) {
     PSMetalD3D11 *self = (__bridge PSMetalD3D11 *)u;
+    if (self->_gammaTarget == hid) self->_gammaTarget = 0;
     if (kind == PS_OBJ_QUERY && self->_activeOcclusion == hid) {
         if (self->_render)
             [self->_render setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
@@ -1509,6 +1547,35 @@ static inline void markTextureRead(__unsafe_unretained PSMetalD3D11 *self, __uns
     } else {
         s->lastReadBatchSeq = self->_batchSeq;
     }
+}
+
+// Scale only when crossing between native composition and guest pixel coordinates.
+// Preserve alpha for subsequent blending, thumbnail copies and readback.
+static BOOL scaleColor(PSMetalD3D11 *self, id<MTLTexture> src, id<MTLTexture> dst) {
+    endPass(self);
+    endBlit(self);
+    @autoreleasepool {
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        MTLRenderPassColorAttachmentDescriptor *ca = pass.colorAttachments[0];
+        ca.texture = dst;
+        ca.loadAction = MTLLoadActionDontCare;
+        ca.storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [batch(self) renderCommandEncoderWithDescriptor:pass];
+        if (!enc) return 0;
+        [enc setRenderPipelineState:self->_scaleColor];
+        [enc setFragmentTexture:src atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        ++self->_renderPasses;
+        return 1;
+    }
+}
+
+static BOOL restoreGuestColor(PSMetalD3D11 *self, PSMetalD3D11Slot *res, BOOL willWrite) {
+    if (!scaleColor(self, res->nativeColor, res->texture)) return 0;
+    markTextureRead(self, res);
+    if (willWrite) res->nativeStamp = 0;
+    return 1;
 }
 
 static int uploadTextureAsync(PSMetalD3D11 *self, PSHandleId res_id, __unsafe_unretained PSMetalD3D11Slot *s,
@@ -1597,6 +1664,8 @@ static int bkUpdateSubresource(void *u, PSHandleId res_id, uint32_t subres, cons
         return 1;
     }
     if (s->texture) {
+        if (s->nativeStamp && !restoreGuestColor(self, s, 1)) return 0;
+        if (self->_gammaTarget == res_id) self->_gammaTarget = 0;
         id<MTLTexture> t = (id)s->texture;
         PSSubresInfo sub;
         if (!decodeSubres(t, subres, &sub)) return 0;
@@ -1629,6 +1698,7 @@ static int bkMapResource(void *u, PSHandleId res_id, uint32_t subres, uint32_t m
     __unsafe_unretained PSMetalD3D11 *self = (__bridge PSMetalD3D11 *)u;
     __unsafe_unretained PSMetalD3D11Slot *s = slotOf(self, res_id);
     if (!s) return 0;
+    if (s->nativeStamp && !restoreGuestColor(self, s, map_type != PS_D3D_MAP_READ)) return 0;
     if (s->constantBytes) {
         uint32_t bw = s->byteWidth ? s->byteWidth : bufByteWidth(self, res_id);
         if (map_type != PS_D3D_MAP_READ) {
@@ -1767,9 +1837,12 @@ static void bkCopyResource(void *u, PSHandleId dst_id, PSHandleId src_id) {
     __unsafe_unretained PSMetalD3D11Slot *d = slotOf(self, dst_id);
     __unsafe_unretained PSMetalD3D11Slot *s = slotOf(self, src_id);
     if (!d || !s) return;
+    if (s->nativeStamp && !restoreGuestColor(self, s, 0)) return;
     id<MTLBlitCommandEncoder> enc = blitEncoder(self);
     if (!enc) return;
     if (d->texture && s->texture) {
+        d->nativeStamp = 0;
+        if (self->_gammaTarget == dst_id) self->_gammaTarget = 0;
         markTextureRead(self, d);
         markTextureRead(self, s);
         [enc copyFromTexture:s->texture toTexture:d->texture];
@@ -1792,6 +1865,8 @@ static void bkCopySubresource(void *u, PSHandleId dst_id, uint32_t dst_sub,
     __unsafe_unretained PSMetalD3D11Slot *d = slotOf(self, dst_id);
     __unsafe_unretained PSMetalD3D11Slot *s = slotOf(self, src_id);
     if (!d || !s) return;
+    if (s->nativeStamp && !restoreGuestColor(self, s, 0)) return;
+    if (d->nativeStamp && !restoreGuestColor(self, d, 1)) return;
     id<MTLBlitCommandEncoder> enc = blitEncoder(self);
     if (!enc) return;
     if (d->texture && s->texture) {
@@ -1803,6 +1878,7 @@ static void bkCopySubresource(void *u, PSHandleId dst_id, uint32_t dst_sub,
                 : (MTLSize){si.w, si.h, si.d};
             if (sz.width && sz.height && sz.depth &&
                 so.x + sz.width <= si.w && so.y + sz.height <= si.h && so.z + sz.depth <= si.d) {
+                if (self->_gammaTarget == dst_id) self->_gammaTarget = 0;
                 markTextureRead(self, d);
                 markTextureRead(self, s);
                 [enc copyFromTexture:s->texture sourceSlice:si.slice sourceLevel:si.level
@@ -1830,7 +1906,8 @@ static void bkCopySubresource(void *u, PSHandleId dst_id, uint32_t dst_sub,
 // TBDR skips loading and storing the separate stencil plane on depth-only passes,
 // and only attach visibilityResultBuffer on passes with an active occlusion query.
 static void beginPass(PSMetalD3D11 *self, const PSMetalTargets *targets,
-                      const PSMetalClears *clear, BOOL wantStencil) {
+                      const PSMetalClears *clear, BOOL wantStencil, id<MTLTexture> nativeColor,
+                      BOOL captureMotion) {
     endBlit(self);
     @autoreleasepool {
         MTLRenderPassDescriptor *rp = self->_passDesc;
@@ -1849,14 +1926,23 @@ static void beginPass(PSMetalD3D11 *self, const PSMetalTargets *targets,
                 continue;
             }
             rtvSlots[i] = rv;
-            if (!extent) extent = rv->texture;
+            __unsafe_unretained id<MTLTexture> color = nativeColor && !i ? nativeColor : rv->texture;
+            if (!extent) extent = color;
             nextColors |= (1u << i);
             const float *rgba = PSMetalClearColor(clear, targets->rtv[i]);
             MTLRenderPassColorAttachmentDescriptor *ca = rp.colorAttachments[i];
-            ca.texture = rv->texture;
+            ca.texture = color;
             ca.loadAction = rgba ? MTLLoadActionClear : MTLLoadActionLoad;
             ca.storeAction = MTLStoreActionUnknown;
             if (rgba) ca.clearColor = (MTLClearColor){rgba[0],rgba[1],rgba[2],rgba[3]};
+        }
+        if (captureMotion) {
+            MTLRenderPassColorAttachmentDescriptor *ca = rp.colorAttachments[1];
+            ca.texture = self->_objectMotion;
+            ca.loadAction = self->_objectsWritten ? MTLLoadActionLoad : MTLLoadActionClear;
+            ca.clearColor = (MTLClearColor){0,0,0,0};
+            ca.storeAction = MTLStoreActionUnknown;
+            nextColors |= 2u;
         }
         self->_passColorMask = nextColors;
         self->_passColorDiscardMask = 0;
@@ -1912,6 +1998,8 @@ static void beginPass(PSMetalD3D11 *self, const PSMetalTargets *targets,
                                                     offset:(NSUInteger)qs->visSlot * 8u];
         }
         self->_targets = *targets;
+        self->_nativePass = nativeColor != nil;
+        self->_motionPass = captureMotion;
         self->_passWidth = extent.width;
         self->_passHeight = extent.height;
         self->_bindings = (PSEncoderBindings){0};
@@ -1969,7 +2057,7 @@ static void drainClearsSubset(PSMetalD3D11 *self, PSMetalClears *clear) {
         if (n || targets.dsv) {
             BOOL wantStencil = (batchClear.depthCount &&
                                 (batchClear.depths[0].flags & PS_D3D_CLEAR_STENCIL) != 0);
-            beginPass(self, &targets, &batchClear, wantStencil);
+            beginPass(self, &targets, &batchClear, wantStencil, nil, 0);
             endPass(self);
         }
     }
@@ -1981,7 +2069,7 @@ static void drainClearsSubset(PSMetalD3D11 *self, PSMetalClears *clear) {
         depthOnly.depths[0] = clear->depths[d];
         depthOnly.depthCount = 1;
         BOOL wantStencil = (depthOnly.depths[0].flags & PS_D3D_CLEAR_STENCIL) != 0;
-        beginPass(self, &targets, &depthOnly, wantStencil);
+        beginPass(self, &targets, &depthOnly, wantStencil, nil, 0);
         endPass(self);
     }
 }
@@ -1996,7 +2084,11 @@ static void drainClears(PSMetalD3D11 *self) {
 static void bkClearRTV(void *u, PSHandleId rtv_id, const float rgba[4]) {
     PSMetalD3D11 *self = (__bridge PSMetalD3D11 *)u;
     if (!rtv_id || !rgba) return;
-    if (self->_render && targetsUseRes(self, &self->_targets, resOfView(self, rtv_id))) {
+    PSHandleId color = resOfView(self, rtv_id);
+    __unsafe_unretained PSMetalD3D11Slot *res = slotOf(self, color);
+    if (res) res->nativeStamp = 0;
+    if (self->_gammaTarget == color) self->_gammaTarget = 0;
+    if (self->_render && targetsUseRes(self, &self->_targets, color)) {
         // Immediate full-view clear overwrites this attachment before any read: skip TBDR store.
         for (unsigned i = 0; i < PS_D3D11_MAX_RTV; ++i) {
             if (self->_targets.rtv[i] == rtv_id) self->_passColorDiscardMask |= (uint8_t)(1u << i);
@@ -2222,7 +2314,8 @@ static void enqueueArchivePso(PSMetalD3D11 *self, MTLRenderPipelineDescriptor *p
 }
 
 static BOOL getOrBuildPso(
-    __unsafe_unretained PSMetalD3D11 *self, const PSD3D11PipelineState *st, BOOL wantStencil,
+    __unsafe_unretained PSMetalD3D11 *self, const PSD3D11PipelineState *st, PSHandleId depthView, BOOL wantStencil,
+    __unsafe_unretained id<MTLFunction> motionVS, __unsafe_unretained id<MTLFunction> motionPS,
     __unsafe_unretained PSMetalD3D11Slot *vs,
     __unsafe_unretained PSMetalD3D11Slot *ps,
     const PSDxbcShaderInfo *info,
@@ -2248,7 +2341,8 @@ static BOOL getOrBuildPso(
         __unsafe_unretained PSMetalD3D11Slot *rv = slotOf(self, st->rtv[i]);
         key.rtv_fmt[i] = rv ? rv->pixelFormat : 0;
     }
-    __unsafe_unretained PSMetalD3D11Slot *dv = slotOf(self, st->dsv);
+    if (motionPS) key.rtv_fmt[1] = MTLPixelFormatRGBA16Float;
+    __unsafe_unretained PSMetalD3D11Slot *dv = slotOf(self, depthView);
     key.dsv_fmt = dv ? dv->pixelFormat : 0;
     key.stencil_fmt = (wantStencil && key.dsv_fmt == MTLPixelFormatDepth32Float_Stencil8)
         ? key.dsv_fmt : 0;
@@ -2270,8 +2364,8 @@ static BOOL getOrBuildPso(
     id<MTLRenderPipelineState> pso = nil;
     @autoreleasepool {
         MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-        pd.vertexFunction = vs->function;
-        pd.fragmentFunction = ps?ps->function:nil;
+        pd.vertexFunction = motionVS ? motionVS : vs->function;
+        pd.fragmentFunction = motionPS ? motionPS : (ps ? ps->function : nil);
         if (info->vs_input_count) {
             MTLVertexDescriptor *vd = *streamsOut
                 ? makeLayout(&self->_canonLayouts.items[key.layout - 1u], info, &key) : nil;
@@ -2289,6 +2383,7 @@ static BOOL getOrBuildPso(
         for (unsigned i=0;i<PS_D3D11_MAX_RTV;i++) {
             if (!key.rtv_fmt[i]) continue;
             pd.colorAttachments[i].pixelFormat=key.rtv_fmt[i];
+            if (motionPS && i == 1) continue; // Never blend or mask raw motion.
             if (blendDesc) applyBlend(pd.colorAttachments[i], &blendDesc->RenderTarget[blendDesc->IndependentBlendEnable ? i : 0]);
         }
         if (key.dsv_fmt) {
@@ -2385,6 +2480,181 @@ static void bindStageCb(__unsafe_unretained PSMetalD3D11 *self, __unsafe_unretai
     }
 }
 
+static id<MTLTexture> makePrivateTex2D(id<MTLDevice> dev, NSUInteger fmt,
+                                       uint32_t w, uint32_t h, NSUInteger usage) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor new];
+    td.textureType = MTLTextureType2D;
+    td.pixelFormat = fmt;
+    td.width = w;
+    td.height = h;
+    td.depth = 1;
+    td.mipmapLevelCount = 1;
+    td.arrayLength = 1;
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = usage;
+    return [dev newTextureWithDescriptor:td];
+}
+
+static BOOL ensureTemporalScaler(PSMetalD3D11 *self, uint32_t sceneW, uint32_t sceneH) {
+    if (!self->_temporalRequested || !self->_temporalSupported || !self->_temporalMotionCS) {
+        self->_temporal.scalerReady = 0;
+        return 0;
+    }
+    uint32_t activeW = self->_rt.display_width;
+    uint32_t activeH = self->_rt.display_height;
+    uint32_t outW = self->_outputWidth;
+    uint32_t outH = self->_outputHeight;
+    if (!PSMetalTemporalConfigValid(sceneW, sceneH, activeW, activeH, outW, outH,
+                                    self->_temporalMinScale, self->_temporalMaxScale)) {
+        self->_temporal.scalerReady = 0;
+        return 0;
+    }
+    if (self->_temporalScaler &&
+        self->_temporalInW == sceneW && self->_temporalInH == sceneH &&
+        self->_temporalOutW == outW && self->_temporalOutH == outH) {
+        self->_temporal.scalerReady = 1;
+        return 1;
+    }
+    @autoreleasepool {
+        MTLFXTemporalScalerDescriptor *desc = [MTLFXTemporalScalerDescriptor new];
+        desc.colorTextureFormat = MTLPixelFormatRGBA16Float;
+        desc.depthTextureFormat = MTLPixelFormatR32Float;
+        desc.motionTextureFormat = MTLPixelFormatRG16Float;
+        desc.outputTextureFormat = MTLPixelFormatRGBA16Float;
+        desc.inputWidth = sceneW;
+        desc.inputHeight = sceneH;
+        desc.outputWidth = outW;
+        desc.outputHeight = outH;
+        desc.inputContentPropertiesEnabled = 1;
+        desc.inputContentMinScale = self->_temporalMinScale;
+        desc.inputContentMaxScale = self->_temporalMaxScale;
+        desc.autoExposureEnabled = 1;
+        desc.requiresSynchronousInitialization = 1;
+
+        id<MTLFXTemporalScaler> scaler = [desc newTemporalScalerWithDevice:self->_device];
+        if (!scaler) {
+            self->_temporalScaler = nil;
+            self->_temporal.scalerReady = 0;
+            return 0;
+        }
+        NSUInteger depthUsage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead | scaler.depthTextureUsage;
+        NSUInteger motionUsage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead | scaler.motionTextureUsage;
+        NSUInteger outHdrUsage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | scaler.outputTextureUsage;
+
+        id<MTLTexture> dTex = makePrivateTex2D(self->_device, MTLPixelFormatR32Float, sceneW, sceneH, depthUsage);
+        id<MTLTexture> mTex = makePrivateTex2D(self->_device, MTLPixelFormatRG16Float, sceneW, sceneH, motionUsage);
+        id<MTLTexture> ohTex = makePrivateTex2D(self->_device, MTLPixelFormatRGBA16Float, outW, outH, outHdrUsage);
+        if (!dTex || !mTex || !ohTex) {
+            self->_temporalScaler = nil;
+            self->_temporal.scalerReady = 0;
+            return 0;
+        }
+        self->_temporalScaler = scaler;
+        self->_temporalDepthTex = dTex;
+        self->_temporalMotionTex = mTex;
+        self->_temporalOutHdrTex = ohTex;
+        self->_temporalInW = sceneW;
+        self->_temporalInH = sceneH;
+        self->_temporalOutW = outW;
+        self->_temporalOutH = outH;
+        self->_temporal.scalerReady = 1;
+        PSMetalTemporalResetHistory(&self->_temporal);
+        return 1;
+    }
+}
+
+static BOOL runTemporalUpscale(PSMetalD3D11 *self, id<MTLTexture> hdr) {
+    if (!self->_temporalScaler || !hdr || !self->_sceneDepthTex ||
+        !self->_temporalDepthTex || !self->_temporalMotionTex || !self->_temporalOutHdrTex)
+        return 0;
+    // End active render pass, resolve pending clears, and close any open blit encoder
+    // before dispatching compute and MetalFX on the same command buffer.
+    endPass(self);
+    drainClears(self);
+    endBlit(self);
+
+    uint32_t activeW = self->_rt.display_width;
+    uint32_t activeH = self->_rt.display_height;
+    PSMetalCameraReproj reproj = {0};
+    const PSMetalCameraPose *prevCam = self->_temporal.prevCam.valid ? &self->_temporal.prevCam : &self->_temporal.currCam;
+    if (!PSMetalBuildCameraReproj(&self->_temporal.currCam, prevCam, activeW, activeH,
+                                  self->_temporal.jitterX, self->_temporal.jitterY, &reproj)) {
+        self->_temporal.resetPending = 1u;
+        return 0;
+    }
+    reproj.prevJitterX = self->_temporal.prevJitterX;
+    reproj.prevJitterY = self->_temporal.prevJitterY;
+    reproj.useObjects = self->_objectsWritten && !self->_temporal.resetPending;
+
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = batch(self);
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        if (!ce) return 0;
+        [ce setComputePipelineState:self->_temporalMotionCS];
+        [ce setTexture:self->_sceneDepthTex atIndex:0];
+        [ce setTexture:self->_temporalDepthTex atIndex:1];
+        [ce setTexture:self->_temporalMotionTex atIndex:2];
+        [ce setTexture:reproj.useObjects ? self->_objectMotion : self->_dummyTex[2] atIndex:3];
+        [ce setBytes:&reproj length:sizeof(reproj) atIndex:0];
+        MTLSize grid = {self->_temporalInW, self->_temporalInH, 1};
+        MTLSize group = {16, 16, 1};
+        [ce dispatchThreads:grid threadsPerThreadgroup:group];
+        [ce endEncoding];
+
+        id<MTLFXTemporalScaler> scaler = self->_temporalScaler;
+        scaler.colorTexture = hdr;
+        scaler.depthTexture = self->_temporalDepthTex;
+        scaler.motionTexture = self->_temporalMotionTex;
+        scaler.outputTexture = self->_temporalOutHdrTex;
+        scaler.inputContentWidth = activeW;
+        scaler.inputContentHeight = activeH;
+        scaler.motionVectorScaleX = 1.0f;
+        scaler.motionVectorScaleY = 1.0f;
+        scaler.jitterOffsetX = self->_temporal.jitterX;
+        scaler.jitterOffsetY = self->_temporal.jitterY;
+        scaler.depthReversed = 0;
+        scaler.preExposure = 1.0f;
+        BOOL doReset = self->_temporal.resetPending != 0;
+        scaler.reset = doReset;
+        [scaler encodeToCommandBuffer:cb];
+        self->_motionParams = reproj;
+        if (reproj.useObjects) ++self->_temporal.stats.objectFrames;
+        if (doReset) self->_temporal.stats.historyResets++;
+        self->_temporal.resetPending = 0u;
+    }
+    return 1;
+}
+
+// Borrow the parent under the D3D lock, just like slotOf. Avoid ARC traffic
+// for every texture binding on the draw thread.
+static inline void *nativeResourcePtr(__unsafe_unretained PSMetalD3D11 *self,
+                                      __unsafe_unretained PSMetalD3D11Slot *view) {
+    if (!self->_temporalRequested || !view || view->pixelFormat != MTLPixelFormatRGBA8Unorm) return NULL;
+    __unsafe_unretained PSMetalD3D11Slot *res = slotOf(self, view->parentRes);
+    return res && res->nativeStamp ? (__bridge void *)res : NULL;
+}
+#define nativeResource(self, view) ((__bridge PSMetalD3D11Slot *)nativeResourcePtr((self), (view)))
+
+static BOOL ensureNativeColor(PSMetalD3D11 *self, PSMetalD3D11Slot *res,
+                              uint32_t width, uint32_t height) {
+    if (!res->nativeColor) {
+        uint32_t w = PSMetalNativeExtent(width, self->_rt.display_width, self->_outputWidth);
+        uint32_t h = PSMetalNativeExtent(height, self->_rt.display_height, self->_outputHeight);
+        res->nativeColor = makePrivateTex2D(self->_device, MTLPixelFormatRGBA8Unorm, w, h,
+                                           MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+    }
+    return res->nativeColor != nil;
+}
+
+static BOOL isSwapchainColor(PSMetalD3D11 *self, PSHandleId color) {
+    for (unsigned i = 0; i < PS_D3D11_MAX_SWAPCHAINS; ++i) {
+        if (!self->_rt.swapchain_used[i]) continue;
+        for (unsigned j = 0; j < PS_D3D11_MAX_BACKBUF; ++j)
+            if (self->_rt.swapchain_pool[i].backbuffers[j] == color) return 1;
+    }
+    return 0;
+}
+
 static void bkDraw(void *u, const PSD3D11PipelineState *st, const PSD3D11DrawArgs *args) {
     __unsafe_unretained PSMetalD3D11 *self = (__bridge PSMetalD3D11 *)u;
     if (__atomic_load_n(&self->_suspended,__ATOMIC_ACQUIRE)) return;
@@ -2404,13 +2674,116 @@ static void bkDraw(void *u, const PSD3D11PipelineState *st, const PSD3D11DrawArg
 
     const PSD3D11DepthStencilDesc *dsDesc = st->ds_state ? PSD3D11GetDSDesc(&self->_rt, st->ds_state) : NULL;
     PSMetalTargets targets = PSMetalDrawTargets(st);
+    __unsafe_unretained PSMetalD3D11Slot *rtv0Slot = slotOf(self, targets.rtv[0]);
     __unsafe_unretained PSMetalD3D11Slot *dsvSlot = slotOf(self, targets.dsv);
-    BOOL dsvHasStencilFmt = (dsvSlot && dsvSlot->pixelFormat == MTLPixelFormatDepth32Float_Stencil8);
-    BOOL drawUsesStencil = dsvHasStencilFmt && dsDesc && (dsDesc->StencilEnable != 0);
 
-    BOOL keepPass = (self->_render && PSMetalSameTargets(&self->_targets, &targets) &&
-                     !(drawUsesStencil && !self->_passHasStencil) &&
-                     !(self->_activeOcclusion && !self->_passHasVis));
+    // Live First-Experiment telemetry: track Velomap and CMB draw coverage
+    // regardless of whether Temporal MetalFX is enabled.
+    if (vs->shader_role == PS_DXBC_ROLE_VELOMAP_VS) {
+        self->_temporal.stats.velomapDraws++;
+        self->_temporal.frameVelomapDraws++;
+        if (rtv0Slot && rtv0Slot->texture) {
+            self->_velomapLastW = (uint32_t)rtv0Slot->texture.width;
+            self->_velomapLastH = (uint32_t)rtv0Slot->texture.height;
+        }
+    }
+    if (ps && ps->shader_role == PS_DXBC_ROLE_CMB_PS) {
+        self->_temporal.stats.cmbDraws++;
+    }
+
+    // Match depth to the active scene. The tone mapper can sample a different
+    // HDR texture after post-processing, so its live t0 is the color authority.
+    uint32_t activeW = self->_rt.display_width, activeH = self->_rt.display_height;
+    BOOL resolving = self->_temporal.enabled && self->_temporal.currHasWorld &&
+                     !self->_temporal.resolvedThisFrame;
+    // The capture programs exchange current and previous clip positions.
+    // Bind them as a pair so their varying signatures always agree.
+    __unsafe_unretained id<MTLFunction> motionVS = nil, motionPS = nil;
+    if (resolving && vs->shader_role == PS_DXBC_ROLE_VELOMAP_VS &&
+        ps && ps->shader_role == PS_DXBC_ROLE_VELOMAP_PS && rtv0Slot &&
+        rtv0Slot->pixelFormat == MTLPixelFormatRGBA8Unorm && psSlot->canonId &&
+        psSlot->canonId <= PS_SHADER_SLOTS && vsSlot->canonId && vsSlot->canonId <= PS_SHADER_SLOTS) {
+        const PSD3D11Tex2DDesc *td = &self->_rt.objects[rtv0Slot->parentRes].u.tex2d;
+        if (PSMetalVelocityTarget(td, st, activeW, activeH)) {
+            if (vsSlot->shader || psSlot->shader)
+                resolveShaderPair(self, vsSlot, st->vs, psSlot, st->ps);
+            __unsafe_unretained PSShaderJob *vj = self->_shaderJobs[vsSlot->canonId - 1u];
+            __unsafe_unretained PSShaderJob *pj = self->_shaderJobs[psSlot->canonId - 1u];
+            if (vj && pj && vj->motionResult && pj->motionResult) {
+                if (!self->_objectMotion)
+                    self->_objectMotion = makePrivateTex2D(self->_device, MTLPixelFormatRGBA16Float,
+                        td->Width, td->Height, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+                if (self->_objectMotion) {
+                    motionVS = vj->motionResult;
+                    motionPS = pj->motionResult;
+                }
+                if (!vsSlot->meshSign) vsSlot->meshSign = (int8_t)PSVelocityMeshSign(vs);
+            }
+        }
+    }
+    if (resolving && rtv0Slot && dsvSlot && dsvSlot->texture &&
+        rtv0Slot->pixelFormat == MTLPixelFormatRGBA16Float &&
+        dsvSlot->pixelFormat == MTLPixelFormatDepth32Float_Stencil8 &&
+        self->_sceneDepthTex != dsvSlot->texture) {
+        uint32_t w = (uint32_t)dsvSlot->texture.width, h = (uint32_t)dsvSlot->texture.height;
+        if (PSMetalSceneExtent(w, h, activeW, activeH) &&
+            rtv0Slot->texture.width == w && rtv0Slot->texture.height == h) {
+            self->_sceneDepthTex = dsvSlot->texture;
+            self->_sceneW = w;
+            self->_sceneH = h;
+        }
+    }
+
+    BOOL nativeDraw = 0;
+    BOOL samplesWorld = 0;
+    __unsafe_unretained id<MTLTexture> overrideSrv0 = nil;
+    __unsafe_unretained PSMetalD3D11Slot *color = nil;
+    if (self->_temporalRequested && rtv0Slot && rtv0Slot->pixelFormat == MTLPixelFormatRGBA8Unorm) {
+        PSHandleId dst = rtv0Slot->parentRes;
+        color = slotOf(self, dst);
+        if (dst == self->_gammaTarget) self->_gammaTarget = 0;
+        const PSD3D11Tex2DDesc *td = &self->_rt.objects[dst].u.tex2d;
+        if (color && td->Format == PS_FMT_R8G8B8A8_UNORM && td->ArraySize == 1 && td->MipLevels == 1 &&
+            PSMetalSceneExtent(td->Width, td->Height, activeW, activeH) &&
+            PSMetalCanComposite(st, dsDesc, ps)) {
+            __unsafe_unretained PSMetalD3D11Slot *srv0 = (ps->srv_mask & 1u) ? slotOf(self, st->ps_srv[0]) : nil;
+            __unsafe_unretained PSMetalD3D11Slot *src = nativeResource(self, srv0);
+            samplesWorld = src && self->_temporal.resolvedThisFrame &&
+                           src->nativeWorldFrame == self->_temporal.frameIndex;
+            // The embedded gamma shader loads by integer position. Only fold
+            // the actual native composite -> swapchain edge into presentation.
+            if (src && PSMetalGammaDraw(ps) && self->_screenGamma && isSwapchainColor(self, dst)) {
+                __unsafe_unretained PSMetalD3D11Slot *lut = slotOf(self, st->ps_srv[1]);
+                if (lut && lut->texture) {
+                    self->_gammaSource = src->nativeColor;
+                    self->_gammaLutTex = lut->texture;
+                    self->_gammaTarget = dst;
+                    self->_gammaHasWorld = samplesWorld;
+                    return;
+                }
+            }
+            BOOL tone = resolving && ps->shader_role == PS_DXBC_ROLE_TONEMAP_PS &&
+                        self->_sceneDepthTex && srv0 && srv0->pixelFormat == MTLPixelFormatRGBA16Float &&
+                        srv0->texture.width == self->_sceneW && srv0->texture.height == self->_sceneH;
+            if (tone && ensureNativeColor(self, color, td->Width, td->Height) &&
+                ensureTemporalScaler(self, self->_sceneW, self->_sceneH) &&
+                runTemporalUpscale(self, srv0->texture)) {
+                overrideSrv0 = self->_temporalOutHdrTex;
+                markTextureRead(self, srv0);
+            }
+            nativeDraw = PSMetalNativeColorDraw(ps, color->nativeStamp != 0, src != nil, overrideSrv0 != nil) &&
+                         (color->nativeColor || ensureNativeColor(self, color, td->Width, td->Height));
+        }
+        // A depth-tested pass must use matching guest dimensions again.
+        if (!nativeDraw && color && color->nativeStamp && !restoreGuestColor(self, color, 1)) return;
+    }
+    if (nativeDraw) targets.dsv = 0;
+    BOOL dsvHasStencilFmt = targets.dsv && dsvSlot && dsvSlot->pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
+    BOOL drawUsesStencil = dsvHasStencilFmt && dsDesc && dsDesc->StencilEnable;
+    BOOL keepPass = self->_render && self->_nativePass == nativeDraw && self->_motionPass == (motionPS != nil) &&
+                    PSMetalSameTargets(&self->_targets, &targets) &&
+                    !(drawUsesStencil && !self->_passHasStencil) &&
+                    !(self->_activeOcclusion && !self->_passHasVis);
     if (!keepPass) endPass(self);
     if (PSMetalHasPendingClears(&self->_clears)) {
         PSMetalClears conflicts;
@@ -2431,7 +2804,7 @@ static void bkDraw(void *u, const PSD3D11PipelineState *st, const PSD3D11DrawArg
 
     unsigned vertexStreams;
     __unsafe_unretained id<MTLRenderPipelineState> pso = nil;
-    if (!getOrBuildPso(self, st, wantStencil, vsSlot, psSlot, vs, &pso, &vertexStreams) || !pso) {
+    if (!getOrBuildPso(self, st, targets.dsv, wantStencil, motionVS, motionPS, vsSlot, psSlot, vs, &pso, &vertexStreams) || !pso) {
         if (folded) drainClearsSubset(self, &passClears);
         if (!__atomic_load_n(&self->_suspended,__ATOMIC_ACQUIRE)) rejectedDraw(self, st);
         return;
@@ -2440,7 +2813,17 @@ static void bkDraw(void *u, const PSD3D11PipelineState *st, const PSD3D11DrawArg
     if (keepPass) {
         ++self->_mergedDraws;
     } else {
-        beginPass(self, &targets, &passClears, wantStencil);
+        // A menu can begin with a blended glyph over an existing low-res
+        // background. A pending full clear or tone map needs no background copy.
+        if (nativeDraw && !color->nativeStamp && !overrideSrv0 &&
+            !PSMetalClearColor(&passClears, targets.rtv[0]) &&
+            !scaleColor(self, color->texture, color->nativeColor)) {
+            if (folded) drainClearsSubset(self, &passClears);
+            ++self->_drawFailures.encoder;
+            rejectedDraw(self, st);
+            return;
+        }
+        beginPass(self, &targets, &passClears, wantStencil, nativeDraw ? color->nativeColor : nil, motionPS != nil);
         if (!self->_render) { ++self->_drawFailures.encoder; rejectedDraw(self, st); return; }
         self->_foldedClears += folded;
     }
@@ -2457,8 +2840,8 @@ static void bkDraw(void *u, const PSD3D11PipelineState *st, const PSD3D11DrawArg
 
     // Every draw must also restore defaults when a D3D state becomes NULL.
     __unsafe_unretained PSMetalD3D11Slot *ds = slotOf(self, st->ds_state);
-    if (st->dsv) {
-        unsigned flags = PSD3D11GetDSVFlags(&self->_rt, st->dsv);
+    if (targets.dsv) {
+        unsigned flags = PSD3D11GetDSVFlags(&self->_rt, targets.dsv);
         if (ds && !ds->dsState[flags]) {
             if (dsDesc) ds->dsState[flags] = makeDepthState(self, *dsDesc, flags);
         }
@@ -2508,8 +2891,18 @@ static void bkDraw(void *u, const PSD3D11PipelineState *st, const PSD3D11DrawArg
 
     MTLViewport vp = {0, 0, self->_passWidth, self->_passHeight, 0, 1};
     if (st->vp_count) {
-        vp = (MTLViewport){st->vp[0].TopLeftX, st->vp[0].TopLeftY, st->vp[0].Width, st->vp[0].Height,
-                           st->vp[0].MinDepth, st->vp[0].MaxDepth};
+        if (nativeDraw) {
+            double ox, oy, ow, oh;
+            PSMetalScaleViewport(st->vp[0].TopLeftX, st->vp[0].TopLeftY,
+                                 st->vp[0].Width, st->vp[0].Height,
+                                 self->_rt.display_width, self->_rt.display_height,
+                                 self->_outputWidth, self->_outputHeight,
+                                 &ox, &oy, &ow, &oh);
+            vp = (MTLViewport){ox, oy, ow, oh, st->vp[0].MinDepth, st->vp[0].MaxDepth};
+        } else {
+            vp = (MTLViewport){st->vp[0].TopLeftX, st->vp[0].TopLeftY, st->vp[0].Width, st->vp[0].Height,
+                               st->vp[0].MinDepth, st->vp[0].MaxDepth};
+        }
     }
     // Scholar has already applied the layer's anchor to its transform
     // and clip. Preserve the resulting viewport and scissor together.
@@ -2524,14 +2917,24 @@ static void bkDraw(void *u, const PSD3D11PipelineState *st, const PSD3D11DrawArg
     MTLScissorRect scissor = {0, 0, self->_passWidth, self->_passHeight};
     if (scissorEnable) {
         if (!st->scissor_count) return;
-        int x=st->scissor[0].left, y=st->scissor[0].top;
-        int r=st->scissor[0].right, bottom=st->scissor[0].bottom;
-        if (x<0) x=0;
-        if (y<0) y=0;
-        if (r>(int)self->_passWidth) r=(int)self->_passWidth;
-        if (bottom>(int)self->_passHeight) bottom=(int)self->_passHeight;
-        if (x>=r || y>=bottom) return;
-        scissor = (MTLScissorRect){x,y,r-x,bottom-y};
+        if (nativeDraw) {
+            uint32_t sx, sy, sw, sh;
+            if (!PSMetalScaleScissor(st->scissor[0].left, st->scissor[0].top,
+                                     st->scissor[0].right, st->scissor[0].bottom,
+                                     self->_rt.display_width, self->_rt.display_height,
+                                     self->_outputWidth, self->_outputHeight,
+                                     &sx, &sy, &sw, &sh)) return;
+            scissor = (MTLScissorRect){sx, sy, sw, sh};
+        } else {
+            int x=st->scissor[0].left, y=st->scissor[0].top;
+            int r=st->scissor[0].right, bottom=st->scissor[0].bottom;
+            if (x<0) x=0;
+            if (y<0) y=0;
+            if (r>(int)self->_passWidth) r=(int)self->_passWidth;
+            if (bottom>(int)self->_passHeight) bottom=(int)self->_passHeight;
+            if (x>=r || y>=bottom) return;
+            scissor = (MTLScissorRect){x,y,r-x,bottom-y};
+        }
     }
     uint64_t scArr[4] = {scissor.x, scissor.y, scissor.width, scissor.height};
     if (!bindings->hasScissor || __builtin_memcmp(bindings->scissor, scArr, sizeof scArr) != 0) {
@@ -2555,6 +2958,24 @@ static void bkDraw(void *u, const PSD3D11PipelineState *st, const PSD3D11DrawArg
         unsigned i = (unsigned)__builtin_ctz(mask);
         mask &= mask - 1u;
         bindStageCb(self, enc, bindings, 1u, i, slotOf(self, st->ps_cb[i]));
+    }
+    if (motionPS && bindings->meshSign != vsSlot->meshSign) {
+        float sign = vsSlot->meshSign;
+        [enc setFragmentBytes:&sign length:sizeof(sign) atIndex:14];
+        bindings->meshSign = vsSlot->meshSign;
+    }
+    if (ps && ps->has_mip_bias) {
+        BOOL isWorldPass = !nativeDraw && dsvSlot && dsvSlot->texture &&
+                           (uint32_t)dsvSlot->texture.width >= self->_rt.display_width;
+        float bias = (self->_temporal.enabled && self->_temporal.scalerReady && isWorldPass)
+            ? self->_temporal.mipBias : 0.0f;
+        if (!bindings->hasMipBias || bindings->mipBias != bias) {
+            bindings->hasMipBias = 1;
+            bindings->mipBias = bias;
+            [enc setFragmentBytes:&bias length:sizeof(bias) atIndex:15];
+        } else {
+            ++bindings->skipped;
+        }
     }
     mask = vertexStreams;
     while (mask) {
@@ -2582,8 +3003,9 @@ static void bkDraw(void *u, const PSD3D11PipelineState *st, const PSD3D11DrawArg
         uint64_t stamp;
         __unsafe_unretained id<MTLTexture> tex = nil;
         if (vt && vt->texture) {
-            stamp = vt->bindingStamp;
-            tex = vt->texture;
+            __unsafe_unretained PSMetalD3D11Slot *native = nativeResource(self, vt);
+            stamp = native ? native->nativeStamp : vt->bindingStamp;
+            tex = native ? native->nativeColor : vt->texture;
         } else {
             tex = dummyForSrv(self, vs, i, &stamp);
         }
@@ -2599,14 +3021,18 @@ static void bkDraw(void *u, const PSD3D11PipelineState *st, const PSD3D11DrawArg
         __unsafe_unretained PSMetalD3D11Slot *pt = slotOf(self, st->ps_srv[i]);
         uint64_t stamp;
         __unsafe_unretained id<MTLTexture> tex = nil;
-        if (pt && pt->texture) {
-            stamp = pt->bindingStamp;
-            tex = pt->texture;
+        if (i == 0 && overrideSrv0) {
+            tex = overrideSrv0;
+            stamp = 0xffffffffffffffffull;
+        } else if (pt && pt->texture) {
+            __unsafe_unretained PSMetalD3D11Slot *native = nativeResource(self, pt);
+            stamp = native ? native->nativeStamp : pt->bindingStamp;
+            tex = native ? native->nativeColor : pt->texture;
         } else {
             tex = dummyForSrv(self, ps, i, &stamp);
         }
         if (PSBindChanged(bindings, &bindings->textures[1][i], stamp)) {
-            if (pt && pt->texture) markTextureRead(self, pt);
+            if (!(i == 0 && overrideSrv0) && pt && pt->texture) markTextureRead(self, pt);
             [enc setFragmentTexture:tex atIndex:i];
         }
     }
@@ -2642,7 +3068,7 @@ static void bkDraw(void *u, const PSD3D11PipelineState *st, const PSD3D11DrawArg
             [enc drawIndexedPrimitives:primitive indexCount:args->count indexType:idxType
                            indexBuffer:ib->buffer indexBufferOffset:st->ib_offset + (NSUInteger)args->start * elemSz
                          instanceCount:args->instance_count baseVertex:args->base_vertex baseInstance:args->start_instance];
-        }
+        } else return;
     } else {
         if (self->_activeOcclusion) {
             __unsafe_unretained PSMetalD3D11Slot *qs = slotOf(self, self->_activeOcclusion);
@@ -2653,6 +3079,23 @@ static void bkDraw(void *u, const PSD3D11PipelineState *st, const PSD3D11DrawArg
         }
         [enc drawPrimitives:primitive vertexStart:args->start vertexCount:args->count
               instanceCount:args->instance_count baseInstance:args->start_instance];
+    }
+    if (motionPS && args->count && args->instance_count) {
+        self->_objectsWritten = 1;
+        if (vsSlot->meshSign < 0) ++self->_temporal.stats.skinnedDraws;
+        else ++self->_temporal.stats.rigidDraws;
+    }
+    if (nativeDraw && args->count && args->instance_count) {
+        if (!color->nativeStamp) {
+            color->nativeStamp = ++self->_bindingSerial;
+            color->nativeWorldFrame = 0;
+        }
+        if (overrideSrv0) {
+            self->_temporal.resolvedThisFrame = 1u;
+            ++self->_temporal.stats.temporalResolves;
+        }
+        if (overrideSrv0 || samplesWorld) color->nativeWorldFrame = self->_temporal.frameIndex;
+        if (ps->shader_role == PS_DXBC_ROLE_UI_PS) ++self->_temporal.stats.nativeUIDraws;
     }
 }
 
@@ -2739,6 +3182,20 @@ static int bkPresent(void *u, PSHandleId sc_id, PSHandleId backbuf_id, uint32_t 
             dw=(unsigned)drawable.texture.width;
             dh=(unsigned)drawable.texture.height;
             BOOL movie = PSMoviePresent(uploadMovie, u) && self->_moviePlanes[0];
+            unsigned mode = __atomic_load_n(&self->_motionView, __ATOMIC_RELAXED);
+            BOOL gammaReady = self->_gammaTarget == backbuf_id && self->_gammaSource && self->_gammaLutTex;
+            PSMetalPresentPass screenPass = PSMetalChoosePresentPass(movie, mode && self->_motionScreen,
+                self->_temporal.resolvedThisFrame, gammaReady);
+            // Use the same current color image behind MV as normal presentation.
+            // The gamma source is only valid for its own swapchain target.
+            __unsafe_unretained id<MTLTexture> screenColor = gammaReady ? self->_gammaSource :
+                (bb->nativeStamp ? bb->nativeColor : bbTex);
+            unsigned sources = 0;
+            if (!movie && self->_temporal.resolvedThisFrame) {
+                sources = PSMotionHasCamera;
+                if (self->_motionParams.useObjects) sources |= PSMotionHasObjects;
+            }
+            __atomic_store_n(&self->_motionSources, sources, __ATOMIC_RELAXED);
             endBlit(self);
             MTLRenderPassDescriptor *pass = self->_presentPassDesc;
             pass.colorAttachments[0].texture=drawable.texture;
@@ -2748,18 +3205,35 @@ static int bkPresent(void *u, PSHandleId sc_id, PSHandleId backbuf_id, uint32_t 
             id<MTLCommandBuffer> cb=batch(self);
             id<MTLRenderCommandEncoder> enc=(id<MTLRenderCommandEncoder>)[cb renderCommandEncoderWithDescriptor:pass];
             pass.colorAttachments[0].texture = nil;
-            if (movie) {
+            if (screenPass == PSMetalPresentMovie) {
                 // The original movie is always 16:9, including in Wide mode.
                 double scale=__builtin_fmin((double)dw/PS_MOVIE_W,(double)dh/PS_MOVIE_H);
                 double w=PS_MOVIE_W*scale, h=PS_MOVIE_H*scale;
                 [enc setViewport:(MTLViewport){(dw-w)*0.5,(dh-h)*0.5,w,h,0,1}];
                 [enc setRenderPipelineState:self->_movieScreen];
                 for (unsigned i=0; i<3; i++) [enc setFragmentTexture:self->_moviePlanes[i] atIndex:i];
+            } else if (screenPass == PSMetalPresentMotion) {
+                self->_motionParams.debugView = mode;
+                [enc setRenderPipelineState:self->_motionScreen];
+                [enc setFragmentTexture:screenColor atIndex:0];
+                [enc setFragmentTexture:self->_temporalDepthTex atIndex:1];
+                [enc setFragmentTexture:self->_temporalMotionTex atIndex:2];
+                [enc setFragmentTexture:self->_motionParams.useObjects ? self->_objectMotion : self->_dummyTex[2] atIndex:3];
+                [enc setFragmentBytes:&self->_motionParams length:sizeof(self->_motionParams) atIndex:0];
+                ++self->_temporal.stats.motionViews;
+                if (!gammaReady || !self->_gammaHasWorld) ++self->_temporal.stats.motionViewsOutsideGamma;
             } else {
                 if (self->_moviePlanes[0]) for (unsigned i=0; i<3; i++) self->_moviePlanes[i]=nil;
-                [enc setRenderPipelineState:self->_screen];
-                [enc setFragmentTexture:bbTex atIndex:0];
+                if (screenPass == PSMetalPresentGamma) {
+                    [enc setRenderPipelineState:self->_screenGamma];
+                    [enc setFragmentTexture:self->_gammaLutTex atIndex:1];
+                    ++self->_temporal.stats.gammaFolded;
+                } else {
+                    [enc setRenderPipelineState:self->_screen];
+                }
+                [enc setFragmentTexture:screenColor atIndex:0];
             }
+            if (!movie && gammaReady && self->_gammaHasWorld) ++self->_temporal.stats.worldComposites;
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [enc endEncoding];
             [drawable addPresentedHandler:^(id<MTLDrawable> frame) {
@@ -2776,6 +3250,12 @@ static int bkPresent(void *u, PSHandleId sc_id, PSHandleId backbuf_id, uint32_t 
         } else ++self->_missed;
         drainClears(self);
         commitBatchInternal(self, 0, 1, !hadScene);
+        self->_sceneDepthTex = nil;
+        self->_gammaSource = nil;
+        self->_gammaLutTex = nil;
+        self->_gammaTarget = 0;
+        self->_objectsWritten = 0;
+        PSMetalTemporalEndFrame(&self->_temporal);
         if (self->_work.builds == 0) {
             if (self->_quietBuildFrames < 30u) ++self->_quietBuildFrames;
             if (self->_archiveQueue && self->_archiveQueue.suspended && self->_quietBuildFrames >= 15u)
@@ -2797,7 +3277,7 @@ static int bkPresent(void *u, PSHandleId sc_id, PSHandleId backbuf_id, uint32_t 
             if (presenting) {
                 self->_backWidth = bw; self->_backHeight = bh;
                 self->_drawableWidth = dw; self->_drawableHeight = dh;
-                if (!PSMetalDrawableMatches(self->_rt.display_width, self->_rt.display_height, dw, dh))
+                if (!PSMetalDrawableMatches(self->_outputWidth, self->_outputHeight, dw, dh))
                     ++self->_timing.drawableMismatches;
                 PSD3D11Stats *stats = &self->_rt.stats;
                 uint64_t ticks = stats->dispatch_ticks;
@@ -2869,10 +3349,31 @@ static void serializeArchivesNow(PSMetalD3D11 *s) {
     os_unfair_lock_unlock(&s->_archiveLock);
 }
 
-- (instancetype)initWithDevice:(id<MTLDevice>)device width:(uint32_t)width height:(uint32_t)height {
+- (instancetype)initWithDevice:(id<MTLDevice>)device width:(uint32_t)width height:(uint32_t)height
+                   outputWidth:(uint32_t)outputWidth outputHeight:(uint32_t)outputHeight
+                      temporal:(BOOL)temporal {
     self = [super init];
     if (!self || !device) return nil;
     _device = device;
+    _outputWidth = outputWidth ? outputWidth : width;
+    _outputHeight = outputHeight ? outputHeight : height;
+    _temporalRequested = temporal && (_outputWidth > width || _outputHeight > height);
+    _temporalSupported = [MTLFXTemporalScalerDescriptor supportsDevice:device];
+    if (_temporalSupported) {
+        _temporalMinScale = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:device];
+        _temporalMaxScale = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:device];
+    }
+    _temporal.activeW = width;
+    _temporal.activeH = height;
+    _temporal.outputW = _outputWidth;
+    _temporal.outputH = _outputHeight;
+    _temporal.enabled = _temporalRequested && _temporalSupported &&
+        PSMetalTemporalConfigValid(width, height, width, height, _outputWidth, _outputHeight,
+                                   _temporalMinScale, _temporalMaxScale);
+    _temporal.resetPending = 1u;
+#ifdef PS_AOT
+    PSAOTBindTemporalState(&_temporal);
+#endif
     _submission = [NSCondition new];
     _queue = [device newCommandQueue];
     // Reserve stamps 1..7 for nil and the 6 dummy zero textures.
@@ -2896,7 +3397,7 @@ static void serializeArchivesNow(PSMetalD3D11 *s) {
     _archiveQueue.maxConcurrentOperationCount = 1;
     _archiveQueue.qualityOfService = 17; // NSQualityOfServiceUtility
     // Load immutable _readArchive (lock-free lookups), writable _writeArchive,
-    // and batched persistent shader cache (`shaders-v1.bin`) at session start.
+    // and batched persistent shader cache at session start.
     @autoreleasepool {
         NSFileManager *fm = [NSFileManager defaultManager];
         NSURL *appSup = [fm URLForDirectory:NSApplicationSupportDirectory inDomain:NSUserDomainMask
@@ -2910,9 +3411,11 @@ static void serializeArchivesNow(PSMetalD3D11 *s) {
             if (staleV3 && [fm fileExistsAtPath:staleV3.path]) [fm removeItemAtURL:staleV3 error:NULL];
             NSURL *staleV4 = [dir URLByAppendingPathComponent:@"pso-cache-v4.metallib" isDirectory:0];
             if (staleV4 && [fm fileExistsAtPath:staleV4.path]) [fm removeItemAtURL:staleV4 error:NULL];
-            _archiveURL = [dir URLByAppendingPathComponent:@"pso-cache-v5.metallib" isDirectory:0];
-            _archiveTmpURL = [dir URLByAppendingPathComponent:@"pso-cache-v5.tmp" isDirectory:0];
-            _shaderCacheURL = [dir URLByAppendingPathComponent:@"shaders-v1.bin" isDirectory:0];
+            NSURL *staleV5 = [dir URLByAppendingPathComponent:@"pso-cache-v5.metallib" isDirectory:0];
+            if (staleV5 && [fm fileExistsAtPath:staleV5.path]) [fm removeItemAtURL:staleV5 error:NULL];
+            _archiveURL = [dir URLByAppendingPathComponent:@"pso-cache-v6.metallib" isDirectory:0];
+            _archiveTmpURL = [dir URLByAppendingPathComponent:@"pso-cache-v6.tmp" isDirectory:0];
+            _shaderCacheURL = [dir URLByAppendingPathComponent:@"shaders-v2.bin" isDirectory:0];
             if (_archiveURL) {
                 MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
                 BOOL existed = [fm fileExistsAtPath:_archiveURL.path];
@@ -2998,6 +3501,11 @@ static void serializeArchivesNow(PSMetalD3D11 *s) {
 
 - (PSD3D11Runtime *)runtime { return &_rt; }
 - (BOOL)supportsBC { return _supportsBC; }
+- (BOOL)hasMotionViews { return _temporal.enabled && _motionScreen != nil; }
+- (void)setMotionView:(PSMotionView)mode {
+    __atomic_store_n(&_motionView, mode, __ATOMIC_RELAXED);
+}
+- (unsigned)motionSources { return __atomic_load_n(&_motionSources, __ATOMIC_RELAXED); }
 - (uint32_t)cachedPipelineCount { return _pipelines.count; }
 
 - (NSString *)failure {
@@ -3054,6 +3562,7 @@ static void serializeArchivesNow(PSMetalD3D11 *s) {
     }
     _paused=paused;
     if (!paused) {
+        PSMetalTemporalResetHistory(&_temporal);
         // Exclude the time spent in the background from the next interval.
         @synchronized(self) {
             _timing.displayed.previous=0;
@@ -3144,7 +3653,22 @@ static void stopSubmissionAndCompiler(PSMetalD3D11 *self, BOOL cancelArchives) {
         for (unsigned i = 1; i <= _pipelines.used; ++i) _psoCache[i] = nil;
         for (unsigned i = 1; i < _rt.next_unused; ++i) _slots[i] = nil;
         _screen = nil;
+        _screenGamma = nil;
         _movieScreen = nil;
+        _temporalMotionCS = nil;
+        _motionScreen = nil;
+        _objectMotion = nil;
+        _temporalScaler = nil;
+        _temporalDepthTex = nil;
+        _temporalMotionTex = nil;
+        _temporalOutHdrTex = nil;
+        _scaleColor = nil;
+        _gammaSource = nil;
+        _sceneDepthTex = nil;
+        _gammaLutTex = nil;
+#ifdef PS_AOT
+        PSAOTBindTemporalState(NULL);
+#endif
         for (unsigned i = 0; i < 3; ++i) _moviePlanes[i] = nil;
         _defaultDepth[0] = nil;
         _defaultDepth[1] = nil;
@@ -3209,6 +3733,26 @@ static void stopSubmissionAndCompiler(PSMetalD3D11 *self, BOOL cancelArchives) {
             layout.centered, layout.left, layout.right, layout.bleed];
     }
 #endif
+    if (_temporalRequested || _temporal.stats.velomapDraws || _temporal.stats.worldFrames) {
+        const PSMetalTemporalStats *ts = &_temporal.stats;
+        NSString *status = !_temporalRequested ? @"off"
+            : !_temporalSupported ? @"unsupported"
+            : _temporal.scalerReady ? @"active" : @"waiting";
+        [report appendFormat:
+            @"MetalFX Temporal • %@ (%ux%u -> %ux%u, scale %.2f-%.2f), world %u, resolved %u, composited %u, resets %u (cuts %u), "
+             "velomap %u draws/%u frames (%ux%u), object input %u frames (%u rigid / %u skinned draws), "
+             "cmb %u, gates out %u/%u in %u/%u, fxaa skipped %u, native UI %u, gamma %u\n",
+            status, _rt.display_width, _rt.display_height, _outputWidth, _outputHeight,
+            _temporalMinScale, _temporalMaxScale,
+            ts->worldFrames, ts->temporalResolves, ts->worldComposites, ts->historyResets, ts->cameraCuts,
+            ts->velomapDraws, ts->velomapFrames, _velomapLastW, _velomapLastH,
+            ts->objectFrames, ts->rigidDraws, ts->skinnedDraws,
+            ts->cmbDraws, ts->gateOuterOpen, ts->gateOuterClosed, ts->gateInnerOpen, ts->gateInnerClosed,
+            ts->fxaaSkipped, ts->nativeUIDraws, ts->gammaFolded];
+        if (ts->motionViews)
+            [report appendFormat:@"MV • %u frames shown, %u without a traced world-to-gamma path\n",
+                ts->motionViews, ts->motionViewsOutsideGamma];
+    }
     [report appendFormat:@"Shader first use • %u waits, %.1f ms total, %.1f ms longest\n",
         shaderWaits, shaderUS / 1000.0, shaderMaxUS / 1000.0];
     [report appendFormat:
@@ -3278,7 +3822,14 @@ static void stopSubmissionAndCompiler(PSMetalD3D11 *self, BOOL cancelArchives) {
     "vertex V screenVS(uint i [[vertex_id]]) { float2 p=float2((i<<1)&2,i&2);"
     "return V{float4(p*float2(2,-2)+float2(-1,1),0,1),p}; }"
     "fragment half4 screenPS(V v [[stage_in]],texture2d<half> t [[texture(0)]]) {"
-    "constexpr sampler s(filter::linear,address::clamp_to_edge);return half4(t.sample(s,v.uv).rgb,half(1)); }";
+    "constexpr sampler s(filter::linear,address::clamp_to_edge);return half4(t.sample(s,v.uv).rgb,half(1)); }"
+    "fragment half4 scaleColorPS(V v [[stage_in]],texture2d<half> t [[texture(0)]]) {"
+    "constexpr sampler s(filter::linear,address::clamp_to_edge);return t.sample(s,v.uv); }"
+    "fragment half4 screenGammaPS(V v [[stage_in]],texture2d<half> t [[texture(0)]],"
+    " texture1d_array<float> lut [[texture(1)]]) {"
+    " constexpr sampler s(filter::linear,address::clamp_to_edge);"
+    " float3 c=saturate(float3(t.sample(s,v.uv).rgb));"
+    " return half4(half3(lut.sample(s,c.r,0u).r,lut.sample(s,c.g,1u).r,lut.sample(s,c.b,2u).r),half(1)); }";
     NSError *error=nil;
     id<MTLLibrary> lib=[_device newLibraryWithSource:source options:nil error:&error];
     MTLRenderPipelineDescriptor *pd=[MTLRenderPipelineDescriptor new];
@@ -3287,6 +3838,129 @@ static void stopSubmissionAndCompiler(PSMetalD3D11 *self, BOOL cancelArchives) {
     pd.colorAttachments[0].pixelFormat=output.pixelFormat;
     if (lib) _screen=[_device newRenderPipelineStateWithDescriptor:pd error:&error];
     if (!_screen) { setFailure(self, [NSString stringWithFormat:@"Screen pipeline • %@", error]); return 0; }
+    if (_temporalRequested) {
+        pd.fragmentFunction=[lib newFunctionWithName:@"screenGammaPS"];
+        if (pd.fragmentFunction) _screenGamma=[_device newRenderPipelineStateWithDescriptor:pd error:&error];
+        pd.fragmentFunction=[lib newFunctionWithName:@"scaleColorPS"];
+        pd.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
+        if (pd.fragmentFunction) _scaleColor=[_device newRenderPipelineStateWithDescriptor:pd error:&error];
+        if (!_scaleColor) { setFailure(self, [NSString stringWithFormat:@"Native color pipeline • %@", error]); return 0; }
+        pd.colorAttachments[0].pixelFormat=output.pixelFormat;
+    }
+    // The compute and debug pipelines share coordinate conversion, depth
+    // rejection, jitter and camera reprojection. No visualization pass runs
+    // in normal play.
+    NSString *motionSrc = @"#include <metal_stdlib>\nusing namespace metal;\n"
+    PS_MOTION_MSL "\n" PS_MOTION_STRING(
+        enum { PS_MOTION_VIEWS };
+        struct Reproj {
+            float4 m0,m1,m2,m3;
+            float invX,invY,q,qNear,prevX,prevY,clipJx,clipJy,jCurrX,jCurrY,activeW,activeH;
+            float prevJitterX,prevJitterY;
+            uint useObjects,debugView;
+        };
+        inline float2 cameraMotion(uint2 gid, float viewZ, constant Reproj &p) {
+            float2 size = float2(p.activeW,p.activeH);
+            float2 uv = (float2(gid)+0.5f)/size;
+            float2 ndc = uv * float2(2,-2) + float2(-1,1) - float2(p.clipJx,p.clipJy);
+            float2 xy = ndc * viewZ * float2(p.invX,p.invY);
+            float4 pv = xy.x*p.m0 + xy.y*p.m1 + viewZ*p.m2 + p.m3;
+            if (pv.z <= 1e-4f) return float2(0);
+            float2 prev = 0.5f + pv.xy * float2(0.5f*p.prevX,-0.5f*p.prevY) / pv.z;
+            return (prev - uv)*size + float2(p.jCurrX,p.jCurrY);
+        }
+        inline float2 objectMotion(float4 geom, constant Reproj &p) {
+            return float2(PSObjectMotionX(geom.x,p.activeW,p.jCurrX,p.prevJitterX),
+                          PSObjectMotionY(geom.y,p.activeH,p.jCurrY,p.prevJitterY));
+        }
+        inline bool usableMotion(float viewZ, float4 geom) {
+            return all(isfinite(geom)) && PSObjectDepthMatch(viewZ,geom.z,geom.w);
+        }
+        inline float3 motionTap(float4 sampleValue, float viewZ, float footprint, float weight) {
+            if (!all(isfinite(sampleValue)) || !PSObjectNeighborMatches(viewZ,sampleValue.z,sampleValue.w,footprint))
+                return float3(0);
+            return float3(sampleValue.x,sampleValue.y,1.0f) * weight;
+        }
+        inline float4 sceneMotion(texture2d<half,access::read> geometry, uint2 gid, float viewZ) {
+            uint2 base = gid / 2u;
+            float4 center = float4(geometry.read(base));
+            if (!usableMotion(viewZ,center)) return center;
+            // A full-resolution pixel center is 1/4 texel from its containing
+            // half-resolution texel center. Renormalize the 9:3:3:1 bilinear
+            // weights using only taps on the same visible surface.
+            int2 offset = int2(gid & 1u) * 2 - 1;
+            int2 limit = int2(geometry.get_width(),geometry.get_height()) - 1;
+            uint2 other = uint2(clamp(int2(base) + offset,int2(0),limit));
+            float3 sum = float3(center.x,center.y,1.0f) * 9.0f;
+            sum += motionTap(float4(geometry.read(uint2(other.x,base.y))),viewZ,center.w,3.0f);
+            sum += motionTap(float4(geometry.read(uint2(base.x,other.y))),viewZ,center.w,3.0f);
+            sum += motionTap(float4(geometry.read(other)),viewZ,center.w,1.0f);
+            center.xy = sum.xy / sum.z;
+            return center;
+        }
+        kernel void temporalMotionCS(
+            depth2d<float,access::read> depthIn [[texture(0)]],
+            texture2d<float,access::write> depthOut [[texture(1)]],
+            texture2d<half,access::write> motionOut [[texture(2)]],
+            texture2d<half,access::read> geometry [[texture(3)]],
+            constant Reproj &p [[buffer(0)]],
+            uint2 gid [[thread_position_in_grid]]) {
+            if (gid.x>=depthOut.get_width() || gid.y>=depthOut.get_height()) return;
+            float z = depthIn.read(gid,0);
+            depthOut.write(float4(z,0,0,1),gid);
+            float viewZ = p.qNear / max(p.q-z,1e-6f);
+            float4 geom = p.useObjects ? sceneMotion(geometry,gid,viewZ) : float4(0);
+            float2 mv = usableMotion(viewZ,geom) ? objectMotion(geom,p) : cameraMotion(gid,viewZ,p);
+            motionOut.write(half4(half2(mv),0,1),gid);
+        }
+        struct V { float4 pos [[position]]; float2 uv; };
+        fragment half4 motionPS(V v [[stage_in]],
+            texture2d<half> scene [[texture(0)]],
+            texture2d<float,access::read> depth [[texture(1)]],
+            texture2d<half,access::read> vectors [[texture(2)]],
+            texture2d<half,access::read> geometry [[texture(3)]],
+            constant Reproj &p [[buffer(0)]]) {
+            constexpr sampler s(filter::linear,address::clamp_to_edge);
+            float gray = dot(float3(scene.sample(s,v.uv).rgb),float3(0.2126f,0.7152f,0.0722f));
+            float3 color = float3(0.04f + gray * 0.24f);
+            uint2 size = uint2(p.activeW,p.activeH);
+            uint2 gid = min(uint2(v.uv*float2(size)),size-1u);
+            float viewZ = p.qNear / max(p.q-depth.read(gid).r,1e-6f);
+            float4 geom = p.useObjects ? float4(geometry.read(gid / 2u)) : float4(0);
+            bool accepted = usableMotion(viewZ,geom);
+            if (p.debugView == PSMotionCoverage) {
+                if (geom.w != 0.0f) {
+                    float3 kind = geom.w < 0.0f ? float3(0,0.91f,1) : float3(1,0.69f,0.12f);
+                    color = accepted ? kind : float3(1,0.15f,0.25f);
+                }
+            } else {
+                float2 mv = float2(vectors.read(gid).xy);
+                if (p.debugView == PSMotionObjects)
+                    mv = geom.w != 0.0f && all(isfinite(geom)) ? objectMotion(geom,p) : float2(0);
+                if (p.debugView == PSMotionRelative)
+                    mv = accepted ? mv - cameraMotion(gid,viewZ,p) : float2(0);
+                float speed = length(mv);
+                float2 dir = mv / max(speed,1e-6f);
+                float3 wheel = 0.5f + 0.5f * float3(dir.x,-0.5f*dir.x + 0.8660254f*dir.y,
+                                                         -0.5f*dir.x - 0.8660254f*dir.y);
+                color = mix(color,wheel,speed/(speed+0.5f));
+            }
+            return half4(half3(color),1);
+        }
+    );
+    if (_temporal.enabled) {
+        id<MTLLibrary> motionLib=[_device newLibraryWithSource:motionSrc options:nil error:&error];
+        id<MTLFunction> motionFn=[motionLib newFunctionWithName:@"temporalMotionCS"];
+        if (motionFn) _temporalMotionCS=[_device newComputePipelineStateWithFunction:motionFn error:&error];
+        if (!_temporalMotionCS) {
+            _temporal.enabled = 0;
+            setFailure(self, [NSString stringWithFormat:@"Temporal motion • %@", error]);
+        } else {
+            pd.fragmentFunction=[motionLib newFunctionWithName:@"motionPS"];
+            if (pd.fragmentFunction) _motionScreen=[_device newRenderPipelineStateWithDescriptor:pd error:&error];
+            if (!_motionScreen) setFailure(self, [NSString stringWithFormat:@"Motion view • %@", error]);
+        }
+    }
     // Keep the optional movie shader independent of the normal screen pipeline.
     NSString *movie=@"#include <metal_stdlib>\nusing namespace metal;\n"
     "struct V { float4 pos [[position]]; float2 uv; };"

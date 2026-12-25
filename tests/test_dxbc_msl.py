@@ -69,6 +69,7 @@ template<typename To, typename From> inline To as_type(From v) {
 }
 template<typename T> inline T saturate(T x) { return x; }
 template<typename T> inline T abs(T x) { return x; }
+inline float fwidth(float x) { return x; }
 template<typename T> inline T min(T a, T b) { return a; }
 template<typename T> inline T max(T a, T b) { return a; }
 template<typename T> inline T rsqrt(T x) { return x; }
@@ -101,6 +102,7 @@ template<typename T> struct texture1d_array { float4 sample(sampler, float, uint
 template<typename T> struct texture2d {
     float4 sample(sampler, float2) const { return float4{0,0,0,0}; }
     float4 sample(sampler, float2, level) const { return float4{0,0,0,0}; }
+    float4 sample(sampler, float2, bias) const { return float4{0,0,0,0}; }
     float4 read(uint2, uint = 0) const { return float4{0,0,0,0}; }
 };
 template<typename T> struct texturecube {
@@ -229,11 +231,15 @@ class DxbcMslTests(unittest.TestCase):
             '      "{\\"stage\\":%u,\\"major\\":%u,\\"minor\\":%u,\\"cb_mask\\":%u,\\"srv_mask\\":%u,'\
             '\\"depth_srv_mask\\":%u,\\"ld_srv_mask\\":%u,\\"sampler_mask\\":%u,\\"rtv_mask\\":%u,'\
             '\\"vs_input_count\\":%u,\\"writes_depth\\":%u,\\"writes_clip_dist\\":%u,'\
-            '\\"uses_vertex_id\\":%u,\\"uses_front_face\\":%u,\\"uses_position_in\\":%u,\\"vs_inputs\\":[",\n'
+            '\\"uses_vertex_id\\":%u,\\"uses_front_face\\":%u,\\"uses_position_in\\":%u,'\
+            '\\"shader_role\\":%u,\\"has_mip_bias\\":%u,\\"cur_to_prev_slot\\":%u,'\
+            '\\"cur_to_prev_offset\\":%u,\\"vs_inputs\\":[",\n'
             '      info.stage, info.major, info.minor, info.cb_mask, info.srv_mask,\n'
             '      info.depth_srv_mask, info.ld_srv_mask, info.sampler_mask, info.rtv_mask,\n'
             '      info.vs_input_count, info.writes_depth, info.writes_clip_dist,\n'
-            '      info.uses_vertex_id, info.uses_front_face, info.uses_position_in);\n'
+            '      info.uses_vertex_id, info.uses_front_face, info.uses_position_in,\n'
+            '      info.shader_role, info.has_mip_bias, info.cur_to_prev_slot,\n'
+            '      info.cur_to_prev_offset);\n'
             '    for (uint32_t i = 0; i < info.vs_input_count && n > 0 && (size_t)n < inf_cap; ++i) {\n'
             '      const PSDxbcInputAttr *a = &info.vs_inputs[i];\n'
             '      n += snprintf(inf_json + n, inf_cap - (size_t)n,\n'
@@ -490,6 +496,169 @@ class DxbcMslTests(unittest.TestCase):
         rc = self.dll.wrap_to_msl(dxbc, len(dxbc), b"main", tiny, 16, ctypes.byref(out_len), None, 0, err, len(err))
         self.assertEqual(rc, -2)
         self.assertGreater(out_len.value, 100)
+
+    def test_velocity_capture_preserves_cutouts_and_original_output(self):
+        path = self.tmp / "velocity.hlsl"
+        path.write_text("""
+cbuffer cbBase : register(b0) { float4 FC_DifColMul; float4 lighting; };
+cbuffer cbMaterial : register(b2) { float FC_AlphaRef; };
+struct In { float4 pos : SV_Position; float3 delta : TEXCOORD0; float4 tint : COLOR; };
+float4 solid(In i) : SV_Target0 {
+    return float4(i.delta.xy * i.tint.w * FC_DifColMul.w, i.delta.z, i.pos.w);
+}
+float4 cutout(In i) : SV_Target0 {
+    clip(i.tint.w - FC_AlphaRef);
+    return solid(i);
+}
+float4 material(In i) : SV_Target0 { return solid(i) * lighting; }
+""", encoding="ascii")
+        entries = ["solid", "cutout", "material"]
+        blobs = self.compile_hlsl_batch([(path, "ps_5_0", name) for name in entries])
+        shaders = []
+        for name, blob in zip(entries, blobs):
+            msl, info = self.translate(blob, name)
+            self.assertEqual(info.rtv_mask, 1)
+            if name == "material":
+                self.assertNotIn("PS_CAPTURE_MOTION", msl)
+                continue
+            self.assertEqual(info.shader_role, 7)
+            self.assertIn("motion [[color(1)]]", msl)
+            self.assertIn("_res.o0 = o0", msl)
+            self.assertIn("motionCurrent [[user(ps_curr_clip)]]", msl)
+            self.assertIn("motionPrevious [[user(ps_prev_clip)]]", msl)
+            self.assertIn("stage.motionCurrent.xy / ps_view_z - prev.xy / prev.w", msl)
+            self.assertIn("prev.w > 0.0f && prev.z >= 0.0f", msl)
+            if name == "cutout":
+                self.assertLess(msl.index("fwidth"), msl.index("discard_fragment"))
+                self.assertLess(msl.index("discard_fragment"), msl.index("_res.motion"))
+            shaders.append((name, msl))
+            shaders.append((name + "Capture", "#define PS_CAPTURE_MOTION 1\n" + msl + "\n#undef PS_CAPTURE_MOTION"))
+        self.typecheck_msl_batch(shaders, "velocity")
+
+        # Execute the translated fragment stage on a slanted triangle. Its
+        # interpolated stock NDC delta is deliberately different from the
+        # projected fragment velocity. Keep the two outputs independent.
+        source = self.tmp / "motion_clip.cpp"
+        exe = self.tmp / "motion_clip.exe"
+        body = VEC_CTOR_RE.sub(r"_mk_\1\2(", ATTR_RE.sub("", shaders[1][1]))
+        source.write_text(body + r"""
+#include <cassert>
+int main() {
+    float4 cb[2] = {{1,1,1,1}, {}};
+    solid_In input = {};
+    input.v1 = float4{0.25f,0.125f,2,0};
+    input.v2.w = 1;
+    input.motionCurrent = float3{1,1,2};
+    input.motionPrevious = float4{1,0,1,4};
+    auto result = solid(input,cb,-1);
+    assert(result.o0.y == 0.125f);
+    assert(result.motion.x == 0.25f && result.motion.y == 0.5f);
+    assert(result.motion.z == 2 && result.motion.w < 0);
+    input.motionPrevious.w = 0;
+    assert(solid(input,cb,-1).motion.w == 0);
+    input.motionPrevious = float4{1,0,-1,4};
+    assert(solid(input,cb,1).motion.w == 0);
+}
+""", encoding="ascii")
+        subprocess.run([self.clang.with_name("clang++.exe"), "-std=c++14", "-I", self.tmp,
+                        source, "-o", exe], check=True)
+        subprocess.run([exe], check=True)
+
+    def test_native_ui_without_constant_buffers(self):
+        names = ["g_DiffuseTexture", "g_ColorTexSampler_texture", "g_Texture0", "g_Texture"]
+        specs = []
+        for name in names:
+            path = self.tmp / f"ui_{name}.hlsl"
+            path.write_text(f"""
+Texture2D {name} : register(t0);
+SamplerState s : register(s0);
+float4 main(float2 uv : TEXCOORD0) : SV_Target0 {{
+    return {name}.Sample(s, uv);
+}}
+""", encoding="ascii")
+            specs.append((path, "ps_5_0", "main"))
+        for name, blob in zip(names, self.compile_hlsl_batch(specs)):
+            with self.subTest(name=name):
+                _, info = self.translate(blob, "ui")
+                self.assertEqual(info.cb_mask, 0)
+                self.assertEqual(info.shader_role, 0 if name == "g_Texture" else 6)
+                self.assertEqual(info.has_mip_bias, 0)
+
+    def test_rdef_role_classification_and_mip_bias(self):
+        path = self.tmp / "rdef_roles.hlsl"
+        path.write_text(r"""
+cbuffer cbBasePS : register(b0) { float4 tint; };
+cbuffer cbFilter : register(b6) { float4 pad[9]; float4x4 g_mCurToPrevScreen; };
+cbuffer cbFeShaderPS : register(b9) { float4 uiCol; };
+cbuffer cbPrevObjVS : register(b3) { float4x4 VC_PrevMatrixWVPT; };
+Texture2D tex0 : register(t0);
+Texture3D lut3d : register(t5);
+SamplerState s0 : register(s0);
+
+float4 worldPS(float2 uv : TEXCOORD0) : SV_Target0 {
+    return tex0.Sample(s0, uv) * tint;
+}
+float4 cmbPS(float2 uv : TEXCOORD0) : SV_Target0 {
+    return mul(float4(uv, tex0.Sample(s0, uv).r, 1.0f), g_mCurToPrevScreen);
+}
+float4 tonemapPS(float2 uv : TEXCOORD0) : SV_Target0 {
+    float4 c = tex0.Sample(s0, uv);
+    return lut3d.Sample(s0, saturate(c.rgb));
+}
+float4 uiPS(float2 uv : TEXCOORD0) : SV_Target0 {
+    return tex0.Sample(s0, uv) * uiCol;
+}
+float4 veloVS(float3 p : POSITION) : SV_Position {
+    return mul(float4(p, 1.0f), VC_PrevMatrixWVPT);
+}
+float4 partialVS(float3 p : POSITION) : SV_Position {
+    return float4(mul(float4(p, 1.0f), VC_PrevMatrixWVPT).xy, 0.0f, 1.0f);
+}
+""", encoding="ascii")
+        blobs = self.compile_hlsl_batch([
+            (path, "ps_5_0", "worldPS"),
+            (path, "ps_5_0", "cmbPS"),
+            (path, "ps_5_0", "tonemapPS"),
+            (path, "ps_5_0", "uiPS"),
+            (path, "vs_5_0", "veloVS"),
+            (path, "vs_5_0", "partialVS"),
+        ])
+        msl_w, info_w = self.translate(blobs[0], "worldPS")
+        self.assertEqual(info_w.shader_role, 1)  # PS_DXBC_ROLE_WORLD_PS
+        self.assertEqual(info_w.has_mip_bias, 1)
+        self.assertIn("constant float &ps_mip_bias [[buffer(15)]]", msl_w)
+        self.assertIn("bias(ps_mip_bias)", msl_w)
+
+        msl_c, info_c = self.translate(blobs[1], "cmbPS")
+        self.assertEqual(info_c.shader_role, 3)  # PS_DXBC_ROLE_CMB_PS
+        self.assertEqual(info_c.has_mip_bias, 0)
+        self.assertEqual(info_c.cur_to_prev_slot, 6)
+        self.assertEqual(info_c.cur_to_prev_offset, 144)
+
+        msl_t, info_t = self.translate(blobs[2], "tonemapPS")
+        self.assertEqual(info_t.shader_role, 4)  # PS_DXBC_ROLE_TONEMAP_PS
+        self.assertEqual(info_t.has_mip_bias, 0)
+
+        msl_u, info_u = self.translate(blobs[3], "uiPS")
+        self.assertEqual(info_u.shader_role, 6)  # PS_DXBC_ROLE_UI_PS
+        self.assertEqual(info_u.has_mip_bias, 0)
+        self.assertNotIn("ps_mip_bias", msl_u)
+
+        msl_v, info_v = self.translate(blobs[4], "veloVS")
+        self.assertEqual(info_v.shader_role, 2)  # PS_DXBC_ROLE_VELOMAP_VS
+        for lane in "xyzw":
+            self.assertIn(f"ps_prev_clip.{lane} = ", msl_v)
+        self.assertIn("_res.motionCurrent = o0.xyw", msl_v)
+        self.assertIn("_res.motionPrevious = ps_prev_clip", msl_v)
+        msl_partial, info_partial = self.translate(blobs[5], "partialVS")
+        self.assertNotEqual(info_partial.shader_role, 2)
+        self.assertNotIn("PS_CAPTURE_MOTION", msl_partial)
+
+        self.typecheck_msl_batch(
+            [("world", msl_w), ("cmb", msl_c), ("tonemap", msl_t), ("ui", msl_u), ("velo", msl_v),
+             ("veloCapture", "#define PS_CAPTURE_MOTION 1\n" + msl_v + "\n#undef PS_CAPTURE_MOTION")],
+            "rdef_roles",
+        )
 
 
 if __name__ == "__main__":

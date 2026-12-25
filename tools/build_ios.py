@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools import build_movie, config, depot_codec, recomp_ui, winmodule
+from tools import build_movie, config, depot_codec, recomp_camera, recomp_ui, winmodule
 
 BUILD = config.BUILD
 CACHE_DIR = config.CACHE_DIR
@@ -137,6 +137,10 @@ LIBS = {
         "_OBJC_CLASS_$_MTLSamplerDescriptor _OBJC_CLASS_$_MTLStencilDescriptor "
         "_OBJC_CLASS_$_MTLVertexDescriptor _OBJC_CLASS_$_MTLDepthStencilDescriptor "
         "_OBJC_CLASS_$_MTLBinaryArchiveDescriptor _OBJC_CLASS_$_MTLCompileOptions",
+    ),
+    "MetalFX": (
+        None,
+        "_OBJC_CLASS_$_MTLFXTemporalScalerDescriptor",
     ),
     "CoreGraphics": (
         None,
@@ -427,10 +431,12 @@ def main() -> int:
                        (b"14003e610", b"14003e5d0", b"14003e690", b"14003e6d0", b"14003e3d0")):
                 raise RuntimeError("New Game controller call sites changed. Check movie_calls.h.")
             ui_sources = recomp_ui.stage(config.GEN_DIR, out / "ui")
-            if controller in ui_sources:
-                raise RuntimeError("Movie and UI specializations must share a translation unit.")
+            cam_sources = recomp_camera.stage(config.GEN_DIR, out / "cam")
+            if controller in ui_sources or controller in cam_sources or (set(ui_sources) & set(cam_sources)):
+                raise RuntimeError("Movie, UI, and temporal camera specializations must not overlap.")
             inputs += [
                 Path(recomp_ui.__file__), *ui_sources.values(),
+                Path(recomp_camera.__file__), *cam_sources.values(),
                 controller, *movie_srcs, *build_movie.LIBRARIES, Path(build_movie.__file__),
                 *host_srcs,
                 *sorted(RECOMP.glob("*.h")),
@@ -571,6 +577,13 @@ def main() -> int:
             # stock archive. Keep the same table and all original function IDs.
             for source in ui_sources.values():
                 obj = f"ui_{source.stem}.o"
+                jobs.append((obj, [str(clang), "-target", TARGET, "-mcpu=apple-a12",
+                             "-DRT_RELAX_FP", "-ffreestanding", "-std=gnu11", "-O2",
+                             "-include", str(prefix), f"-I{archive_path.parent / 'headers'}",
+                             f"-I{fw_rt}", f"-I{config.GEN_DIR}", f"-I{RECOMP}", "-c", str(source), "-o", obj]))
+                link_extra.append(obj)
+            for source in cam_sources.values():
+                obj = f"cam_{source.stem}.o"
                 jobs.append((obj, [str(clang), "-target", TARGET, "-mcpu=apple-a12",
                              "-DRT_RELAX_FP", "-ffreestanding", "-std=gnu11", "-O2",
                              "-include", str(prefix), f"-I{archive_path.parent / 'headers'}",

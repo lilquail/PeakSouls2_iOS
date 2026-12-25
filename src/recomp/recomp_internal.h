@@ -28,6 +28,8 @@
 #include "recomp_rt.h"
 #include "d3d11_com_bridge.h"
 #include "scholar_ui.h"
+#include "scholar_camera.h"
+#include "metal_temporal.h"
 #ifdef __APPLE__
 #include "recomp_ios.h"
 extern void *objc_autoreleasePoolPush(void);
