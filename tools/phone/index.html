@@ -116,10 +116,11 @@
       <div class="switch" role="group" aria-label="Report type">
         <button id="resultsTab" aria-pressed="true" aria-controls="results">Test results</button>
         <button id="crashTab" aria-pressed="false" aria-controls="crash">Crash report</button>
+        <button id="shotTab" aria-pressed="false" aria-controls="shot">Screenshot</button>
       </div>
       <div id="results">
         <p>Tap <b>Copy Details</b> after Scholar startup or <b>Copy</b> in Diagnostics, then paste below.</p>
-        <textarea id="paste" maxlength="4096" aria-label="Copied PeakSouls test results" placeholder="Paste test results here" spellcheck="false" autocorrect="off" autocapitalize="off"></textarea>
+        <textarea id="paste" maxlength="24000" aria-label="Copied PeakSouls test results" placeholder="Paste test results here" spellcheck="false" autocorrect="off" autocapitalize="off"></textarea>
       </div>
       <div id="crash" hidden>
         <p>Save the latest <b>PeakSoulsProbe</b> entry from Analytics Data to Files after each crash. Only a short summary leaves your phone.</p>
@@ -134,6 +135,16 @@
         </details>
         <p id="mismatch" role="alert" hidden></p>
         <pre id="preview" hidden></pre>
+      </div>
+      <div id="shot" hidden>
+        <p>Choose a screenshot from Photos or tap the box below and choose <b>Paste</b>.</p>
+        <label class="picker">
+          <input type="file" id="shotFile" accept="image/png,image/jpeg,image/webp,image/heic,image/heif,image/*" aria-label="Choose a screenshot">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5H20V19H4ZM4 16L9 11L13 15L16 12L20 16M9 9H9.01"/></svg>
+          <span id="shotPickText">Choose screenshot</span>
+        </label>
+        <div id="shotPaste" class="paste-box" contenteditable="true" role="textbox" aria-label="Paste screenshot here" data-placeholder="Or tap here and Paste image"></div>
+        <img id="shotPreview" alt="Selected screenshot preview" hidden>
       </div>
       <button class="button send" id="send" disabled>Send results</button>
       <p id="message" role="status"></p>

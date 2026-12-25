@@ -385,13 +385,35 @@ b { color: var(--ink); font-weight: 600 }
   box-shadow: inset 0 1px 0 rgba(214, 155, 84, .82), inset 0 -1px 0 rgba(214, 155, 84, .82);
 }
 
-textarea, .picker, pre {
+textarea, .picker, pre, .paste-box {
   background: #0c0c0b;
   border: 1px solid rgba(123, 120, 111, .64);
   box-shadow: inset 0 1px 6px rgba(0, 0, 0, .75);
   padding: 12px 13px;
   width: 100%;
   margin-top: 10px;
+}
+
+.paste-box {
+  min-height: 48px;
+  text-align: center;
+  color: var(--ink);
+  cursor: text;
+}
+
+.paste-box:empty::before {
+  content: attr(data-placeholder);
+  color: #6e6a61;
+}
+
+#shotPreview {
+  display: block;
+  width: 100%;
+  max-height: 260px;
+  object-fit: contain;
+  margin-top: 10px;
+  background: #050504;
+  border: 1px solid rgba(123, 120, 111, .52);
 }
 
 textarea {

@@ -159,6 +159,18 @@ class DevTests(unittest.TestCase):
         code, reply = self.request("report", {"kind": "results", "text": checkpoint})
         self.assertEqual((code, json.loads(reply)["match"]), (200, "current"))
 
+        # Long session reports (>4096 chars) must not be truncated by the textarea or rejected.
+        html = self.request("")[1].decode("utf-8")
+        self.assertIn(f'maxlength="{dev.MAX_REPORT_CHARS}"', html)
+        long_lines = lines + ["Session log:"] + [
+            f"[+{i * 5}.00s][sample] submitted {i * 300}, displayed {i * 300}, age ms 10/10, GPU errors 0, Metal 580 MiB"
+            for i in range(1, 90)
+        ]
+        long_text = "\n".join(long_lines)
+        self.assertGreater(len(long_text), 8000)
+        code, reply = self.request("report", {"kind": "results", "text": long_text})
+        self.assertEqual((code, json.loads(reply)["match"]), (200, "current"))
+
     def test_recovered_session_and_pending_stop(self):
         self.server.build = self.ready
         prefix = "PeakSouls 124 · 11223344 | "
@@ -208,3 +220,32 @@ class DevTests(unittest.TestCase):
         self.assertNotIn("PRIVATE", text)
         self.assertIn("Fault 8  PeakSoulsProbe +0x104  _render +0x4 (local)", text)
         self.assertIn("+0x200  ?", text)
+
+    def test_screenshot_upload_and_validation(self):
+        self.server.build = self.ready
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+        conn = HTTPConnection(*self.server.server_address, timeout=3)
+        try:
+            conn.request("POST", self.server.prefix + "screenshot", png,
+                         {"Origin": self.headers["Origin"], "Content-Type": "image/png"})
+            resp = conn.getresponse()
+            body = resp.read()
+            self.assertEqual(resp.status, 200)
+            info = json.loads(body)
+            self.assertEqual(info["build"], self.ready.revision)
+            self.assertTrue(info["file"].endswith("-screenshot.png"))
+            saved = self.folder / "reports" / info["file"]
+            self.assertEqual(saved.read_bytes(), png)
+
+            # Reject bad magic bytes, unsupported MIME, and wrong origin
+            conn.request("POST", self.server.prefix + "screenshot", b"not-a-png",
+                         {"Origin": self.headers["Origin"], "Content-Type": "image/png"})
+            self.assertEqual(conn.getresponse().status, 400)
+            conn.request("POST", self.server.prefix + "screenshot", png,
+                         {"Origin": self.headers["Origin"], "Content-Type": "text/plain"})
+            self.assertEqual(conn.getresponse().status, 403)
+            conn.request("POST", self.server.prefix + "screenshot", png,
+                         {"Origin": "http://example.org", "Content-Type": "image/png"})
+            self.assertEqual(conn.getresponse().status, 403)
+        finally:
+            conn.close()

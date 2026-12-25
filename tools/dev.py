@@ -27,7 +27,29 @@ from tools import config, crash, share
 ROOT = config.ROOT
 BUILD = config.BUILD
 WEB = ROOT / "tools" / "phone"
-MAX_POST = 16384
+MAX_POST = 32768
+MAX_REPORT_CHARS = 24000
+MAX_REPORT_LINES = 320
+MAX_IMAGE = 16 * 1024 * 1024
+IMAGE_TYPES = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+    "image/heic": ".heic",
+    "image/heif": ".heif",
+}
+
+
+def valid_image_magic(mime, data):
+    if mime == "image/png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    if mime == "image/jpeg":
+        return data.startswith(b"\xff\xd8\xff")
+    if mime == "image/webp":
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    if mime in ("image/heic", "image/heif"):
+        return len(data) >= 12 and data[4:8] == b"ftyp"
+    return False
 
 
 @dataclass(frozen=True)
@@ -155,13 +177,13 @@ def format_report(payload, folder):
         raise ValueError("Unknown report")
     report = payload["text"].strip()
     lines = report.splitlines()
-    if not 3 <= len(lines) <= 192 or not all(line.isprintable() and len(line) <= 512 for line in lines):
+    if not 3 <= len(lines) <= MAX_REPORT_LINES or not all(line.isprintable() and len(line) <= 512 for line in lines):
         raise ValueError("Unexpected results")
-    match = re.fullmatch(r"PeakSouls \d{2,3} · ([0-9A-F]{8}) \| .{1,100}", lines[0])
+    match = re.fullmatch(r"PeakSouls \d{2,4} · ([0-9A-F]{8}) \| .{1,100}", lines[0])
     if not match:
         raise ValueError("Unknown results format")
     if " | Recovered crash log · iOS " in lines[0]:
-        if (len(report) > 12000 or not lines[1].startswith("Previous session ") or
+        if (len(report) > MAX_REPORT_CHARS or not lines[1].startswith("Previous session ") or
                 "Session log:" not in lines or not any(re.match(r"^\[(?:\+\d+\.\d+s\]\[|fault\])", line)
                                                       for line in lines)):
             raise ValueError("Incomplete recovered session")
@@ -173,7 +195,7 @@ def format_report(payload, folder):
             and any(re.fullmatch(r"Relaunch \d+, exit requested [01], code \d+", line) for line in lines)
         )
         is_checkpoint = lines[1].startswith(("Reached the compiled entry.", "Stopped by user at "))
-        if len(report) > 12000 or not (is_direct or is_checkpoint):
+        if len(report) > MAX_REPORT_CHARS or not (is_direct or is_checkpoint):
             raise ValueError("Incomplete startup report")
     elif (len(lines) > 40 or len(report) > 2400 or lines[1] not in ("ALL PASSED", "FAILED")):
         raise ValueError("Unknown results format")
@@ -194,7 +216,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "same-origin")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; base-uri 'none'; "
+        self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; base-uri 'none'; "
                          "frame-ancestors 'none'; form-action 'none'; object-src 'none'")
         if filename:
             self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
@@ -233,20 +255,49 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) != 1:
             return self.send(400)
-        length = self.headers["Content-Length"]
-        if not re.fullmatch("[0-9]{1,5}", length) or not 0 < int(length) <= 2 * MAX_POST:
+        route = self.route()
+        length_raw = self.headers["Content-Length"]
+        if not re.fullmatch("[0-9]{1,8}", length_raw):
+            return self.send(413)
+        length = int(length_raw)
+        if route == "screenshot":
+            if not 0 < length <= MAX_IMAGE:
+                return self.send(413)
+            if self.headers.get("Origin") != "http://" + self.server.host:
+                return self.send(403)
+            mime = self.headers.get_content_type()
+            ext = IMAGE_TYPES.get(mime)
+            if not ext:
+                return self.send(403)
+            body = self.rfile.read(length)
+            if len(body) != length or not valid_image_magic(mime, body):
+                return self.send(400)
+            current = self.server.build.revision or "unknown"
+            stamp = datetime.now()
+            folder = self.server.folder / "reports"
+            try:
+                folder.mkdir(exist_ok=True)
+                path = folder / f"{stamp:%Y%m%d-%H%M%S-%f}-screenshot{ext}"
+                with path.open("xb") as file:
+                    file.write(body)
+            except OSError:
+                return self.send(500)
+            print(f"\n{stamp:%Y-%m-%d %H:%M:%S} | screenshot | {current} | {len(body)} B\nSaved {path}\n", flush=True)
+            return self.json(dict(build=current, file=path.name, bytes=len(body)))
+
+        if not 0 < length <= 2 * MAX_POST:
             return self.send(413)
         # Drain small rejected bodies too. Closing a Windows socket with unread
         # request data can reset the connection before the error reaches Safari.
-        body = self.rfile.read(int(length))
-        if self.route() != "report":
+        body = self.rfile.read(length)
+        if route != "report":
             return self.send(404)
         if (self.headers.get("Origin") != "http://" + self.server.host
                 or self.headers.get_content_type() != "application/json"):
             return self.send(403)
-        if int(length) > MAX_POST:
+        if length > MAX_POST:
             return self.send(413)
-        if len(body) != int(length):
+        if len(body) != length:
             return self.send(400)
         try:
             payload = json.loads(body)

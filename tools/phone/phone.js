@@ -1,6 +1,6 @@
 "use strict";
 const $ = id => document.getElementById(id);
-let online = false, busy = false, polling = false, mode = "results", crash = null;
+let online = false, busy = false, polling = false, mode = "results", crash = null, shot = null, shotUrl = null;
 let selection = 0, currentBuild = null;
 let preparedBuild = null;
 
@@ -19,9 +19,9 @@ function ready() {
   const recovered = lines[0].includes(" | Recovered crash log · iOS ") &&
     lines[1]?.startsWith("Previous session ") && lines.includes("Session log:") &&
     lines.some(line => /^\[(?:\+\d+\.\d+s\]\[|fault\])/.test(line));
-  const valid = /^PeakSouls \d{2,3} · [0-9A-F]{8} \| .{1,100}$/.test(lines[0]) &&
-    lines.length >= 3 && lines.length <= 192 && lines.every(line => line.length <= 512) &&
-    (startup || recovered ? text.length <= 12000 && (recovered || isDirect || isCheckpoint) :
+  const valid = /^PeakSouls \d{2,4} · [0-9A-F]{8} \| .{1,100}$/.test(lines[0]) &&
+    lines.length >= 3 && lines.length <= 320 && lines.every(line => line.length <= 512) &&
+    (startup || recovered ? text.length <= 24000 && (recovered || isDirect || isCheckpoint) :
       lines.length <= 40 && text.length <= 2400 && /^(ALL PASSED|FAILED)$/.test(lines[1]) && /^CPU \d+\/\d+$/.test(lines[2]));
   const mismatch = crash && currentBuild && (crash.meta.slice_uuid && currentBuild.executableUUID
     ? crash.meta.slice_uuid.toLowerCase() !== currentBuild.executableUUID
@@ -32,15 +32,17 @@ function ready() {
       "). Check the crash time below or choose a newer file.";
     if ($("mismatch").textContent !== warning) $("mismatch").textContent = warning;
   }
-  $("send").disabled = busy || !online || !(mode === "results" ? valid : crash);
+  $("send").disabled = busy || !online || !(mode === "results" ? valid : mode === "crash" ? crash : shot);
   $("send").textContent = busy ? "Sending…" : mode === "results" ? "Send results" :
+    mode === "shot" ? "Send screenshot" :
     mismatch ? "Send different build anyway" : "Send summary";
-  $("paste").disabled = $("file").disabled = $("crashTab").disabled = $("resultsTab").disabled = busy;
+  $("paste").disabled = $("file").disabled = $("shotFile").disabled =
+    $("crashTab").disabled = $("resultsTab").disabled = $("shotTab").disabled = busy;
 }
 
 function tab(next) {
   mode = next;
-  for (const id of ["results", "crash"]) {
+  for (const id of ["results", "crash", "shot"]) {
     $(id).hidden = id !== mode;
     $(id + "Tab").setAttribute("aria-pressed", String(id === mode));
   }
@@ -249,28 +251,95 @@ $("file").onchange = async () => {
   ready();
 };
 
+function clearShot() {
+  shot = null;
+  if (shotUrl) { URL.revokeObjectURL(shotUrl); shotUrl = null; }
+  $("shotPreview").hidden = true;
+  $("shotPreview").removeAttribute("src");
+  $("shotPickText").textContent = "Choose screenshot";
+}
+
+function setShot(blob) {
+  clearShot();
+  if (!blob) return ready();
+  const mime = blob.type || "";
+  if (!/^image\/(png|jpeg|webp|heic|heif)$/.test(mime)) {
+    message("Choose or paste a PNG, JPEG, WebP or HEIC image.", "error");
+    return ready();
+  }
+  if (blob.size <= 0 || blob.size > 16 * 1024 * 1024) {
+    message("Screenshot must be up to 16 MB.", "error");
+    return ready();
+  }
+  shot = blob;
+  shotUrl = URL.createObjectURL(blob);
+  $("shotPreview").src = shotUrl;
+  $("shotPreview").hidden = false;
+  $("shotPickText").textContent = "Choose a different screenshot";
+  message(Math.ceil(blob.size / 1024) + " kB · " + mime.slice(6).toUpperCase());
+  ready();
+}
+
+$("shotFile").onchange = () => {
+  const file = $("shotFile").files[0];
+  $("shotFile").value = "";
+  setShot(file || null);
+};
+
+function handleImagePaste(event) {
+  const items = event.clipboardData?.items;
+  if (!items) return;
+  for (const item of items) {
+    if (item.kind === "file" && item.type.startsWith("image/")) {
+      event.preventDefault();
+      if (mode !== "shot") tab("shot");
+      setShot(item.getAsFile());
+      $("shotPaste").textContent = "";
+      return;
+    }
+  }
+}
+
+$("shotPaste").addEventListener("paste", handleImagePaste);
+$("shotPaste").addEventListener("input", () => { $("shotPaste").textContent = ""; });
+document.addEventListener("paste", event => {
+  if (event.target === $("shotPaste") || event.target === $("paste")) return;
+  handleImagePaste(event);
+});
+
 $("resultsTab").onclick = () => tab("results");
 $("crashTab").onclick = () => tab("crash");
+$("shotTab").onclick = () => tab("shot");
 $("paste").oninput = () => {
   ready();
   message($("paste").value && online && $("send").disabled ? "Paste the full report from Copy details or Copy results." : "");
 };
 $("send").onclick = async () => {
-  const payload = mode === "results" ? {kind: mode, text: $("paste").value.trim()} : crash;
   busy = true;
   ready();
   message("");
   try {
-    const reply = await request("report", {method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify(payload)}, 10000);
-    const build = reply.match === "unknown" ? "no matching IPA" :
-      "build " + reply.build + (reply.match === "other" ? " (different build)" : "");
-    message("Saved on Windows · " + build, reply.match === "current" ? "ok" : "error");
-    if (mode === "results") $("paste").value = "";
-    else {
-      crash = null;
-      $("preview").hidden = true;
-      $("pickText").textContent = "Choose .ips file";
+    if (mode === "shot") {
+      const reply = await request("screenshot", {
+        method: "POST",
+        headers: {"Content-Type": shot.type},
+        body: shot,
+      }, 30000);
+      message("Saved on Windows · " + reply.file, "ok");
+      clearShot();
+    } else {
+      const payload = mode === "results" ? {kind: mode, text: $("paste").value.trim()} : crash;
+      const reply = await request("report", {method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(payload)}, 10000);
+      const build = reply.match === "unknown" ? "no matching IPA" :
+        "build " + reply.build + (reply.match === "other" ? " (different build)" : "");
+      message("Saved on Windows · " + build, reply.match === "current" ? "ok" : "error");
+      if (mode === "results") $("paste").value = "";
+      else {
+        crash = null;
+        $("preview").hidden = true;
+        $("pickText").textContent = "Choose .ips file";
+      }
     }
   } catch (error) {
     message(error.message === "400" ? "Check the report format and build ID on your PC."
