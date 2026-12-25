@@ -2,10 +2,10 @@
 #define PEAKSOULS_METAL_CACHE_H
 #include "d3d11_runtime.h"
 
-// For small, CPU-written uniform data, let Metal snapshot the bytes at
-// encode time. Never use this for resources bound as vertices or indices.
+// For small, CPU-written uniform data (up to Metal's 4 KiB inline limit),
+// let Metal snapshot the bytes at encode time. Never use this for vertex/index buffers.
 static inline int PSInlineConstants(const PSD3D11BufferDesc *d) {
-    return d->BindFlags == PS_D3D_BIND_CB && d->ByteWidth && d->ByteWidth <= 1024 &&
+    return d->BindFlags == PS_D3D_BIND_CB && d->ByteWidth && d->ByteWidth <= 4096 &&
            (d->ByteWidth & 15u) == 0 && !d->MiscFlags &&
            (d->Usage == PS_D3D_USAGE_DEFAULT || d->Usage == PS_D3D_USAGE_DYNAMIC);
 }

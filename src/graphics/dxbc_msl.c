@@ -628,6 +628,8 @@ int PSDxbcToMsl(
     int uses_bfi = 0;
     uint32_t in_reg_mask = 0;
     uint32_t out_reg_mask = 0;
+    uint32_t ps_sig_seen = 0;
+    uint32_t ps_sig_live = 0;
     int pos_in_reg = -1;
     int ff_in_reg = -1;
     int vid_in_reg = -1;
@@ -638,24 +640,26 @@ int PSDxbcToMsl(
 
     for (uint32_t i = 0; i < in_cnt; ++i) {
         uint32_t r = in_sig[i].reg;
-        // The depth and velocity passes retain unused elements of the full
-        // mesh signature. Keep the original attribute indices for live ones.
-        if (stage == PS_DXBC_VERTEX && !in_sig[i].rw_mask) continue;
+        if (stage == PS_DXBC_PIXEL && r < 32) {
+            ps_sig_seen |= (1u << r);
+            if (in_sig[i].rw_mask) ps_sig_live |= (1u << r);
+        }
+        // Skip dead inputs (rw_mask == 0) in both VS and PS so Metal doesn't
+        // fetch unused vertex attributes or interpolate unused PSIn varyings / SV_Position.
+        if (!in_sig[i].rw_mask) continue;
         if (r < 32) {
             if (in_sig[i].sysval == SV_POSITION) {
                 pos_in_reg = (int)r;
-                if (in_sig[i].rw_mask) info.uses_position_in = 1;
+                info.uses_position_in = 1;
             } else if (in_sig[i].sysval == SV_IS_FRONT_FACE) {
                 ff_in_reg = (int)r;
-                if (in_sig[i].rw_mask) info.uses_front_face = 1;
+                info.uses_front_face = 1;
             } else if (in_sig[i].sysval == SV_VERTEX_ID) {
                 vid_in_reg = (int)r;
                 info.uses_vertex_id = 1;
             } else if (in_sig[i].sysval == SV_CLIP_DISTANCE) {
-                if (in_sig[i].rw_mask != 0) {
-                    set_err(err_out, err_cap, "PS reading SV_ClipDistance is not supported");
-                    return -1;
-                }
+                set_err(err_out, err_cap, "PS reading SV_ClipDistance is not supported");
+                return -1;
             } else {
                 in_reg_mask |= (1u << r);
                 if (stage == PS_DXBC_VERTEX && info.vs_input_count < 16) {
@@ -751,14 +755,20 @@ int PSDxbcToMsl(
         } else if (op == OP_DCL_INPUT_PS_SGV) {
             Operand inp;
             if (decode_operand(words, p + len, &q, &inp) == 0 && q < p + len && words[q] == SV_IS_FRONT_FACE) {
-                ff_in_reg = (int)inp.idx_val[0];
-                info.uses_front_face = 1;
+                uint32_t r = inp.idx_val[0];
+                if (r < 32 && (!(ps_sig_seen & (1u << r)) || (ps_sig_live & (1u << r)))) {
+                    ff_in_reg = (int)r;
+                    info.uses_front_face = 1;
+                }
             }
         } else if (op == OP_DCL_INPUT_PS_SIV) {
             Operand inp;
             if (decode_operand(words, p + len, &q, &inp) == 0 && q < p + len && words[q] == SV_POSITION) {
-                pos_in_reg = (int)inp.idx_val[0];
-                info.uses_position_in = 1;
+                uint32_t r = inp.idx_val[0];
+                if (r < 32 && (!(ps_sig_seen & (1u << r)) || (ps_sig_live & (1u << r)))) {
+                    pos_in_reg = (int)r;
+                    info.uses_position_in = 1;
+                }
             }
         } else if (op == OP_DCL_INPUT_SGV) {
             Operand inp;

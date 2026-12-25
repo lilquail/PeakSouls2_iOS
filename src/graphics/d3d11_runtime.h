@@ -435,6 +435,9 @@ typedef struct PSD3D11Backend {
                              PSHandleId src_id, uint32_t src_sub, const PSD3D11Box *src_box);
     void (*clear_rtv)(void *u, PSHandleId rtv_id, const float rgba[4]);
     void (*clear_dsv)(void *u, PSHandleId dsv_id, uint32_t flags, float depth, uint8_t stencil);
+    void (*begin_query)(void *u, PSHandleId id, uint32_t query_type);
+    void (*end_query)(void *u, PSHandleId id, uint32_t query_type);
+    int  (*get_query_data)(void *u, PSHandleId id, uint32_t query_type, uint32_t flags, uint64_t *out_value);
     void (*draw)(void *u, const PSD3D11PipelineState *state, const PSD3D11DrawArgs *args);
     int  (*present)(void *u, PSHandleId sc_id, PSHandleId backbuf_id, uint32_t sync_interval, uint32_t flags);
     void (*flush)(void *u);
@@ -554,7 +557,7 @@ void PSD3D11RecordError(PSD3D11Runtime *rt);
 uint32_t PSD3D11QueryDataSize(uint32_t query_type);
 uint32_t PSD3D11CtxBeginQuery(PSD3D11Runtime *rt, PSHandleId id);
 uint32_t PSD3D11CtxEndQuery(PSD3D11Runtime *rt, PSHandleId id, uint64_t timestamp_ns);
-uint32_t PSD3D11CtxGetQueryData(PSD3D11Runtime *rt, PSHandleId id, uint64_t out_result[2], uint32_t *out_size);
+uint32_t PSD3D11CtxGetQueryData(PSD3D11Runtime *rt, PSHandleId id, uint32_t flags, uint64_t out_result[2], uint32_t *out_size);
 
 // ---- DXGI 1.0 ----
 uint32_t PSDxgiCreateFactory(PSD3D11Runtime *rt, const uint8_t iid[16], PSHandleId *out_factory);

@@ -37,6 +37,11 @@ typedef struct MockBackend {
     uint32_t clears;
     uint32_t presents;
     uint32_t last_present_bb;
+    uint32_t query_begins;
+    uint32_t query_ends;
+    uint32_t last_query_flags;
+    int      query_ready;
+    uint64_t query_value;
 } MockBackend;
 
 static int mk_create_buf(void *u, PSHandleId id, const PSD3D11BufferDesc *d, const PSD3D11SubresourceData *init) {
@@ -140,6 +145,25 @@ static void mk_draw(void *u, const PSD3D11PipelineState *st, const PSD3D11DrawAr
     MockBackend *m = (MockBackend *)u;
     assert(st->vs && st->ps && a->count > 0);
     m->draws++;
+}
+static void mk_begin_query(void *u, PSHandleId id, uint32_t type) {
+    (void)id;
+    MockBackend *m = (MockBackend *)u;
+    if (type == 1) m->query_begins++;
+}
+static void mk_end_query(void *u, PSHandleId id, uint32_t type) {
+    (void)id;
+    MockBackend *m = (MockBackend *)u;
+    if (type == 1) m->query_ends++;
+}
+static int mk_get_query_data(void *u, PSHandleId id, uint32_t type, uint32_t flags, uint64_t *out) {
+    (void)id;
+    MockBackend *m = (MockBackend *)u;
+    if (type != 1) return 0;
+    m->last_query_flags = flags;
+    if (!m->query_ready) return 0;
+    if (out) *out = m->query_value;
+    return 1;
 }
 static int mk_present(void *u, PSHandleId sc, PSHandleId bb, uint32_t si, uint32_t fl) {
     (void)sc; (void)si; (void)fl;
@@ -292,9 +316,9 @@ static void check_wide_ui(void) {
 static void check_inline_constants(void) {
     PSD3D11BufferDesc cb = {.ByteWidth=64, .BindFlags=PS_D3D_BIND_CB};
     assert(PSInlineConstants(&cb));
-    cb.Usage=PS_D3D_USAGE_DYNAMIC; cb.ByteWidth=1024;
+    cb.Usage=PS_D3D_USAGE_DYNAMIC; cb.ByteWidth=4096;
     assert(PSInlineConstants(&cb));
-    cb.ByteWidth=1040;
+    cb.ByteWidth=4112;
     assert(!PSInlineConstants(&cb));
     cb.ByteWidth=128; cb.BindFlags|=PS_D3D_BIND_VB;
     assert(!PSInlineConstants(&cb));
@@ -326,6 +350,9 @@ int main(int argc, char **argv) {
     bk.map_resource = mk_map;
     bk.clear_rtv = mk_clear_rtv;
     bk.clear_dsv = mk_clear_dsv;
+    bk.begin_query = mk_begin_query;
+    bk.end_query = mk_end_query;
+    bk.get_query_data = mk_get_query_data;
     bk.draw = mk_draw;
     bk.present = mk_present;
     PSD3D11Init(&rt, &bk, 1280, 720);
@@ -525,6 +552,26 @@ int main(int argc, char **argv) {
     PSD3D11CtxOMSetRenderTargets(&rt,ctx,0,NULL,depth_dsv);
     assert(!rt.immediate.ps_srv[2] && rt.immediate.ps_srv_mask == 0x2u);
     PSD3D11Release(&rt,read_only);
+
+    // Async backend-driven occlusion query lifecycle (culled = 0, visible = 42, flags forwarded)
+    {
+        PSHandleId oq = 0;
+        assert(PSD3D11CreateQuery(&rt, dev, 1, &oq) == PS_S_OK && oq);
+        uint64_t out[2] = {99, 99};
+        uint32_t sz = 0;
+        mb.query_ready = 0;
+        mb.query_value = 0;
+        assert(PSD3D11CtxBeginQuery(&rt, oq) == PS_S_OK);
+        assert(PSD3D11CtxEndQuery(&rt, oq, 0) == PS_S_OK);
+        assert(mb.query_begins == 1 && mb.query_ends == 1);
+        assert(PSD3D11CtxGetQueryData(&rt, oq, 1u, out, &sz) == PS_S_FALSE && sz == 8 && mb.last_query_flags == 1u);
+        mb.query_ready = 1;
+        mb.query_value = 0;
+        assert(PSD3D11CtxGetQueryData(&rt, oq, 0u, out, &sz) == PS_S_OK && out[0] == 0);
+        mb.query_value = 42;
+        assert(PSD3D11CtxGetQueryData(&rt, oq, 0u, out, &sz) == PS_S_OK && out[0] == 42);
+        PSD3D11Release(&rt, oq);
+    }
 
     // 12. Clean release of every single handle -> verify ZERO leaked objects and ZERO errors!
     PSD3D11CtxClearState(&rt, ctx);

@@ -426,6 +426,24 @@ class DxbcMslTests(unittest.TestCase):
         self.assertIn("is_null_texture(t0)", msl)
         self.assertNotIn("is_null_texture(t3)", msl)
 
+    def test_dead_ps_inputs_stripped(self):
+        source = self.tmp / "dead_ps.hlsl"
+        source.write_text("""
+        struct PSIn {
+            float4 pos : SV_Position;
+            float4 unused : TEXCOORD0;
+            float4 live : TEXCOORD1;
+        };
+        float4 main(PSIn inp) : SV_Target0 { return inp.live; }
+        """, encoding="ascii")
+        blob, = self.compile_hlsl_batch([(source, "ps_5_0", "main")])
+        msl, info = self.translate(blob, "psMain")
+        self.assertEqual(info.uses_position_in, 0)
+        self.assertNotIn("[[position]]", msl)
+        self.assertNotIn("[[user(locn1)]]", msl)
+        self.assertIn("[[user(locn2)]]", msl)
+        self.typecheck_msl_batch([("dead_ps", msl)], "dead_ps")
+
     def test_error_and_overflow_handling(self):
         err = ctypes.create_string_buffer(256)
         out_len = ctypes.c_size_t(0)

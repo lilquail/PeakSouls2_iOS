@@ -360,9 +360,11 @@ static uint32_t query_command(PSD3D11ComBridge *b, uint32_t slot, const uint64_t
     }
     uint64_t dst = regs[PS_X64_R8];
     uint32_t size = (uint32_t)regs[PS_X64_R9];
+    uint64_t flags = 0;
+    stack_arg(b, regs, 5, &flags);
     uint64_t result[2] = {0, 0};
     uint32_t expected = 0;
-    uint32_t hr = PSD3D11CtxGetQueryData(b->rt, id, dst ? result : NULL, &expected);
+    uint32_t hr = PSD3D11CtxGetQueryData(b->rt, id, (uint32_t)flags, dst ? result : NULL, &expected);
     if (size != (dst ? expected : 0)) return PS_E_INVALIDARG;
     if (hr != PS_S_OK) return hr;
     if (dst && !wr_mem(b, dst, result, size)) return PS_E_INVALIDARG;

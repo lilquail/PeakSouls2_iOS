@@ -667,6 +667,8 @@ uint32_t PSD3D11CtxBeginQuery(PSD3D11Runtime *rt, PSHandleId id) {
     PSD3D11Object *q = obj_ptr(rt, id);
     if (!q || q->kind != PS_OBJ_QUERY) return PS_E_INVALIDARG;
     q->u.query.ready = 0;
+    if (rt->backend.begin_query)
+        rt->backend.begin_query(rt->backend.user, id, q->u.query.query_type);
     return PS_S_OK;
 }
 
@@ -674,24 +676,42 @@ uint32_t PSD3D11CtxEndQuery(PSD3D11Runtime *rt, PSHandleId id, uint64_t timestam
     PSD3D11Object *q = obj_ptr(rt, id);
     if (!q || q->kind != PS_OBJ_QUERY) return PS_E_INVALIDARG;
     uint32_t type = q->u.query.query_type;
-    if (type == 2) {
-        q->u.query.value = timestamp_ns;
+    if (type == 1 && rt->backend.end_query) {
+        rt->backend.end_query(rt->backend.user, id, type);
+        q->u.query.ready = 0;
     } else {
-        // Disjoint reports a stable 1 GHz clock. EVENT returns TRUE.
-        q->u.query.value = type == 3 ? 1000000000ULL :
-                           type == 1 ? PS_D3D11_VISIBLE_SAMPLES : 1;
+        if (type == 2) {
+            q->u.query.value = timestamp_ns;
+        } else {
+            // Disjoint reports a stable 1 GHz clock. EVENT returns TRUE.
+            q->u.query.value = type == 3 ? 1000000000ULL :
+                               type == 1 ? PS_D3D11_VISIBLE_SAMPLES : 1;
+        }
+        q->u.query.ready = 1;
     }
-    q->u.query.ready = 1;
     rt->stats.queries_ended++;
     if (type == 1) rt->stats.occlusion_ended++;
     return PS_S_OK;
 }
 
-uint32_t PSD3D11CtxGetQueryData(PSD3D11Runtime *rt, PSHandleId id, uint64_t out_result[2], uint32_t *out_size) {
+uint32_t PSD3D11CtxGetQueryData(PSD3D11Runtime *rt, PSHandleId id, uint32_t flags,
+                                uint64_t out_result[2], uint32_t *out_size) {
     PSD3D11Object *q = obj_ptr(rt, id);
     if (!q || q->kind != PS_OBJ_QUERY) return PS_E_INVALIDARG;
-    uint32_t sz = PSD3D11QueryDataSize(q->u.query.query_type);
+    uint32_t type = q->u.query.query_type;
+    uint32_t sz = PSD3D11QueryDataSize(type);
     if (out_size) *out_size = sz;
+    if (type == 1 && rt->backend.get_query_data) {
+        uint64_t val = 0;
+        if (!rt->backend.get_query_data(rt->backend.user, id, type, flags, &val))
+            return PS_S_FALSE;
+        if (out_result) {
+            out_result[0] = val;
+            out_result[1] = 0;
+            rt->stats.queries_read++;
+        }
+        return PS_S_OK;
+    }
     if (!q->u.query.ready) return PS_S_FALSE;
     if (out_result) {
         out_result[0] = q->u.query.value;
