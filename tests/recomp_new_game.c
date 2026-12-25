@@ -261,6 +261,35 @@ static void replay_attack_update(CPU *c, int param_lookup, unsigned mask) {
     c->rsp=sp;
 }
 
+static void replay_parameter_lookup(CPU *c, unsigned incoming_zf, int match) {
+    // Build 2169AE7D, Majula. The compare at 14035840e and the branch
+    // at 140358415 are in separate translated functions. A stale ZF of
+    // one makes a populated table look absent and faults at address 0x10.
+    uint8_t manager[0x20]={0}, tables[0x3e0]={0}, result[0x30]={0};
+    uint8_t resources[4][0xe0]={{0}}, params[4][0x500]={{0}};
+    const uint64_t global=0x1416148f0ULL, previous=rd64(global), sp=c->rsp;
+    wr64(global,(uintptr_t)manager);
+    wr64((uintptr_t)manager+0x18,(uintptr_t)tables);
+    for (unsigned i=0;i<4;i++) {
+        wr64((uintptr_t)tables+0x3a0+0x10*i,(uintptr_t)resources[i]);
+        wr64((uintptr_t)resources[i]+0xd8,(uintptr_t)params[i]);
+        wr16((uintptr_t)params[i]+0x0a,1);
+        wr32((uintptr_t)params[i]+0x40,42);
+        wr32((uintptr_t)params[i]+0x44,0x100);
+        // Negative child IDs keep the follow-up scan local to the row.
+        memset(params[i]+0x100,0xff,sizeof params[i]-0x100);
+    }
+    uint64_t args[]={(uintptr_t)result,match ? 42 : 43};
+    c->carried_zf=incoming_zf;
+    PSRecompGuestCall(c,0x14039f910ULL,2,args);
+    assert(c->rsp==((sp-0x28)&~15ULL));
+    assert(rd32((uintptr_t)result)==args[1]);
+    for (unsigned i=0;i<4;i++)
+        assert(rd64((uintptr_t)result+8+8*i)==(match ? (uintptr_t)params[i]+0x100 : 0));
+    wr64(global,previous);
+    c->rsp=sp;
+}
+
 int main(int argc, char **argv) {
     if (argc!=3) return 2;
     PSRecompInit(argv[1],NULL);
@@ -290,6 +319,10 @@ int main(int argc, char **argv) {
     for (unsigned mask=0;mask<8;mask++) {
         replay_attack_update(c,0,mask);
         replay_attack_update(c,1,mask);
+    }
+    for (unsigned zf=0;zf<=1;zf++) {
+        replay_parameter_lookup(c,zf,1);
+        replay_parameter_lookup(c,zf,0);
     }
     PSRecompDestroyCPU(c);
     return 0;

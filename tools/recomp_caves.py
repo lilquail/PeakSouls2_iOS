@@ -41,6 +41,20 @@ FUNC_DEF_RE = re.compile(r"^void F_([0-9a-f]+)\(CPU \*c\) \{", re.M)
 # A normal branch to the same PC must still run.
 CALL_PUSH = re.compile(r"(?:PUSHL\(|PUSH\(c, )0x([0-9a-f]+)ull\);[^\n]*")
 GUEST_CALL = re.compile(r"\b(?:F_[0-9a-f]+\(c\)|call_ind\(c, t\)|missing_func\(c, [^;]+\));")
+STORE_FLAGS = "C.carried_cf = cf; C.carried_zf = zf; C.carried_sf = sf; C.carried_of = of; C.carried_pr = pr;"
+DISPATCH_TAIL = re.compile(
+    rf"(?<!{re.escape(STORE_FLAGS)} )missing_func\(c, 0x[0-9a-f]+ull, 0x[0-9a-f]+ull\); return;"
+)
+
+
+def carry_dispatch_flags(text: str) -> str:
+    """Preserve the live comparison when a block continues via missing_func.
+
+    The first pass cannot see entries discovered during closure. A split can
+    fall between CMP and Jcc, so these jumps need the same flag handoff as
+    direct jumps. Ordinary calls push a return address and resume inline.
+    """
+    return DISPATCH_TAIL.sub(STORE_FLAGS + r" \g<0>", text)
 
 
 def shared_return(pc: int, entries: set[int], image) -> bool:
@@ -118,15 +132,17 @@ def guard_render_queries(text: str) -> str:
     return text
 
 
-def patch_shared_returns(entries: set[int], image) -> None:
+def patch_translation_units(entries: set[int], image) -> None:
     changed = 0
     for path in sorted(GEN_DIR.glob("code_*.c")):
         before = path.read_text(encoding="utf-8")
-        after = guard_render_queries(guard_shared_returns(before, entries, image))
+        after = carry_dispatch_flags(before)
+        after = guard_shared_returns(after, entries, image)
+        after = guard_render_queries(after)
         if after != before:
             path.write_text(after, encoding="utf-8", newline="\n")
             changed += 1
-    print(f"Updated return and query guards in {changed} translation units", flush=True)
+    print(f"Updated flag handoffs, returns and query guards in {changed} translation units", flush=True)
 
 # Some MSVC switches compute image_base + table[index] in a different
 # function from the case blocks. The normal in-function switch recognizer
@@ -252,7 +268,7 @@ def rewrite_arxan_push_ret(fn_body: str) -> str:
     #    never flush stale promoted locals back into C after a tail call returns!
     fn_body = TAIL_DIRECT_RE.sub(r"{ \1__attribute__((musttail)) return \2(c); }", fn_body)
     fn_body = TAIL_IND_RE.sub(
-        r"{ \1C.carried_cf = cf; C.carried_zf = zf; C.carried_sf = sf; C.carried_of = of; C.carried_pr = pr; "
+        r"{ \1" + STORE_FLAGS + " "
         r"C.ret_target = t; __attribute__((musttail)) return call_ind_tail(c); }",
         fn_body,
     )
@@ -275,7 +291,7 @@ def rewrite_arxan_push_ret(fn_body: str) -> str:
         return (
             "{ uint64_t _at = rds64(R_rsp); R_rsp += 8; "
             + save
-            + "C.carried_cf = cf; C.carried_zf = zf; C.carried_sf = sf; C.carried_of = of; C.carried_pr = pr; "
+            + STORE_FLAGS + " "
             + "C.ret_target = _at; __attribute__((musttail)) return rt_arxan_ret_tail(c); }"
         )
 
@@ -409,7 +425,7 @@ def main() -> int:
         code_files = sorted(GEN_DIR.glob("code_*.c"))
         patched = sum(1 for p in code_files if patch_push_ret_in_file(p))
         entries = {int(a, 16) for p in code_files for a in FUNC_DEF_RE.findall(p.read_text(encoding="utf-8"))}
-        patch_shared_returns(entries, image)
+        patch_translation_units(entries, image)
         print(f"Patched {patched}/{len(code_files)} files in {time.perf_counter() - t0:.2f}s")
         return 0
 
@@ -516,7 +532,7 @@ def main() -> int:
     if missing_cases:
         raise RuntimeError(f"Untranslated switch destinations: {len(missing_cases)}")
     if extend and not cave_bodies:
-        patch_shared_returns(existing, tr.pe)
+        patch_translation_units(existing, tr.pe)
         print("No new entries required.")
         return 0
     # A branch to a destination discovered in a later round was originally
@@ -565,7 +581,7 @@ def main() -> int:
 
     # 6. Rebuild gfuncs[] in tables.c with ALL functions (existing + caves) sorted!
     all_funcs = sorted(existing | set(cave_addrs))
-    patch_shared_returns(set(all_funcs), tr.pe)
+    patch_translation_units(set(all_funcs), tr.pe)
     tables_c = GEN_DIR / "tables.c"
     tc_txt = tables_c.read_text(encoding="utf-8")
     if '#include "caves.h"' not in tc_txt:

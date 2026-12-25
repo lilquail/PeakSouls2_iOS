@@ -4,7 +4,26 @@ from types import SimpleNamespace
 
 import capstone
 
-from tools.recomp_caves import collect_targets, guard_render_queries, guard_shared_returns, section_tail_blocks, switch_tables, switch_targets
+from tools.recomp_caves import (
+    carry_dispatch_flags, collect_targets, guard_render_queries, guard_shared_returns,
+    section_tail_blocks, switch_tables, switch_targets,
+)
+
+
+class DispatchFlags(unittest.TestCase):
+    def test_split_compare_preserves_flags_on_each_taken_tail(self):
+        jump = "missing_func(c, 0x140358415ull, 0x14035840eull); return;"
+        stores = " ".join(f"C.carried_{f} = {f};" for f in ("cf", "zf", "sf", "of", "pr"))
+        for prefix, suffix in (("", ""), ("{ C.rcx = R_rcx; ", " }"), ("if (zf) { { ", " } }")):
+            with self.subTest(prefix=prefix):
+                result = carry_dispatch_flags(prefix + jump + suffix)
+                self.assertEqual(result, prefix + stores + " " + jump + suffix)
+                self.assertEqual(carry_dispatch_flags(result), result)
+
+    def test_call_with_local_continuation_does_not_transfer_flags(self):
+        call = ("PUSHL(0x140123456ull); { C.rsp = R_rsp; "
+                "missing_func(c, 0x140358415ull, 0x140123451ull); R_rsp = C.rsp; }")
+        self.assertEqual(carry_dispatch_flags(call), call)
 
 
 class RenderQueries(unittest.TestCase):

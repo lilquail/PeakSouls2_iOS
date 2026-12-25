@@ -5,6 +5,7 @@ PeakSouls runs *Dark Souls II: Scholar of the First Sin* (`DarkSoulsII.exe`, Win
 ## 1. Static Recompilation (`tools/recomp_scholar.py`, `tools/recomp_caves.py`, `tools/build_recomp.py`)
 - Uses the pinned `Recomp-Framework` Win64 translator (`third_party/recomp-framework`) with PeakSouls's PE exception-directory reader (`tools/pe_reader.py`).
 - Registers both `.idata` and `.rdata` IAT mirror slots (408 game imports), lifts all `.pdata` functions, recovers relocation-pointed vtables/callbacks, RIP-relative `LEA` leaf functions, and cross-unit indirect switch tables, iteratively closes Arxan cave micro-blocks, rewrites tail calls and Arxan `xchg [rsp]` push-ret hops to `musttail`, guards shared-return call sites, and fixes inverted-entry cold blocks.
+- A comparison and its conditional branch can land in separate translation units. After discovering the remaining entry points, `recomp_caves.py` saves the live x86 flags before tail jumps through `missing_func`. Ordinary calls resume in the caller and keep their local flags.
 - Outputs generated C strictly under gitignored `build/recomp/gen/` (~116,000+ functions) and compiles in parallel with Clang to either:
   - `build/recomp/windows/scholar_recomp.exe` (local x64 bring-up runner), or
   - `build/recomp/ios/libscholar_arm64.a` (`arm64-apple-ios18.0` static library with `PSAOT_` symbol namespace).
