@@ -18,16 +18,16 @@ extern "C" {
 //   Thunks:  0x6202_0000_0000 + iface * 0x1000 + slot * 8
 //   Map win: 0x6210_0000_0000 + (handle_id << 24)  (up to 16 MiB per mapped resource)
 #define PS_D3D11_OBJ_BASE    0x620000000000ULL
-#define PS_D3D11_OBJ_END     (PS_D3D11_OBJ_BASE + PS_D3D11_MAX_OBJECTS * 16ULL)
 #define PS_D3D11_VTBL_BASE   0x620100000000ULL
-#define PS_D3D11_VTBL_END    0x620100020000ULL
 #define PS_D3D11_THUNK_BASE  0x620200000000ULL
 #define PS_D3D11_THUNK_END   0x620200020000ULL
 #define PS_D3D11_MAP_BASE    0x621000000000ULL
 #define PS_D3D11_MAP_END     (PS_D3D11_MAP_BASE + ((uint64_t)PS_D3D11_MAX_OBJECTS << 24))
 
-// Interface ID for ID3D11DeviceContext in thunk/vtable addresses (shared with recomp_win32.c).
-#define PS_D3D11_IFACE_CONTEXT 7u
+// Interface IDs & thunk addresses shared with recomp_win32.c.
+#define PS_D3D11_IFACE_SWAPCHAIN 4u
+#define PS_D3D11_IFACE_CONTEXT   7u
+#define PS_D3D11_THUNK_PRESENT   (PS_D3D11_THUNK_BASE + ((uint64_t)PS_D3D11_IFACE_SWAPCHAIN << 12) + 8ULL * 8ULL)
 
 // Register indices matching x86-64 architectural order (RAX=0 .. R15=15)
 enum {
@@ -69,8 +69,6 @@ typedef struct PSD3D11ComBridge {
 void PSD3D11ComInit(PSD3D11ComBridge *b, PSD3D11Runtime *rt, const PSGuestMemOps *mem);
 
 // Guest pointer <-> handle conversion
-uint64_t   PSD3D11ComHandleToGuest(PSHandleId id);
-PSHandleId PSD3D11ComGuestToHandle(uint64_t guest_va);
 uint64_t   PSD3D11ComHandleToGuestEx(const PSD3D11ComBridge *b, PSHandleId id);
 PSHandleId PSD3D11ComGuestToHandleEx(const PSD3D11ComBridge *b, uint64_t guest_va);
 
@@ -88,7 +86,6 @@ int PSD3D11ComD3D11CreateDevice(PSD3D11ComBridge *b, uint64_t regs[16]);
 
 // Indirect COM method thunk dispatcher (ip in [PS_D3D11_THUNK_BASE, PS_D3D11_THUNK_END)).
 // Sets regs[PS_X64_RAX]. Does NOT pop [RSP]; returns 1 if handled, 0 if unhandled slot.
-int PSD3D11ComDispatch(PSD3D11ComBridge *b, uint64_t regs[16], uint64_t ip);
 int PSD3D11ComDispatchXmm(PSD3D11ComBridge *b, uint64_t regs[16], uint32_t xmm3_f32_bits, uint64_t ip);
 
 #ifdef __cplusplus

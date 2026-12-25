@@ -206,11 +206,12 @@ typedef struct PSD3D11Rect {
 
 typedef struct PSD3D11ViewDesc {
     uint32_t Format;
-    uint32_t ViewDimension;
-    uint32_t Param0; // MostDetailedMip / MipSlice / FirstElement
-    uint32_t Param1; // MipLevels / FirstArraySlice / NumElements
-    uint32_t Param2; // ArraySize / FirstWSlice
-    uint32_t Param3; // SRV array size or saved DSV flags
+    uint32_t ViewDimension; // Unified D3D11_SRV_DIMENSION numbering (1=BUF, 2=1D, 3=1DARRAY, 4=2D, 5=2DARRAY, 8=3D, 9=CUBE, 10=CUBEARRAY, 11=BUFEX)
+    uint32_t FirstMip;      // MostDetailedMip / MipSlice / FirstElement
+    uint32_t MipCount;      // MipLevels (SRV, 0 or UINT_MAX = all) / NumElements (BUF); 1 for RTV/DSV
+    uint32_t FirstSlice;    // FirstArraySlice / FirstWSlice / First2DArrayFace
+    uint32_t SliceCount;    // ArraySize / WSize / NumCubes (0 or UINT_MAX = all)
+    uint32_t Flags;         // DSV read-only flags / BufferEx flags
 } PSD3D11ViewDesc;
 
 typedef struct PSD3D11InputElement {
@@ -329,7 +330,6 @@ typedef enum PSObjKind {
     PS_OBJ_DEVICE        = 5,
     PS_OBJ_DXGI_DEVICE   = 6,
     PS_OBJ_CONTEXT       = 7,
-    PS_OBJ_COMMAND_LIST  = 8,
     PS_OBJ_BUFFER        = 9,
     PS_OBJ_TEX1D         = 10,
     PS_OBJ_TEX2D         = 11,
@@ -466,20 +466,13 @@ typedef struct PSD3D11Object {
             uint32_t ready;
             uint64_t value;
         } query;
-        struct {
-            uint32_t is_deferred;
-        } ctx;
     } u;
     uint8_t mapped;
-    uint8_t is_backbuffer;
 } PSD3D11Object;
 
 typedef struct PSD3D11SwapChainState {
     PSDxgiSwapChainDesc desc;
     PSHandleId          backbuffers[PS_D3D11_MAX_BACKBUF];
-    uint32_t            current_bb;
-    uint32_t            fullscreen;
-    uint32_t            presents;
 } PSD3D11SwapChainState;
 
 typedef struct PSD3D11Stats {
@@ -497,8 +490,6 @@ typedef struct PSD3D11Stats {
     uint32_t buffers_created;
     uint32_t tex1d_created;
     uint32_t tex2d_created;
-    uint32_t tex3d_created;
-    uint32_t views_created;
     uint32_t shaders_created;
     uint32_t draws;
     uint32_t clears;
@@ -521,6 +512,21 @@ static inline uint64_t PSD3D11DispatchTicks(void) {
 #else
     extern uint64_t mach_continuous_time(void);
     return mach_continuous_time();
+#endif
+}
+
+static inline double PSD3D11DispatchTickSeconds(void) {
+#if defined(__aarch64__)
+    uint64_t freq = 0;
+    __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(freq));
+    return freq ? (1.0 / (double)freq) : (1.0 / 24000000.0);
+#else
+    typedef struct { uint32_t numer, denom; } PSD3D11MachTimebase;
+    extern int mach_timebase_info(PSD3D11MachTimebase *info);
+    PSD3D11MachTimebase tb = {1, 1};
+    if (mach_timebase_info(&tb) == 0 && tb.denom)
+        return ((double)tb.numer / (double)tb.denom) * 1e-9;
+    return (125.0 / 3.0) * 1e-9;
 #endif
 }
 #endif

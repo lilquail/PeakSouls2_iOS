@@ -10,8 +10,6 @@ void PSAudioOutStart(void);
 void PSAudioOutSetPaused(int paused);
 void PSAudioOutStop(void);
 void PSAudioOutStopOutputOnly(void);
-uint64_t PSAudioOutMixedFrames(void);
-uint32_t PSAudioOutActiveVoices(void);
 
 #ifdef __cplusplus
 }

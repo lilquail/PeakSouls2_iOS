@@ -13,10 +13,6 @@ static PSBytes view(NSData *d) {
     return d.length>1048576 ? (PSBytes){0} : (PSBytes){d.bytes,(unsigned)d.length};
 }
 static NSData *copyBytes(PSBytes b) { return [NSData dataWithBytes:b.p length:b.n]; }
-static void clearBytes(void *p,unsigned n) {
-    volatile uint8_t *bytes=p;
-    while (n--) *bytes++=0;
-}
 
 static BOOL interrupted(NSError *error) {
     if ([error.domain isEqualToString:NSURLErrorDomain])
@@ -45,25 +41,14 @@ static NSData *encrypt(PSRSAKey *key,NSString *password) {
 }
 
 static NSDictionary *keychainQuery(id extraKey, id extraVal, id extraKey2, id extraVal2) {
-    if (extraKey2) {
-        return @{(__bridge id)kSecClass:(__bridge id)kSecClassGenericPassword,
-                 (__bridge id)kSecAttrService:@"dev.peaksouls.deviceprobe.steam.login.v1",
-                 (__bridge id)kSecAttrAccount:@"client",
-                 (__bridge id)kSecAttrSynchronizable:(__bridge id)kCFBooleanFalse,
-                 extraKey:extraVal,
-                 extraKey2:extraVal2};
-    }
-    if (extraKey) {
-        return @{(__bridge id)kSecClass:(__bridge id)kSecClassGenericPassword,
-                 (__bridge id)kSecAttrService:@"dev.peaksouls.deviceprobe.steam.login.v1",
-                 (__bridge id)kSecAttrAccount:@"client",
-                 (__bridge id)kSecAttrSynchronizable:(__bridge id)kCFBooleanFalse,
-                 extraKey:extraVal};
-    }
-    return @{(__bridge id)kSecClass:(__bridge id)kSecClassGenericPassword,
-             (__bridge id)kSecAttrService:@"dev.peaksouls.deviceprobe.steam.login.v1",
-             (__bridge id)kSecAttrAccount:@"client",
-             (__bridge id)kSecAttrSynchronizable:(__bridge id)kCFBooleanFalse};
+    id keys[6] = {(__bridge id)kSecClass, (__bridge id)kSecAttrService,
+                  (__bridge id)kSecAttrAccount, (__bridge id)kSecAttrSynchronizable, 0, 0};
+    id vals[6] = {(__bridge id)kSecClassGenericPassword, @"dev.peaksouls.deviceprobe.steam.login.v1",
+                  @"client", (__bridge id)kCFBooleanFalse, 0, 0};
+    NSUInteger n = 4;
+    if (extraKey)  { keys[n] = extraKey;  vals[n] = extraVal;  ++n; }
+    if (extraKey2) { keys[n] = extraKey2; vals[n] = extraVal2; ++n; }
+    return [NSDictionary dictionaryWithObjects:vals forKeys:keys count:n];
 }
 static NSDictionary *item(void) { return keychainQuery(nil, nil, nil, nil); }
 static int saveSignIn(PSBytes name,PSBytes renewal) {
@@ -80,7 +65,7 @@ static int saveSignIn(PSBytes name,PSBytes renewal) {
         (__bridge id)kSecAttrAccessible,(__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
         (__bridge id)kSecValueData,record);
     int status=SecItemAdd((__bridge CFDictionaryRef)attributes,0);
-    clearBytes(p,n);
+    PSClearPrivate(p,n);
     return status==0;
 }
 
@@ -196,7 +181,7 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     depotCompletion=nil;
     depotJob=depotDeadline=0;
     if (completion) completion(success ? &depot : 0);
-    clearBytes(&depot,sizeof depot);
+    PSClearPrivate(&depot,sizeof depot);
 }
 - (void)cancelDepot { [self finishDepot:0]; }
 - (void)sendDepot:(unsigned)action server:(NSString *)server {
@@ -280,20 +265,10 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
 }
 - (void)clearCachedTicket {
     ticketExpiry=0;
-    clearBytes(&cached,sizeof cached);
+    PSClearPrivate(&cached,sizeof cached);
 }
 - (unsigned)library {
     return cm.library;
-}
-- (NSString *)ownershipSummary {
-    if (self.hasTicket) return @"iPhone Steam received the Scholar ownership ticket.";
-    switch (cm.ticketState) {
-    case PS_TICKET_RECEIVED: return @"iPhone Steam received the Scholar ownership ticket.";
-    case PS_TICKET_PENDING: return @"iPhone Steam is waiting for the ownership ticket.";
-    case PS_TICKET_FAILED: return [NSString stringWithFormat:@"No matching ownership ticket on iPhone (result %u).",cm.ticketResult];
-    case PS_TICKET_TIMEOUT: return @"The iPhone ownership request timed out.";
-    default: return @"No iPhone ownership ticket result for this session.";
-    }
 }
 - (NSString *)connectionLabel {
     if (closing) return @"Disconnecting";
@@ -311,7 +286,7 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     session=nil;
     socket=nil;
     address=nil;
-    clearBytes(&cm,sizeof cm);
+    PSClearPrivate(&cm,sizeof cm);
     usingSaved=clientStarted=closing=saveFailed=0;
     nextBeat=liveUntil=queryDeadline=0;
     account=nil;
@@ -321,7 +296,7 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     phase=0;
     remember=0;
     PSGuardClear(&guard);
-    clearBytes(&key,sizeof key);
+    PSClearPrivate(&key,sizeof key);
 }
 - (void)cancel {
     autoConnectPending=0;
@@ -615,7 +590,7 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     PSFrame packet;
     int ok=PSAuthFrame(&packet,op,job,view(account),view(secret),key.timestamp,&guard,nowMS(),remember);
     NSData *data=ok ? [NSData dataWithBytes:packet.data length:packet.n] : nil;
-    clearBytes(&packet,sizeof packet);
+    PSClearPrivate(&packet,sizeof packet);
     if (!data) { [self fail:@"Could not prepare the request."]; return; }
     timeout=nowMS()+20000;
     ignored=0;
@@ -700,9 +675,9 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     int ok=PSCMLogon(&packet,name,grant,instance|1u,remember);
     NSMutableData *data=ok ? [NSMutableData dataWithLength:packet.n] : nil;
     if (data.mutableBytes) __builtin_memcpy(data.mutableBytes,packet.data,packet.n);
-    clearBytes(&packet,sizeof packet);
+    PSClearPrivate(&packet,sizeof packet);
     account=nil;
-    clearBytes(&key,sizeof key);
+    PSClearPrivate(&key,sizeof key);
     if (!data.mutableBytes) { [self finish:@"Could not prepare Steam logon."]; return; }
     clientStarted=1;
     waiting=0;
@@ -713,7 +688,7 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     NSURLSessionWebSocketTask *task=socket;
     NSURLSessionWebSocketMessage *msg=[[NSURLSessionWebSocketMessage alloc] initWithData:data];
     [task sendMessage:msg completionHandler:^(NSError *error) {
-        clearBytes(data.mutableBytes,(unsigned)data.length);
+        PSClearPrivate(data.mutableBytes,(unsigned)data.length);
         if (self->socket!=task || self->closing) return;
         if (error) { [self clientError:error]; return; }
         [self receiveClient];
@@ -737,14 +712,15 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     }
     [self startClient:name grant:grant];
 }
+- (BOOL)tryAutoReconnect:(double)delay {
+    if (!hasSaved || userDisconnected || reconnectAttempts>=5) return 0;
+    [self dropTransport];
+    [self scheduleAutoReconnect:delay];
+    return 1;
+}
 - (void)clientError:(NSError *)error {
-    if (hasSaved && !userDisconnected && reconnectAttempts<5) {
-        [self dropTransport];
-        // Rotate past flaky CM servers with gentle exponential backoff.
-        double delay=reconnectAttempts ? 1.5*(double)(1u<<(reconnectAttempts-1)) : 0.25;
-        [self scheduleAutoReconnect:delay];
-        return;
-    }
+    double delay=reconnectAttempts ? 1.5*(double)(1u<<(reconnectAttempts-1)) : 0.25;
+    if ([self tryAutoReconnect:delay]) return;
     [self finish:[NSString stringWithFormat:@"Steam disconnected (network %ld). %@",(long)error.code,
         hasSaved ? @"Tap Connect to resume." : @"Sign in to reconnect."]];
 }
@@ -792,23 +768,13 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     if (depotJob && now>=depotDeadline) [self cancelDepot];
     if (!foreground) return;
     if (!cm.session) {
-        if (now>=timeout) {
-            if (hasSaved && !userDisconnected && reconnectAttempts<5) {
-                [self dropTransport];
-                [self scheduleAutoReconnect:2.0];
-            } else {
-                [self finish:@"Steam logon timed out. Tap Connect to retry."];
-            }
-        }
+        if (now>=timeout && ![self tryAutoReconnect:2.0])
+            [self finish:@"Steam logon timed out. Tap Connect to retry."];
         return;
     }
     if (now>=liveUntil) {
-        if (hasSaved && !userDisconnected && reconnectAttempts<5) {
-            [self dropTransport];
-            [self scheduleAutoReconnect:1.5];
-        } else {
+        if (![self tryAutoReconnect:1.5])
             [self finish:@"Steam connection expired. Reconnect when ready."];
-        }
         return;
     }
     if (now>=queryDeadline && PSCMExpireQuery(&cm)) {
@@ -848,13 +814,8 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
         if (ended) {
             // Transient CM rotation (TryAnotherCM=48, ServiceUnavailable=20, Timeout=16) auto-retries;
             // credential rejection clears cached ticket and prompts the user.
-            BOOL transient=(reason==16 || reason==20 || reason==48 || reason==35) &&
-                           self->hasSaved && !self->userDisconnected && self->reconnectAttempts<5;
-            if (transient) {
-                [self dropTransport];
-                [self scheduleAutoReconnect:2.0];
+            if ((reason==16 || reason==20 || reason==48 || reason==35) && [self tryAutoReconnect:2.0])
                 return;
-            }
             [self finish:[NSString stringWithFormat:@"Steam %@ (result %u). %@",
                 self->cm.session ? @"ended the session" : @"declined client logon",reason,
                 self->usingSaved ? @"If the saved sign-in expired, remove it and sign in again." : @"Tap Connect to retry."]];

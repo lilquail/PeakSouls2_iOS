@@ -61,7 +61,7 @@ def inspect(game, translator):
     definitions = (GFX / "dxbc_msl.c").read_text(encoding="utf-8")
     names = {int(i): n for n, i in re.findall(r"OP_(\w+)\s*=\s*(\d+)", definitions)}
     runtime = (GFX / "d3d11_runtime.h").read_text(encoding="utf-8")
-    m_cap = re.search(r"PS_D3D11_MSL_SCRATCH_BYTES\s+(\d+)", runtime) or re.search(r"msl_scratch\[(\d+)\]", runtime)
+    m_cap = re.search(r"PS_D3D11_MSL_SCRATCH_BYTES\s+(\d+)", runtime)
     capacity = int(m_cap.group(1))
     output = ctypes.create_string_buffer(capacity)
     error = ctypes.create_string_buffer(256)

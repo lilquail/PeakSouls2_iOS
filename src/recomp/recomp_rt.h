@@ -9,6 +9,7 @@
 #include "cpu.h"
 #include "tables.h"
 #include "recomp_perf.h"
+#include "../drm/steam_session.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -53,15 +54,8 @@ static inline PSRecompThreadState *PSRecompThread(const CPU *c) {
     return (PSRecompThreadState *)c->thread;
 }
 
-typedef struct PSRecompSteamInfo {
-    uint64_t steam_id;
-    uint32_t app_id;
-    uint32_t ticket_len;
-    uint8_t  ticket[1024];
-} PSRecompSteamInfo;
-
 // Initialize fast dispatch table, host function registry, and Win32 subsystem.
-void PSRecompInit(const char *game_dir, const PSRecompSteamInfo *steam);
+void PSRecompInit(const char *game_dir, const PSNativeSteamSession *steam);
 
 // Map DarkSoulsII.exe at its preferred base (0x140000000), load sections, and
 // patch all .idata + .rdata IAT slots with synthetic host function pointers.
@@ -88,7 +82,7 @@ extern int (*PSRecompUnknownCall)(CPU *c, uint64_t target);
 const char *PSRecompGameDir(void);
 int PSRecompSetSaveRoot(const char *root);
 int PSRecompSetStorageRoots(const char *saves,const char *work);
-const PSRecompSteamInfo *PSRecompSteam(void);
+const PSNativeSteamSession *PSRecompSteam(void);
 
 // Logging helper (prints to stderr).
 void PSRecompLog(const char *fmt, ...);

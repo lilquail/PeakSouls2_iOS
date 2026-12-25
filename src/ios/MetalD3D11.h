@@ -10,9 +10,6 @@
 @interface PSMetalD3D11 : NSObject
 - (instancetype)initWithDevice:(id<MTLDevice>)device width:(uint32_t)width height:(uint32_t)height;
 - (PSD3D11Runtime *)runtime;
-- (id<MTLTexture>)textureForHandle:(PSHandleId)handle;
-- (id<MTLBuffer>)bufferForHandle:(PSHandleId)handle;
-- (id<MTLTexture>)lastPresentedTexture;
 - (BOOL)supportsBC;
 - (uint32_t)cachedPipelineCount;
 - (BOOL)attachOutput:(id<PSDrawableSource>)output;

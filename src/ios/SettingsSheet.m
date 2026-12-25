@@ -1,5 +1,4 @@
 #import "SettingsSheet.h"
-#import "LoginPlatform.h"
 #import "UITheme.h"
 #import "DS2UI.h"
 
@@ -226,6 +225,8 @@
 - (void)scaleChanged:(PSDS2SegmentedControl *)seg {
     [[NSUserDefaults standardUserDefaults] setInteger:seg.selectedSegmentIndex forKey:@"PSPrefRenderScale"];
     [self refreshRenderSize];
+    id<PSSettingsSheetDelegate> d = delegate;
+    if (d) [d settingsDidChangePreferences];
 }
 
 - (void)autoHideChanged:(PSDS2Switch *)sw {

@@ -28,9 +28,6 @@ FW = config.FW
 GEN_DIR = config.GEN_DIR
 DEFAULT_EXE = config.DEFAULT_GAME_DIR / "DarkSoulsII.exe"
 
-RDATA_IAT_SHIFT = scholar_target.RDATA_IAT_SHIFT
-GAME_IAT_LAST = scholar_target.GAME_IAT_LAST
-
 MISSING_RE = re.compile(r"missing_func\(c, (0x14[01][0-9a-f]{6})ull")
 LEA_TARGET_RE = re.compile(
     r"(?:(?:R_\w+|C\.\w+) = \(uint64_t\)\((?:\(uint64_t\))?|wrs64\([^,]+,\s*(?:\(uint64_t\))?\(?)(0x14[01][0-9a-f]{6})ull"
@@ -257,7 +254,6 @@ def section_tail_blocks(pe, md, targets: set[int]) -> dict[int, int]:
 
 
 RET_STMT_RE = re.compile(r"R_rsp \+= 8; \{ ([^}]+)return; \}")
-OLD_ARXAN_RET_RE = re.compile(r"\{ uint64_t _at = rds64\(R_rsp\); R_rsp \+= 8; ([^}]+)rt_arxan_ret\(c, _at\); return; \}")
 TAIL_DIRECT_RE = re.compile(r"\{ ([^{}]*?)(F_[0-9a-f]+)\(c\); [^{}]*\} \{ [^{}]*return; \}")
 TAIL_IND_RE = re.compile(r"\{ ([^{}]*?)call_ind\(c, t\); [^{}]*\} \{ [^{}]*return; \}")
 TAIL_MISSING_RE = re.compile(r"\{ ([^{}]*?)(missing_func\(c, [^{};]+\)); [^{}]*\} \{ [^{}]*return; \}")
@@ -295,7 +291,6 @@ def rewrite_arxan_push_ret(fn_body: str) -> str:
             + "C.ret_target = _at; __attribute__((musttail)) return rt_arxan_ret_tail(c); }"
         )
 
-    fn_body = OLD_ARXAN_RET_RE.sub(repl, fn_body)
     if "rt_arxan_ret_tail(" in fn_body:
         return fn_body
     return RET_STMT_RE.sub(repl, fn_body)
@@ -311,15 +306,7 @@ def patch_push_ret_in_file(path: Path) -> bool:
             parts[i] = new_p
             changed = True
     if changed:
-        out = "".join(parts)
-        decls = ""
-        if "rt_arxan_ret_tail(" in out and "void rt_arxan_ret_tail(CPU *c);" not in out:
-            decls += "void rt_arxan_ret_tail(CPU *c);\n"
-        if "call_ind_tail(" in out and "void call_ind_tail(CPU *c);" not in out:
-            decls += "void call_ind_tail(CPU *c);\n"
-        if decls:
-            out = out.replace('#include "funcs.h"\n', '#include "funcs.h"\n' + decls, 1)
-        path.write_text(out, encoding="utf-8", newline="\n")
+        path.write_text("".join(parts), encoding="utf-8", newline="\n")
     return changed
 
 
@@ -386,15 +373,7 @@ def fix_truncated_in_files(tr, FuncGen, code_files: list[Path]) -> tuple[int, in
                 changed = True
                 fixed_fns += 1
         if changed:
-            out = "".join(parts)
-            decls = ""
-            if "rt_arxan_ret_tail(" in out and "void rt_arxan_ret_tail(CPU *c);" not in out:
-                decls += "void rt_arxan_ret_tail(CPU *c);\n"
-            if "call_ind_tail(" in out and "void call_ind_tail(CPU *c);" not in out:
-                decls += "void call_ind_tail(CPU *c);\n"
-            if decls:
-                out = out.replace('#include "funcs.h"\n', '#include "funcs.h"\n' + decls, 1)
-            p.write_text(out, encoding="utf-8", newline="\n")
+            p.write_text("".join(parts), encoding="utf-8", newline="\n")
             fixed_files += 1
     return fixed_fns, fixed_files
 

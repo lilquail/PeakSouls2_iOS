@@ -33,9 +33,13 @@ typedef enum {
 
 // Draw any custom DS2 vector glyph centered inside rect.
 void PSDrawDS2Glyph(CGContextRef ctx, PSDS2IconKind kind, CGRect rect, unsigned rgb, double alpha);
+// Draw the atmospheric Dark Souls II mist & ash backdrop.
+void PSDrawDS2Vista(CGContextRef ctx, double width, double height);
 // Draw a tapered silver/iron/gold horizontal hairline rule.
 void PSDrawDS2TaperedRule(CGContextRef ctx, double x, double y, double width,
                           unsigned rgb, double alpha, BOOL diamond);
+// Create a shadowed DS2-styled label attached to parent.
+UILabel *PSDS2MakeLabel(UIView *parent, UIFont *font, unsigned rgb);
 // Style modal UINavigationController bars in DS2 obsidian, steel-blue tint, hammered iron, and serif.
 void PSStyleDS2NavigationBar(UINavigationController *nav);
 

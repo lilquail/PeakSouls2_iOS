@@ -55,7 +55,8 @@ class RecompServices(unittest.TestCase):
             exe = Path(folder) / "services.exe"
             subprocess.run([CLANG, "-std=gnu11", "-O1", "-fuse-ld=lld",
                             "-Wl,/opt:ref", "-D_CRT_SECURE_NO_WARNINGS",
-                            "-Ithird_party/recomp-framework/win64/runtime", "-Isrc/graphics", "-Isrc/audio",
+                            "-Ithird_party/recomp-framework/win64/runtime", "-Isrc/recomp",
+                            "-Isrc/graphics", "-Isrc/audio",
                             "tests/recomp_services.c", "src/recomp/recomp_core.c",
                             *(str(s) for s in config.AUDIO_SRCS),
                             *(str(s) for s in config.GFX_SRCS),

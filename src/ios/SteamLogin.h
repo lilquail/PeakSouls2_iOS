@@ -1,6 +1,6 @@
 #pragma once
 #import "Platform.h"
-#include "entry.h"
+#include "steam_session.h"
 #include "steam_guard.h"
 #include "steam_auth.h"
 
@@ -29,6 +29,5 @@
 - (BOOL)fillNativeSession:(PSNativeSteamSession *)out;
 - (unsigned)library;
 - (void)checkOwnership;
-- (NSString *)ownershipSummary;
 - (NSString *)connectionLabel;
 @end

@@ -213,10 +213,13 @@ static DWORD WINAPI win_audio_thread(LPVOID arg) {
     return 0;
 }
 
+static volatile LONG g_sampler_stop = 0;
+
 static DWORD WINAPI sampler_thread(LPVOID arg) {
     (void)arg;
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 6 && !InterlockedCompareExchange(&g_sampler_stop, 0, 0); i++) {
         Sleep(1000);
+        if (InterlockedCompareExchange(&g_sampler_stop, 0, 0)) break;
         if (g_main_cpu) {
             uint64_t rsp = g_main_cpu->rsp;
             PSRecompLog("[sample %ds] main fn=0x%llx rsp=0x%llx [rsp]=0x%llx +8=0x%llx +10=0x%llx +18=0x%llx +20=0x%llx\n",
@@ -295,9 +298,9 @@ int main(int argc, char **argv) {
     char exe_path[1024];
     snprintf(exe_path, sizeof exe_path, "%s\\DarkSoulsII.exe", game_dir);
 
-    PSRecompSteamInfo steam = {0};
-    steam.app_id = 335300;
-    steam.steam_id = 76561198000000001ULL;
+    PSNativeSteamSession steam = {0};
+    steam.appId = PS_SCHOLAR_APP_ID;
+    steam.steamId = 76561198000000001ULL;
 
     // Keep test saves out of the installation and the user's desktop profile.
     if (!PSRecompSetSaveRoot(save_dir)) {
@@ -314,12 +317,16 @@ int main(int argc, char **argv) {
     if (!c) return 1;
     g_main_cpu = c;
 #ifdef _WIN32
+    HANDLE sampler_handle = NULL;
     if (audio_mode) {
         InterlockedExchange(&g_win_audio_run, 1);
         g_win_audio_thread = CreateThread(NULL, 0, win_audio_thread, NULL, 0, NULL);
         PSRecompLog("[audio] Windows live waveOut output enabled (48 kHz stereo)\n");
     }
-    if (sample_mode) CreateThread(NULL, 0, sampler_thread, NULL, 0, NULL);
+    if (sample_mode) {
+        InterlockedExchange(&g_sampler_stop, 0);
+        sampler_handle = CreateThread(NULL, 0, sampler_thread, NULL, 0, NULL);
+    }
 #else
     (void)sample_mode; (void)audio_mode;
 #endif
@@ -328,12 +335,18 @@ int main(int argc, char **argv) {
     uint64_t ret = PSRecompGuestCall(c, gentry, 0, NULL);
     PSRecompLog("[boot] mainCRTStartup returned %llu\n", (unsigned long long)ret);
 #ifdef _WIN32
+    if (sampler_handle) {
+        InterlockedExchange(&g_sampler_stop, 1);
+        WaitForSingleObject(sampler_handle, 1500);
+        CloseHandle(sampler_handle);
+    }
     if (g_win_audio_thread) {
         InterlockedExchange(&g_win_audio_run, 0);
         WaitForSingleObject(g_win_audio_thread, 1000);
         CloseHandle(g_win_audio_thread);
     }
 #endif
+    g_main_cpu = NULL;
     PSRecompDestroyCPU(c);
     return 0;
 }

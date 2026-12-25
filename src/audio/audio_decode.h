@@ -18,7 +18,6 @@ void ps_dec_close(PsAudioDecoder *dec);
 
 uint32_t ps_dec_sample_rate(const PsAudioDecoder *dec);
 uint32_t ps_dec_channels(const PsAudioDecoder *dec);
-uint32_t ps_dec_total_frames(const PsAudioDecoder *dec);
 int ps_dec_has_loop(const PsAudioDecoder *dec, uint32_t *loop_start, uint32_t *loop_end);
 
 // Decode up to max_frames interleaved float32 frames (channels samples per frame).

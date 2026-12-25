@@ -1,4 +1,5 @@
 #pragma once
+#include <stdint.h>
 #if __has_include(<time.h>)
 #include <time.h>
 #else
@@ -15,6 +16,8 @@ enum { CLOCK_REALTIME=0 };
 #import <MetalKit/MetalKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <fcntl.h>
+#include <unistd.h>
 #else
 typedef unsigned long NSUInteger;
 typedef long NSInteger;
@@ -24,22 +27,36 @@ typedef struct { double x, y; } CGPoint;
 typedef struct { double width, height; } CGSize;
 typedef struct { CGPoint origin; CGSize size; } CGRect;
 typedef struct { double top, left, bottom, right; } UIEdgeInsets;
+typedef struct { NSUInteger location, length; } NSRange;
+typedef struct { float minimum, maximum, preferred; } CAFrameRateRange;
+
+extern int open(const char *, int, ...), close(int);
+extern long read(int, void *, unsigned long), write(int, const void *, unsigned long);
+extern long pread(int, void *, unsigned long, long long), pwrite(int, const void *, unsigned long, long long);
+extern long long lseek(int, long long, int);
+extern void arc4random_buf(void *, unsigned long);
+extern char *strstr(const char *, const char *);
+enum { O_RDONLY=0, O_WRONLY=1, O_NONBLOCK=4, O_APPEND=0x0008, O_NOFOLLOW=0x0100, O_CREAT=0x0200, SEEK_SET=0, SEEK_END=2 };
 
 #define nil ((id)0)
 @class NSString, UIApplication, UIScene, UISceneSession, UISceneConnectionOptions, UIWindowScene;
 @protocol UIApplicationDelegate @end
 @protocol UIWindowSceneDelegate @end
-// Match Apple's root object layout. Clang can bake offsets directly into
-// accessors of direct NSObject subclasses such as PSRenderTest.
+// Match Apple's root object layout so direct NSObject subclasses get valid ivar offsets.
 __attribute__((objc_root_class))
 @interface NSObject {
     @private Class isa;
 }
 + (instancetype)alloc;
 + (instancetype)new;
++ (Class)class;
+- (instancetype)init;
+- (BOOL)isEqual:(id)obj;
+- (BOOL)isKindOfClass:(Class)cls;
 + (BOOL)respondsToSelector:(SEL)sel;
 - (BOOL)respondsToSelector:(SEL)sel;
 - (instancetype)copy;
++ (void)cancelPreviousPerformRequestsWithTarget:(id)obj;
 + (void)cancelPreviousPerformRequestsWithTarget:(id)target selector:(SEL)action object:(id)obj;
 - (void)performSelector:(SEL)action withObject:(id)obj afterDelay:(double)seconds;
 - (void)performSelectorInBackground:(SEL)action withObject:(id)obj;
@@ -51,12 +68,22 @@ extern Class NSClassFromString(NSString *aClassName);
 - (void)addObserver:(id)observer selector:(SEL)aSelector name:(NSString *)aName object:(id)anObject;
 - (void)removeObserver:(id)observer;
 @end
+@class NSData, NSError;
 @interface NSString : NSObject
 + (instancetype)stringWithString:(NSString *)source;
 + (instancetype)stringWithUTF8String:(const char *)bytes;
+- (instancetype)initWithData:(NSData *)data encoding:(NSUInteger)encoding;
+- (instancetype)initWithBytes:(const void *)bytes length:(NSUInteger)len encoding:(NSUInteger)encoding;
 @property(readonly) NSUInteger length;
 @property(readonly) const char *UTF8String;
 @property(readonly) const char *fileSystemRepresentation;
+@property(readonly) NSString *uppercaseString;
+- (BOOL)getCString:(char *)buffer maxLength:(NSUInteger)size encoding:(NSUInteger)encoding;
+- (NSUInteger)lengthOfBytesUsingEncoding:(NSUInteger)encoding;
+- (BOOL)hasSuffix:(NSString *)suffix;
+- (NSData *)dataUsingEncoding:(NSUInteger)encoding;
+- (BOOL)isEqualToString:(NSString *)s;
+- (NSInteger)caseInsensitiveCompare:(NSString *)s;
 - (NSString *)substringToIndex:(NSUInteger)index;
 - (NSString *)stringByReplacingOccurrencesOfString:(NSString *)target withString:(NSString *)replacement;
 + (instancetype)stringWithFormat:(NSString *)format, ... __attribute__((format(__NSString__,1,2)));
@@ -65,14 +92,61 @@ extern Class NSClassFromString(NSString *aClassName);
 + (instancetype)stringWithCapacity:(NSUInteger)n;
 - (void)appendFormat:(NSString *)format, ... __attribute__((format(__NSString__,1,2)));
 @end
-@interface NSBundle : NSObject
-+ (instancetype)mainBundle;
-- (NSString *)pathForResource:(NSString *)name ofType:(NSString *)type inDirectory:(NSString *)subpath;
-@end
 @interface NSError : NSObject
+@property(readonly) NSInteger code;
+@property(readonly) NSString *domain;
 @property(readonly) NSString *localizedDescription;
 @end
-@interface NSData : NSObject @end
+@class NSURL;
+@interface NSData : NSObject
+@property(readonly) NSUInteger length;
+@property(readonly) const void *bytes;
++ (instancetype)dataWithBytes:(const void *)p length:(NSUInteger)n;
+- (NSData *)base64EncodedDataWithOptions:(NSUInteger)options;
+- (instancetype)initWithBase64EncodedData:(NSData *)data options:(NSUInteger)options;
+- (BOOL)writeToURL:(NSURL *)url options:(NSUInteger)options error:(NSError **)error;
+@end
+@interface NSProcessInfo : NSObject
++ (instancetype)processInfo;
+@property(readonly) NSInteger thermalState;
+@end
+enum { NSOperationQueuePriorityVeryHigh = 8 };
+@interface NSOperation : NSObject
+@property NSInteger queuePriority;
+- (BOOL)isFinished;
+- (BOOL)isCancelled;
+- (void)waitUntilFinished;
+- (void)main;
+@end
+@interface NSOperationQueue : NSObject
++ (instancetype)mainQueue;
+@property NSInteger maxConcurrentOperationCount;
+@property NSInteger qualityOfService;
+@property(getter=isSuspended) BOOL suspended;
+- (void)addOperation:(NSOperation *)op;
+- (void)addOperationWithBlock:(void (^)(void))block;
+- (void)cancelAllOperations;
+- (void)waitUntilAllOperationsAreFinished;
+@end
+@interface NSThread : NSObject
+- (instancetype)initWithTarget:(id)target selector:(SEL)action object:(id)object;
+@property NSUInteger stackSize;
+@property NSInteger qualityOfService;
+- (void)start;
+@end
+@interface NSRunLoop : NSObject
++ (NSRunLoop *)mainRunLoop;
+@end
+extern NSString *const NSRunLoopCommonModes;
+@interface CADisplayLink : NSObject
++ (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)sel;
+@property CAFrameRateRange preferredFrameRateRange;
+@property(getter=isPaused) BOOL paused;
+- (void)addToRunLoop:(NSRunLoop *)runloop forMode:(NSString *)mode;
+- (void)invalidate;
+@end
+extern NSString *const UIApplicationUserDidTakeScreenshotNotification;
+extern NSString *const UIApplicationDidReceiveMemoryWarningNotification;
 @interface NSNumber : NSObject
 + (instancetype)numberWithDouble:(double)value;
 + (instancetype)numberWithBool:(BOOL)value;
@@ -173,7 +247,6 @@ enum { NSDocumentDirectory=9, NSApplicationSupportDirectory=14, NSUserDomainMask
 + (instancetype)generalPasteboard;
 @property(copy) NSString *string;
 @end
-extern void UIRectFill(CGRect rect);
 typedef struct CGContext *CGContextRef;
 extern CGContextRef UIGraphicsGetCurrentContext(void);
 extern void CGContextSaveGState(CGContextRef);
@@ -197,7 +270,6 @@ extern void CGContextFillEllipseInRect(CGContextRef,CGRect);
 extern void CGContextClipToRect(CGContextRef,CGRect);
 extern void CGContextMoveToPoint(CGContextRef,CGFloat,CGFloat);
 extern void CGContextAddLineToPoint(CGContextRef,CGFloat,CGFloat);
-extern void CGContextAddCurveToPoint(CGContextRef,CGFloat,CGFloat,CGFloat,CGFloat,CGFloat,CGFloat);
 extern void CGContextAddQuadCurveToPoint(CGContextRef,CGFloat,CGFloat,CGFloat,CGFloat);
 extern void CGContextAddArc(CGContextRef,CGFloat,CGFloat,CGFloat,CGFloat,CGFloat,int);
 extern void CGContextClosePath(CGContextRef);
@@ -206,14 +278,8 @@ extern void CGContextStrokePath(CGContextRef);
 extern void CGContextScaleCTM(CGContextRef,CGFloat,CGFloat);
 extern void CGContextSetShouldAntialias(CGContextRef,_Bool);
 @interface UIColor : NSObject
-- (void)setFill;
 + (instancetype)colorWithRed:(CGFloat)r green:(CGFloat)g blue:(CGFloat)b alpha:(CGFloat)a;
 + (instancetype)clearColor;
-+ (instancetype)labelColor;
-+ (instancetype)secondaryLabelColor;
-+ (instancetype)separatorColor;
-+ (instancetype)systemBackgroundColor;
-+ (instancetype)secondarySystemGroupedBackgroundColor;
 - (UIColor *)colorWithAlphaComponent:(CGFloat)alpha;
 @end
 @interface UIFont : NSObject
@@ -226,7 +292,6 @@ extern void CGContextSetShouldAntialias(CGContextRef,_Bool);
 @end
 @interface CALayer : NSObject
 @property CGFloat cornerRadius;
-@property CGFloat borderWidth;
 @end
 @class UIWindow, UIWindowScene;
 @interface UIScreen : NSObject
@@ -266,24 +331,11 @@ extern void CGContextSetShouldAntialias(CGContextRef,_Bool);
 - (void)drawRect:(CGRect)rect;
 - (UIView *)hitTest:(CGPoint)point withEvent:(id)event;
 @end
-@interface UIImageView : UIView
-- (instancetype)initWithImage:(UIImage *)image;
-@property(strong) UIImage *image;
-@end
 @interface UIActivityIndicatorView : UIView
 - (instancetype)initWithActivityIndicatorStyle:(NSInteger)style;
 @property(strong) UIColor *color;
 - (void)startAnimating;
 - (void)stopAnimating;
-@end
-@interface UIVisualEffect : NSObject @end
-@interface UIBlurEffect : UIVisualEffect
-+ (instancetype)effectWithStyle:(NSInteger)style;
-@end
-@interface UIVisualEffectView : UIView
-- (instancetype)initWithEffect:(UIVisualEffect *)effect;
-@property(readonly) UIView *contentView;
-@property(copy) UIVisualEffect *effect;
 @end
 @interface UIScrollView : UIView
 @property CGSize contentSize;
@@ -325,41 +377,17 @@ extern void CGContextSetShouldAntialias(CGContextRef,_Bool);
 @property(nonatomic, getter=isSelected) BOOL selected;
 @end
 @interface UIButtonConfiguration : NSObject
-+ (instancetype)plainButtonConfiguration;
-+ (instancetype)grayButtonConfiguration;
-+ (instancetype)tintedButtonConfiguration;
 + (instancetype)filledButtonConfiguration;
-+ (instancetype)glassButtonConfiguration;
-+ (instancetype)prominentGlassButtonConfiguration;
-+ (instancetype)clearGlassButtonConfiguration;
-+ (instancetype)prominentClearGlassButtonConfiguration;
 @property(copy) NSString *title;
-@property(copy) NSString *subtitle;
 @property(strong) UIImage *image;
 @property(strong) UIColor *baseForegroundColor;
 @property(strong) UIColor *baseBackgroundColor;
 @property NSInteger cornerStyle;
-@property NSInteger buttonSize;
 @property CGFloat imagePadding;
 @end
 @interface UIButton : UIControl
-+ (instancetype)buttonWithType:(NSInteger)type;
 + (instancetype)buttonWithConfiguration:(UIButtonConfiguration *)configuration primaryAction:(id)primaryAction;
 @property(copy) UIButtonConfiguration *configuration;
-@property(readonly) UILabel *titleLabel;
-- (void)setTitle:(NSString *)title forState:(NSUInteger)state;
-- (void)setTitleColor:(UIColor *)color forState:(NSUInteger)state;
-- (void)setImage:(UIImage *)image forState:(NSUInteger)state;
-@end
-@interface UISwitch : UIControl
-@property(nonatomic, getter=isOn) BOOL on;
-@property(strong) UIColor *onTintColor;
-@end
-@interface UISegmentedControl : UIControl
-- (instancetype)initWithItems:(NSArray *)items;
-- (void)setEnabled:(BOOL)enabled forSegmentAtIndex:(NSUInteger)index;
-@property NSInteger selectedSegmentIndex;
-@property(strong) UIColor *selectedSegmentTintColor;
 @end
 @interface UIImpactFeedbackGenerator : NSObject
 - (instancetype)initWithStyle:(NSInteger)style;
@@ -391,11 +419,13 @@ extern void CGContextSetShouldAntialias(CGContextRef,_Bool);
 @property(strong) UIView *view;
 @property(readonly) UINavigationItem *navigationItem;
 @property(readonly) UISheetPresentationController *sheetPresentationController;
+@property(readonly) UIViewController *presentedViewController;
 @property NSInteger modalPresentationStyle;
 - (void)viewDidLoad;
 - (void)viewDidLayoutSubviews;
 - (void)viewDidAppear:(BOOL)animated;
 - (void)presentViewController:(UIViewController *)controller animated:(BOOL)animated completion:(void (^)(void))completion;
+- (void)dismissViewControllerAnimated:(BOOL)animated completion:(void (^)(void))block;
 - (void)setNeedsUpdateOfSupportedInterfaceOrientations;
 - (void)setNeedsStatusBarAppearanceUpdate;
 - (void)setNeedsUpdateOfHomeIndicatorAutoHidden;
@@ -404,6 +434,20 @@ extern void CGContextSetShouldAntialias(CGContextRef,_Bool);
 - (BOOL)prefersStatusBarHidden;
 - (BOOL)prefersHomeIndicatorAutoHidden;
 - (NSUInteger)preferredScreenEdgesDeferringSystemGestures;
+@end
+@interface UITextField : UIView
+@property(copy) NSString *text, *placeholder;
+@property BOOL secureTextEntry;
+@property NSInteger autocapitalizationType, autocorrectionType, spellCheckingType;
+@end
+@interface UIAlertAction : NSObject
++ (instancetype)actionWithTitle:(NSString *)title style:(NSInteger)style handler:(void (^)(UIAlertAction *))block;
+@end
+@interface UIAlertController : UIViewController
++ (instancetype)alertControllerWithTitle:(NSString *)title message:(NSString *)message preferredStyle:(NSInteger)style;
+@property(readonly) NSArray *textFields;
+- (void)addAction:(UIAlertAction *)action;
+- (void)addTextFieldWithConfigurationHandler:(void (^)(UITextField *))block;
 @end
 @interface UINavigationBarAppearance : NSObject
 - (void)configureWithOpaqueBackground;
@@ -438,10 +482,8 @@ extern int UIApplicationMain(int, char **, NSString *, NSString *);
 enum {
     UIControlEventValueChanged = 1 << 12,
     UIControlEventTouchUpInside = 1 << 6,
-    UIButtonTypeSystem = 1,
     NSTextAlignmentCenter = 1,
     NSTextAlignmentRight = 2,
-    UIViewContentModeScaleAspectFit = 1,
     UIInterfaceOrientationMaskPortrait = 1 << 1,
     UIInterfaceOrientationMaskLandscapeRight = 1 << 3,
     UIInterfaceOrientationMaskLandscapeLeft = 1 << 4,
@@ -455,22 +497,127 @@ typedef struct { NSUInteger x,y,z; } MTLOrigin;
 typedef struct { NSUInteger width,height,depth; } MTLSize;
 typedef struct { MTLOrigin origin; MTLSize size; } MTLRegion;
 typedef struct { double red, green, blue, alpha; } MTLClearColor;
-enum { MTLPixelFormatRGBA8Unorm=70, MTLTextureUsageRenderTarget=4,
-       MTLStorageModeShared=0, MTLLoadActionDontCare=0, MTLLoadActionClear=2, MTLStoreActionStore=1,
-       MTLCommandBufferStatusCompleted=4, MTLPrimitiveTypeTriangle=3 };
+typedef struct { double originX, originY, width, height, znear, zfar; } MTLViewport;
+typedef struct { NSUInteger x, y, width, height; } MTLScissorRect;
+enum {
+    MTLPixelFormatA8Unorm                = 1,
+    MTLPixelFormatR8Unorm                = 10,
+    MTLPixelFormatR16Unorm               = 20,
+    MTLPixelFormatR16Float               = 25,
+    MTLPixelFormatR32Float               = 55,
+    MTLPixelFormatRG16Unorm              = 60,
+    MTLPixelFormatRG16Float              = 65,
+    MTLPixelFormatRGBA8Unorm             = 70,
+    MTLPixelFormatRGBA8Unorm_sRGB        = 71,
+    MTLPixelFormatBGRA8Unorm             = 80,
+    MTLPixelFormatBGRA8Unorm_sRGB        = 81,
+    MTLPixelFormatRGB10A2Unorm           = 90,
+    MTLPixelFormatRG11B10Float           = 92,
+    MTLPixelFormatRGBA16Unorm            = 110,
+    MTLPixelFormatRGBA16Float            = 115,
+    MTLPixelFormatRGBA32Float            = 125,
+    MTLPixelFormatBC1_RGBA               = 130,
+    MTLPixelFormatBC1_RGBA_sRGB          = 131,
+    MTLPixelFormatBC2_RGBA               = 132,
+    MTLPixelFormatBC2_RGBA_sRGB          = 133,
+    MTLPixelFormatBC3_RGBA               = 134,
+    MTLPixelFormatBC3_RGBA_sRGB          = 135,
+    MTLPixelFormatDepth16Unorm           = 250,
+    MTLPixelFormatDepth32Float           = 252,
+    MTLPixelFormatDepth32Float_Stencil8  = 260,
+
+    MTLTextureType1D                     = 0,
+    MTLTextureType1DArray                = 1,
+    MTLTextureType2D                     = 2,
+    MTLTextureType2DArray                = 3,
+    MTLTextureTypeCube                   = 5,
+    MTLTextureType3D                     = 7,
+
+    MTLTextureUsageShaderRead            = 1,
+    MTLTextureUsageRenderTarget          = 4,
+    MTLStorageModeShared                 = 0,
+    MTLStorageModePrivate                = 2,
+    MTLResourceStorageModeShared         = 0,
+    MTLLoadActionDontCare                = 0,
+    MTLLoadActionLoad                    = 1,
+    MTLLoadActionClear                   = 2,
+    MTLStoreActionDontCare               = 0,
+    MTLStoreActionStore                  = 1,
+    MTLCommandBufferStatusCompleted      = 4,
+    MTLCommandBufferStatusError          = 5,
+    MTLPrimitiveTypeTriangle             = 3,
+    MTLCompareFunctionLess               = 1,
+    MTLIndexTypeUInt16                   = 0,
+    MTLIndexTypeUInt32                   = 1,
+    MTLCullModeNone                      = 0,
+    MTLCullModeFront                     = 1,
+    MTLCullModeBack                      = 2,
+    MTLWindingClockwise                  = 0,
+    MTLWindingCounterClockwise           = 1,
+    MTLTriangleFillModeFill              = 0,
+    MTLTriangleFillModeLines             = 1,
+    MTLDepthClipModeClip                 = 0,
+    MTLDepthClipModeClamp                = 1,
+    MTLPipelineOptionFailOnBinaryArchiveMiss = 4,
+
+    MTLVertexFormatUChar4                = 3,
+    MTLVertexFormatUChar4Normalized      = 9,
+    MTLVertexFormatShort2                = 16,
+    MTLVertexFormatShort4                = 18,
+    MTLVertexFormatShort2Normalized      = 22,
+    MTLVertexFormatShort4Normalized      = 24,
+    MTLVertexFormatHalf2                 = 25,
+    MTLVertexFormatHalf4                 = 27,
+    MTLVertexFormatFloat                 = 28,
+    MTLVertexFormatFloat2                = 29,
+    MTLVertexFormatFloat3                = 30,
+    MTLVertexFormatFloat4                = 31,
+
+    MTLSamplerMinMagFilterNearest        = 0,
+    MTLSamplerMinMagFilterLinear         = 1,
+    MTLSamplerMipFilterNotMipmapped      = 0,
+    MTLSamplerMipFilterNearest           = 1,
+    MTLSamplerMipFilterLinear            = 2,
+    MTLSamplerAddressModeClampToEdge     = 0,
+    MTLSamplerAddressModeRepeat          = 2,
+    MTLSamplerAddressModeMirrorRepeat    = 3,
+    MTLSamplerAddressModeClampToBorderColor = 5,
+    MTLVisibilityResultModeDisabled      = 0,
+    MTLVisibilityResultModeCounting      = 2,
+};
 @protocol MTLTexture
+@property(readonly) NSUInteger textureType;
+@property(readonly) NSUInteger pixelFormat;
 @property(readonly) NSUInteger width;
 @property(readonly) NSUInteger height;
+@property(readonly) NSUInteger depth;
+@property(readonly) NSUInteger mipmapLevelCount;
+@property(readonly) NSUInteger arrayLength;
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(NSUInteger)fmt textureType:(NSUInteger)type
+                                         levels:(NSRange)levels slices:(NSRange)slices;
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:(const void *)pixels
           bytesPerRow:(NSUInteger)pitch;
+- (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
+            withBytes:(const void *)bytes bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi;
 - (void)getBytes:(void *)out bytesPerRow:(NSUInteger)pitch fromRegion:(MTLRegion)region
      mipmapLevel:(NSUInteger)level;
 @end
 @interface MTLTextureDescriptor : NSObject
 + (instancetype)texture2DDescriptorWithPixelFormat:(NSUInteger)format width:(NSUInteger)width
                                            height:(NSUInteger)height mipmapped:(BOOL)mipmapped;
+@property NSUInteger textureType;
+@property NSUInteger pixelFormat;
+@property NSUInteger width;
+@property NSUInteger height;
+@property NSUInteger depth;
+@property NSUInteger mipmapLevelCount;
+@property NSUInteger arrayLength;
 @property NSUInteger usage;
 @property NSUInteger storageMode;
+@end
+@protocol MTLBuffer
+@property(readonly) NSUInteger length;
+- (void *)contents;
 @end
 @interface MTLRenderPassColorAttachmentDescriptor : NSObject
 @property(strong) id<MTLTexture> texture;
@@ -487,50 +634,149 @@ enum { MTLPixelFormatRGBA8Unorm=70, MTLTextureUsageRenderTarget=4,
 @property NSUInteger storeAction;
 @property double clearDepth;
 @end
+@interface MTLRenderPassStencilAttachmentDescriptor : NSObject
+@property(strong) id<MTLTexture> texture;
+@property NSUInteger loadAction;
+@property NSUInteger storeAction;
+@property uint32_t clearStencil;
+@end
 @interface MTLRenderPassDescriptor : NSObject
 + (instancetype)renderPassDescriptor;
 @property(readonly) MTLRenderPassColorAttachmentDescriptorArray *colorAttachments;
 @property(readonly) MTLRenderPassDepthAttachmentDescriptor *depthAttachment;
+@property(readonly) MTLRenderPassStencilAttachmentDescriptor *stencilAttachment;
+@property(strong) id<MTLBuffer> visibilityResultBuffer;
 @end
 @protocol MTLFunction @end
 @protocol MTLLibrary
 - (id<MTLFunction>)newFunctionWithName:(NSString *)name;
 @end
 @protocol MTLRenderPipelineState @end
+@interface MTLVertexAttributeDescriptor : NSObject
+@property NSUInteger format;
+@property NSUInteger offset;
+@property NSUInteger bufferIndex;
+@end
+@interface MTLVertexAttributeDescriptorArray : NSObject
+- (MTLVertexAttributeDescriptor *)objectAtIndexedSubscript:(NSUInteger)index;
+@end
+@interface MTLVertexBufferLayoutDescriptor : NSObject
+@property NSUInteger stride;
+@property NSUInteger stepFunction;
+@property NSUInteger stepRate;
+@end
+@interface MTLVertexBufferLayoutDescriptorArray : NSObject
+- (MTLVertexBufferLayoutDescriptor *)objectAtIndexedSubscript:(NSUInteger)index;
+@end
+@interface MTLVertexDescriptor : NSObject
++ (instancetype)vertexDescriptor;
+@property(readonly) MTLVertexAttributeDescriptorArray *attributes;
+@property(readonly) MTLVertexBufferLayoutDescriptorArray *layouts;
+@end
 @interface MTLRenderPipelineColorAttachmentDescriptor : NSObject
 @property NSUInteger pixelFormat;
+@property(nonatomic, getter=isBlendingEnabled) BOOL blendingEnabled;
+@property NSUInteger sourceRGBBlendFactor;
+@property NSUInteger destinationRGBBlendFactor;
+@property NSUInteger rgbBlendOperation;
+@property NSUInteger sourceAlphaBlendFactor;
+@property NSUInteger destinationAlphaBlendFactor;
+@property NSUInteger alphaBlendOperation;
+@property NSUInteger writeMask;
 @end
 @interface MTLRenderPipelineColorAttachmentDescriptorArray : NSObject
 - (MTLRenderPipelineColorAttachmentDescriptor *)objectAtIndexedSubscript:(NSUInteger)index;
 @end
 @interface MTLRenderPipelineDescriptor : NSObject
 @property NSUInteger depthAttachmentPixelFormat;
+@property NSUInteger stencilAttachmentPixelFormat;
+@property(getter=isAlphaToCoverageEnabled) BOOL alphaToCoverageEnabled;
 @property(strong) id<MTLFunction> vertexFunction;
 @property(strong) id<MTLFunction> fragmentFunction;
+@property(copy) MTLVertexDescriptor *vertexDescriptor;
+@property(copy) NSArray *binaryArchives;
 @property(readonly) MTLRenderPipelineColorAttachmentDescriptorArray *colorAttachments;
 @end
-enum { MTLPixelFormatDepth32Float=252, MTLTextureUsageShaderRead=1, MTLStorageModePrivate=2,
-       MTLCompareFunctionLess=1, MTLIndexTypeUInt16=0, MTLStoreActionDontCare=0,
-       MTLResourceStorageModeShared=0 };
-@protocol MTLBuffer
-@property(readonly) NSUInteger length;
-- (void *)contents;
+@interface MTLBinaryArchiveDescriptor : NSObject
+@property(copy) NSURL *url;
+@end
+@protocol MTLBinaryArchive
+- (BOOL)addRenderPipelineFunctionsWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error;
+- (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error;
 @end
 @protocol MTLDepthStencilState @end
+@interface MTLStencilDescriptor : NSObject
+@property NSUInteger stencilCompareFunction;
+@property NSUInteger stencilFailureOperation;
+@property NSUInteger depthFailureOperation;
+@property NSUInteger depthStencilPassOperation;
+@property uint32_t readMask;
+@property uint32_t writeMask;
+@end
 @interface MTLDepthStencilDescriptor : NSObject
 @property NSUInteger depthCompareFunction;
 @property(nonatomic, getter=isDepthWriteEnabled) BOOL depthWriteEnabled;
+@property(copy) MTLStencilDescriptor *frontFaceStencil;
+@property(copy) MTLStencilDescriptor *backFaceStencil;
+@end
+@protocol MTLSamplerState @end
+@interface MTLSamplerDescriptor : NSObject
+@property NSUInteger minFilter;
+@property NSUInteger magFilter;
+@property NSUInteger mipFilter;
+@property NSUInteger maxAnisotropy;
+@property NSUInteger sAddressMode;
+@property NSUInteger tAddressMode;
+@property NSUInteger rAddressMode;
+@property NSUInteger compareFunction;
+@property float lodMinClamp;
+@property float lodMaxClamp;
+@end
+@protocol MTLBlitCommandEncoder
+- (void)copyFromTexture:(id<MTLTexture>)src toTexture:(id<MTLTexture>)dst;
+- (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl
+           sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)sz toTexture:(id<MTLTexture>)dst
+       destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)doff;
+- (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so toBuffer:(id<MTLBuffer>)dst
+     destinationOffset:(NSUInteger)doff size:(NSUInteger)sz;
+- (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so
+     sourceBytesPerRow:(NSUInteger)bpr sourceBytesPerImage:(NSUInteger)bpi
+            sourceSize:(MTLSize)sz toTexture:(id<MTLTexture>)dst
+      destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
+     destinationOrigin:(MTLOrigin)doff;
+- (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl
+           sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)sz
+               toBuffer:(id<MTLBuffer>)dst destinationOffset:(NSUInteger)doff
+     destinationBytesPerRow:(NSUInteger)bpr destinationBytesPerImage:(NSUInteger)bpi;
+- (void)endEncoding;
 @end
 @protocol MTLRenderCommandEncoder
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index;
+- (void)setFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index;
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)state;
+- (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index;
 - (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index;
+- (void)setVertexSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index;
+- (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index;
+- (void)setViewport:(MTLViewport)vp;
+- (void)setScissorRect:(MTLScissorRect)rect;
+- (void)setCullMode:(NSUInteger)mode;
+- (void)setFrontFacingWinding:(NSUInteger)winding;
+- (void)setTriangleFillMode:(NSUInteger)mode;
+- (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp;
+- (void)setDepthClipMode:(NSUInteger)mode;
+- (void)setStencilReferenceValue:(uint32_t)ref;
+- (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a;
+- (void)setVisibilityResultMode:(NSUInteger)mode offset:(NSUInteger)offset;
 - (void)drawIndexedPrimitives:(NSUInteger)type indexCount:(NSUInteger)count indexType:(NSUInteger)indexType
                   indexBuffer:(id<MTLBuffer>)indices indexBufferOffset:(NSUInteger)offset
                 instanceCount:(NSUInteger)instances baseVertex:(NSInteger)base baseInstance:(NSUInteger)first;
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state;
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index;
+- (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index;
 - (void)drawPrimitives:(NSUInteger)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count;
+- (void)drawPrimitives:(NSUInteger)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count
+         instanceCount:(NSUInteger)insts baseInstance:(NSUInteger)baseInst;
 - (void)endEncoding;
 @end
 @protocol MTLDrawable
@@ -544,6 +790,7 @@ enum { MTLPixelFormatDepth32Float=252, MTLTextureUsageShaderRead=1, MTLStorageMo
 @property(readonly) double GPUStartTime;
 @property(readonly) double GPUEndTime;
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc;
+- (id<MTLBlitCommandEncoder>)blitCommandEncoder;
 - (void)commit;
 - (void)presentDrawable:(id<MTLDrawable>)drawable;
 - (void)addCompletedHandler:(void (^)(id<MTLCommandBuffer>))handler;
@@ -557,37 +804,31 @@ enum { MTLPixelFormatDepth32Float=252, MTLTextureUsageShaderRead=1, MTLStorageMo
 @end
 @protocol MTLDevice
 @property(readonly) NSUInteger currentAllocatedSize;
+@property(readonly) BOOL supportsBCTextureCompression;
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(NSUInteger)options;
 - (id<MTLBuffer>)newBufferWithBytes:(const void *)data length:(NSUInteger)length options:(NSUInteger)options;
 - (id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)desc;
+- (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)desc;
+- (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)desc error:(NSError **)error;
 - (id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(id)options error:(NSError **)error;
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)desc
                                                           error:(NSError **)error;
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)desc
+                                                           options:(NSUInteger)options
+                                                        reflection:(id *)reflection
+                                                             error:(NSError **)error;
 - (id<MTLCommandQueue>)newCommandQueue;
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc;
 @property(readonly) NSString *name;
 @end
 extern id<MTLDevice> MTLCreateSystemDefaultDevice(void) __attribute__((ns_returns_retained));
 extern double CACurrentMediaTime(void);
-enum { MTLPixelFormatBGRA8Unorm=80, MTLCommandBufferStatusError=5 };
-@class MTKView;
-@protocol MTKViewDelegate
-- (void)drawInMTKView:(MTKView *)view;
-- (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size;
-@end
 @interface MTKView : UIView
-- (void)draw;
 - (instancetype)initWithFrame:(CGRect)frame device:(id<MTLDevice>)device;
-@property(weak) id<MTKViewDelegate> delegate;
 @property(getter=isPaused) BOOL paused;
 @property BOOL autoResizeDrawable;
 @property BOOL framebufferOnly;
-@property NSInteger preferredFramesPerSecond;
 @property NSUInteger colorPixelFormat;
-@property NSUInteger depthStencilPixelFormat;
-@property double clearDepth;
-@property(readonly) CGSize drawableSize;
-@property(readonly) MTLRenderPassDescriptor *currentRenderPassDescriptor;
-@property(readonly) id<CAMetalDrawable> currentDrawable;
+@property CGSize drawableSize;
 @end
 #endif

@@ -1,11 +1,15 @@
 // Exercise the real Win64 ABI in a temporary directory, without a game or Steam session.
 #include "../src/recomp/recomp_win32.c"
+#include "../src/recomp/recomp_files.c"
+#include "../src/recomp/recomp_input.c"
+#include "../src/recomp/recomp_steam.c"
+#include "../src/recomp/recomp_d3d_bridge.c"
 #include "../src/recomp/recomp_fmod.c"
 #include "../src/graphics/texture_bc.h"
 #include "../src/graphics/metal_blend.h"
 #include "../src/graphics/frame_timing.h"
 #include "../src/graphics/metal_cache.h"
-#include "../src/graphics/render_size.h"
+#include "../src/ios/render_size.h"
 #include <assert.h>
 
 // Synthetic branch targets let us test dispatch without a mapped game image.
@@ -322,7 +326,7 @@ static void test_render_size(void) {
     uint8_t windowed=0;
     g_d3d_rt_ptr->display_width = wide.width;
     g_d3d_rt_ptr->display_height = wide.height;
-    center_cursor();
+    ps_recomp_center_cursor();
     c.rcx=PTR(point);
     I_user32_dll_GetCursorPos(&c);
     assert(point[0]==1311 && point[1]==603);
@@ -336,7 +340,7 @@ static void test_render_size(void) {
     assert(c.rax && windowed && point[0]==2622 && point[1]==1206);
     g_d3d_rt_ptr->display_width = 1280;
     g_d3d_rt_ptr->display_height = 720;
-    center_cursor();
+    ps_recomp_center_cursor();
 }
 
 static unsigned locale_calls;
@@ -389,18 +393,18 @@ static void test_archive_reads(void) {
     enum { chunk=65536 };
     uint64_t offset=0;
     GuestHandle plan={.archive=1,.size=8*chunk+64};
-    assert(!archive_hint(&plan,chunk,&offset));
-    assert(archive_hint(&plan,chunk,&offset)==4*chunk && offset==2*chunk);
-    assert(!archive_hint(&plan,chunk,&offset));
-    assert(!archive_hint(&plan,chunk,&offset));
-    assert(archive_hint(&plan,chunk,&offset)==2*chunk+64 && offset==6*chunk);
-    assert(seek_guest_file(&plan,42,SEEK_SET)==42);
-    assert(!archive_hint(&plan,chunk,&offset) && !plan.advised_end);
+    assert(!ps_archive_hint(&plan,chunk,&offset));
+    assert(ps_archive_hint(&plan,chunk,&offset)==4*chunk && offset==2*chunk);
+    assert(!ps_archive_hint(&plan,chunk,&offset));
+    assert(!ps_archive_hint(&plan,chunk,&offset));
+    assert(ps_archive_hint(&plan,chunk,&offset)==2*chunk+64 && offset==6*chunk);
+    assert(ps_seek_guest_file(&plan,42,SEEK_SET)==42);
+    assert(!ps_archive_hint(&plan,chunk,&offset) && !plan.advised_end);
     plan.advice_disabled=1;
-    assert(!archive_hint(&plan,chunk,&offset));
-    assert(seek_guest_file(&plan,INT64_MAX,SEEK_SET)==INT64_MAX);
-    assert(seek_guest_file(&plan,1,SEEK_CUR)==-1 && plan.cursor==INT64_MAX);
-    assert(seek_guest_file(&plan,INT64_MIN,SEEK_CUR)==-1 && plan.cursor==INT64_MAX);
+    assert(!ps_archive_hint(&plan,chunk,&offset));
+    assert(ps_seek_guest_file(&plan,INT64_MAX,SEEK_SET)==INT64_MAX);
+    assert(ps_seek_guest_file(&plan,1,SEEK_CUR)==-1 && plan.cursor==INT64_MAX);
+    assert(ps_seek_guest_file(&plan,INT64_MIN,SEEK_CUR)==-1 && plan.cursor==INT64_MAX);
 
     FILE *fixture=fopen("Game/test.BDT","wb");
     assert(fixture);
@@ -414,7 +418,7 @@ static void test_archive_reads(void) {
     c.rcx=PTR(L"C:\\Game\\test.BDT"); c.rdx=GENERIC_READ;
     K(CreateFileW);
     c.rcx=c.rax;
-    assert(c.rcx!=~0ULL && get_handle(c.rcx)->archive);
+    assert(c.rcx!=~0ULL && ps_get_handle_locked(c.rcx)->archive);
     PSRecompPerfStats before,after;
     PSRecompGetPerfStats(&before);
     static unsigned char data[chunk];
@@ -500,34 +504,70 @@ static void test_bank_transition(void) {
     }
 }
 
+typedef struct { uint8_t *buf; size_t pos, cap; } BufWr;
+static void bw_u16(BufWr *w, uint16_t v) { assert(w->pos+2<=w->cap); memcpy(w->buf+w->pos,&v,2); w->pos+=2; }
+static void bw_u32(BufWr *w, uint32_t v) { assert(w->pos+4<=w->cap); memcpy(w->buf+w->pos,&v,4); w->pos+=4; }
+static void bw_f32(BufWr *w, float v)    { assert(w->pos+4<=w->cap); memcpy(w->buf+w->pos,&v,4); w->pos+=4; }
+static void bw_zero(BufWr *w, size_t n)  { assert(w->pos+n<=w->cap); memset(w->buf+w->pos,0,n); w->pos+=n; }
+static void bw_lstr(BufWr *w, const char *s) {
+    uint32_t len = (uint32_t)strlen(s) + 1;
+    bw_u32(w, len);
+    assert(w->pos + len <= w->cap);
+    memcpy(w->buf + w->pos, s, len);
+    w->pos += len;
+}
+
 static void test_silent_events(void) {
     uint64_t stack[128], project = 0, info = 0, voice = 0, other = 0, name = 0;
     CPU c = {0};
     c.rsp = PTR(stack + 128);
-    // Small synthetic FEV with one odd-sized chunk and two unrelated strings.
-    uint8_t data[96] = {0};
-    memcpy(data, "RIFF", 4);
-    wr32(PTR(data + 4), sizeof data - 8);
-    memcpy(data + 8, "FEV LIST", 8);
-    wr32(PTR(data + 16), sizeof data - 20);
-    memcpy(data + 20, "PROJPROP", 8);
-    wr32(PTR(data + 28), 9);
-    wr32(PTR(data + 32), 5);
-    memcpy(data + 36, "test", 5);
-    memcpy(data + 42, "STRR", 4);
-    wr32(PTR(data + 46), 46);
-    wr32(PTR(data + 50), 3);
-    wr32(PTR(data + 58), 6);
-    wr32(PTR(data + 62), 17);
-    memcpy(data + 66, "group\0m123456789\0/filter", 25);
+    // Minimal synthetic LGCY FEV with one silent 2D event ("m123456789") and no wavebanks.
+    uint8_t lgcy[512];
+    BufWr lw = {lgcy, 0, sizeof lgcy};
+    bw_u32(&lw, 0x00450000); bw_u32(&lw, 0);
+    bw_lstr(&lw, "test");
+    bw_u32(&lw, 0); bw_u32(&lw, 0); // 0 wavebanks + wb_ver
+    bw_lstr(&lw, "master"); bw_f32(&lw, 1.0f); bw_f32(&lw, 0.0f); bw_u32(&lw, 0); bw_u32(&lw, 0); bw_u32(&lw, 0);
+    bw_u32(&lw, 1); // 1 top group -> 0 subgroups, 1 event ("m123456789")
+    bw_u32(&lw, 0); bw_u32(&lw, 0); bw_u32(&lw, 0); bw_u32(&lw, 1);
+    bw_u32(&lw, 8); bw_u32(&lw, 1); // ev_type=8, name_idx=1 ("m123456789")
+    size_t hdr_pos = lw.pos;
+    bw_zero(&lw, 160);
+    uint32_t mode2d = 0x08;
+    memcpy(lgcy + hdr_pos + 44, &mode2d, 4);
+    bw_u32(&lw, 0); bw_u32(&lw, 0); bw_u32(&lw, 0); // 0 layers, 0 params, 0 uprops
+    bw_u32(&lw, 1); bw_lstr(&lw, "master");         // 1 category
+    bw_u32(&lw, 0); bw_u32(&lw, 0);                 // 0 sdef_props, 0 sdefs
+    bw_u32(&lw, 0); bw_u32(&lw, 8); memcpy(lgcy + lw.pos, "comp", 4); lw.pos += 4;
+
+    uint8_t data[1024] = {0};
+    BufWr f = {data, 0, sizeof data};
+    memcpy(data + f.pos, "RIFF", 4); f.pos += 4;
+    size_t riff_sz_pos = f.pos; bw_u32(&f, 0);
+    memcpy(data + f.pos, "FEV LIST", 8); f.pos += 8;
+    size_t list_sz_pos = f.pos; bw_u32(&f, 0);
+    memcpy(data + f.pos, "PROJPROP", 8); f.pos += 8;
+    bw_u32(&f, 9); bw_lstr(&f, "test");
+    if (f.pos & 1) data[f.pos++] = 0;
+    memcpy(data + f.pos, "STRR", 4); f.pos += 4;
+    const char strs[] = "group\0m123456789\0/filter";
+    bw_u32(&f, 4 + 12 + (uint32_t)sizeof strs);
+    bw_u32(&f, 3); bw_u32(&f, 0); bw_u32(&f, 6); bw_u32(&f, 17);
+    memcpy(data + f.pos, strs, sizeof strs); f.pos += sizeof strs;
+    if (f.pos & 1) data[f.pos++] = 0;
+    memcpy(data + f.pos, "LGCY", 4); f.pos += 4;
+    bw_u32(&f, (uint32_t)lw.pos);
+    memcpy(data + f.pos, lgcy, lw.pos); f.pos += lw.pos;
+    if (f.pos & 1) data[f.pos++] = 0;
+    wr32(PTR(data + riff_sz_pos), (uint32_t)(f.pos - 8));
+    wr32(PTR(data + list_sz_pos), (uint32_t)(f.pos - list_sz_pos - 4));
+
     PSFev parsed;
-    assert(!fev_parse(&parsed,data,sizeof data-1));
-    assert(fev_parse(&parsed,data,sizeof data));
-    assert(!fev_event_key(&parsed,0) && !fev_event_key(&parsed,2));
-    wr32(PTR(data+58),0xffffffff);
-    assert(!fev_event_key(&parsed,1));
-    wr32(PTR(data+58),6);
-    uint32_t load[8] = {32,0,0,0,0,sizeof data};
+    assert(!fev_parse(&parsed, data, f.pos - 1));
+    assert(fev_parse(&parsed, data, f.pos));
+    assert(fev_strr(&parsed, 1) && !strcmp(fev_strr(&parsed, 1), "m123456789"));
+    assert(!fev_strr(&parsed, 99));
+    uint32_t load[8] = {32,0,0,0,0,(uint32_t)f.pos};
     c.rdx=PTR(data); c.r8=PTR(load); c.r9=PTR(&project);
     I_fmod_event64_dll__load_EventSystem_FMOD__QEAA_AW4FMOD_RESULT__PEBDPEAUFMOD_EVENT_LOADINFO__PEAPEAVEventProject_2__Z(&c);
     assert(!c.rax && project);
@@ -575,19 +615,6 @@ static void test_silent_events(void) {
     I_fmod_event64_dll__stop_Event_FMOD__QEAA_AW4FMOD_RESULT___N_Z(&c);
     I_fmod_event64_dll__stop_Event_FMOD__QEAA_AW4FMOD_RESULT___N_Z(&c);
     assert(finished==2);
-}
-
-typedef struct { uint8_t *buf; size_t pos, cap; } BufWr;
-static void bw_u16(BufWr *w, uint16_t v) { assert(w->pos+2<=w->cap); memcpy(w->buf+w->pos,&v,2); w->pos+=2; }
-static void bw_u32(BufWr *w, uint32_t v) { assert(w->pos+4<=w->cap); memcpy(w->buf+w->pos,&v,4); w->pos+=4; }
-static void bw_f32(BufWr *w, float v)    { assert(w->pos+4<=w->cap); memcpy(w->buf+w->pos,&v,4); w->pos+=4; }
-static void bw_zero(BufWr *w, size_t n)  { assert(w->pos+n<=w->cap); memset(w->buf+w->pos,0,n); w->pos+=n; }
-static void bw_lstr(BufWr *w, const char *s) {
-    uint32_t len = (uint32_t)strlen(s) + 1;
-    bw_u32(w, len);
-    assert(w->pos + len <= w->cap);
-    memcpy(w->buf + w->pos, s, len);
-    w->pos += len;
 }
 
 static void test_fev_lgcy(void) {
@@ -1171,7 +1198,7 @@ int main(void) {
     assert(!ps_mkdir("Documents"));
     assert(PSRecompSetStorageRoots("Documents/Saves","Private"));
     char tmp_path[1024];
-    assert(resolve_guest_path("C:\\Temp\\test.tmp",tmp_path,sizeof tmp_path)==2);
+    assert(ps_resolve_guest_path("C:\\Temp\\test.tmp",tmp_path,sizeof tmp_path)==2);
     assert(!strcmp(tmp_path,"Private/Temp/test.tmp"));
     assert(GetFileAttributesA("Documents/Saves/Temp")==INVALID_FILE_ATTRIBUTES);
     test_pulse(0);
@@ -1348,21 +1375,21 @@ int main(void) {
     assert(t0 > 0 && t1 >= t0);
 
     // Heap realloc preserves contents, zero-fills tail, and keeps list intact
-    uint64_t hr = heap_alloc_impl(32, 1);
+    uint64_t hr = ps_heap_alloc(32, 1);
     assert(hr && heap_size_impl(hr) == 32);
     memset((void *)(uintptr_t)hr, 0xAB, 32);
     hr = heap_realloc_impl(hr, 96, 1);
     assert(hr && heap_size_impl(hr) == 96);
     for (int i = 0; i < 32; ++i) assert(((uint8_t *)(uintptr_t)hr)[i] == 0xAB);
     for (int i = 32; i < 96; ++i) assert(((uint8_t *)(uintptr_t)hr)[i] == 0);
-    assert(heap_free_impl(hr) == 1);
+    assert(ps_heap_free(hr) == 1);
     PSRecompThreadCleanup(&state);
     assert(state.wait_cond == NULL);
 
     // Session reset & memory reclamation (heap tracking + FMOD + Win32 re-init)
-    uint64_t h1 = heap_alloc_impl(128, 1), h2 = heap_alloc_impl(256, 1);
+    uint64_t h1 = ps_heap_alloc(128, 1), h2 = ps_heap_alloc(256, 1);
     assert(h1 && h2 && heap_size_impl(h1) == 128 && heap_size_impl(h2) == 256);
-    assert(heap_free_impl(h1) == 1);
+    assert(ps_heap_free(h1) == 1);
     assert(g_heap_head != NULL);
     assert(PSRecompStopWorkers(100) == 1);
     assert(g_d3d_com_mapped && g_d3d_obj_mem && g_d3d_vtbl_mem);
@@ -1375,8 +1402,8 @@ int main(void) {
     assert(g_d3d_com_mapped && g_d3d_obj_mem && g_d3d_vtbl_mem);
     assert(g_d3d_bridge.obj_base == PTR(g_d3d_obj_mem));
     assert(g_d3d_bridge.vtbl_base == PTR(g_d3d_vtbl_mem));
-    uint64_t h3 = heap_alloc_impl(64, 1);
-    assert(h3 && heap_size_impl(h3) == 64 && heap_free_impl(h3) == 1 && g_heap_head == NULL);
+    uint64_t h3 = ps_heap_alloc(64, 1);
+    assert(h3 && heap_size_impl(h3) == 64 && ps_heap_free(h3) == 1 && g_heap_head == NULL);
     PSRecompWin32Reset();
     assert(!g_d3d_com_mapped && !g_d3d_obj_mem && !g_d3d_vtbl_mem);
 

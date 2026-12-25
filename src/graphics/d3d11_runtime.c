@@ -296,10 +296,8 @@ static uint32_t create_swapchain_backbuffers(PSD3D11Runtime *rt, PSHandleId dev_
             }
             return hr;
         }
-        rt->objects[bb].is_backbuffer = 1;
         scs->backbuffers[i] = bb;
     }
-    scs->current_bb = 0;
     return PS_S_OK;
 }
 
@@ -331,7 +329,6 @@ uint32_t PSDxgiCreateSwapChain(PSD3D11Runtime *rt, PSHandleId factory, PSHandleI
     rt->objects[id].u.swapchain_idx = slot;
     scs->desc = *desc;
     scs->desc.BufferCount = count;
-    scs->fullscreen = desc->Windowed ? 0u : 1u;
 
     uint32_t hr = create_swapchain_backbuffers(rt, device, scs);
     if (hr != PS_S_OK) {
@@ -365,8 +362,6 @@ uint32_t PSDxgiSwapChainPresent(PSD3D11Runtime *rt, PSHandleId sc_id, uint32_t s
         if (!rt->backend.present(rt->backend.user, sc_id, bb, sync_interval, flags))
             return PS_E_FAIL;
     }
-    scs->presents++;
-    scs->current_bb = 0u;
     rt->stats.presents++;
     return PS_S_OK;
 }
@@ -511,7 +506,6 @@ uint32_t PSD3D11CreateTexture3D(PSD3D11Runtime *rt, PSHandleId dev, const PSD3D1
         PSD3D11Release(rt, id);
         return PS_E_FAIL;
     }
-    rt->stats.tex3d_created++;
     *out_tex = id;
     return PS_S_OK;
 }
@@ -539,20 +533,17 @@ static uint32_t create_view_common(PSD3D11Runtime *rt, PSHandleId dev, PSHandleI
         vd.Format = (kind == PS_OBJ_DSV) ? default_dsv_format(base_fmt) : default_srv_format(base_fmt);
         if (r->kind == PS_OBJ_TEX1D) {
             vd.ViewDimension = (r->u.tex1d.ArraySize > 1) ? 3u : 2u; // 1DARRAY : 1D
-            vd.Param1 = r->u.tex1d.MipLevels;
-            vd.Param2 = r->u.tex1d.ArraySize;
-            if (kind==PS_OBJ_SRV) { vd.Param3=vd.Param2; vd.Param2=0; }
-            else vd.Param1=0;
+            vd.MipCount = (kind == PS_OBJ_SRV) ? r->u.tex1d.MipLevels : 1u;
+            vd.SliceCount = r->u.tex1d.ArraySize;
         } else if (r->kind == PS_OBJ_TEX2D) {
             if (kind == PS_OBJ_SRV && (r->u.tex2d.MiscFlags & PS_D3D_MISC_CUBE)) vd.ViewDimension = 9u; // TEXTURECUBE
             else vd.ViewDimension = (r->u.tex2d.ArraySize > 1) ? 5u : 4u; // 2DARRAY : 2D
-            vd.Param1 = r->u.tex2d.MipLevels;
-            vd.Param2 = r->u.tex2d.ArraySize;
-            if (kind==PS_OBJ_SRV) { vd.Param3=vd.Param2; vd.Param2=0; }
-            else vd.Param1=0;
+            vd.MipCount = (kind == PS_OBJ_SRV) ? r->u.tex2d.MipLevels : 1u;
+            vd.SliceCount = r->u.tex2d.ArraySize;
         } else if (r->kind == PS_OBJ_TEX3D) {
             vd.ViewDimension = 8u; // TEXTURE3D
-            vd.Param1 = r->u.tex3d.MipLevels;
+            vd.MipCount = (kind == PS_OBJ_SRV) ? r->u.tex3d.MipLevels : 1u;
+            vd.SliceCount = r->u.tex3d.Depth;
         }
     }
 
@@ -564,7 +555,6 @@ static uint32_t create_view_common(PSD3D11Runtime *rt, PSHandleId dev, PSHandleI
         PSD3D11Release(rt, id);
         return PS_E_FAIL;
     }
-    rt->stats.views_created++;
     *out_view = id;
     return PS_S_OK;
 }
@@ -676,7 +666,7 @@ const PSD3D11DepthStencilDesc *PSD3D11GetDSDesc(const PSD3D11Runtime *rt, PSHand
 
 uint32_t PSD3D11GetDSVFlags(const PSD3D11Runtime *rt, PSHandleId dsv_id) {
     const PSD3D11Object *o = PSD3D11GetObject(rt, dsv_id);
-    return (o && o->kind == PS_OBJ_DSV) ? (o->u.view.Param3 & 3u) : 0u;
+    return (o && o->kind == PS_OBJ_DSV) ? (o->u.view.Flags & 3u) : 0u;
 }
 
 void PSD3D11RecordError(PSD3D11Runtime *rt) {
@@ -925,8 +915,7 @@ void PSD3D11CtxPSSetConstantBuffers(PSD3D11Runtime *rt, PSHandleId ctx, uint32_t
     if (!valid_ctx(rt, ctx)) return;
     set_slots(rt, rt->immediate.ps_cb, PS_D3D11_MAX_CB, start, count, cbs);
 }
-// A cube face is an array slice. A 3D mip is one subresource, regardless
-// of the W range. The bridge normalizes DSV dimensions and moves flags to Param3.
+// A cube face is an array slice. A 3D mip is one subresource, regardless of W range.
 static int ranges_overlap(uint32_t a, uint32_t an, uint32_t b, uint32_t bn) {
     // A default/UINT_MAX count includes the rest of the resource.
     return a <= b ? (!an || b - a < an) : (!bn || a - b < bn);
@@ -938,19 +927,19 @@ static int conflicts_with_output(const PSD3D11Object *srv, const PSD3D11Object *
     if (out->kind == PS_OBJ_DSV) {
         uint32_t read_only = s->Format == PS_FMT_X24_TYPELESS_G8_UINT
             ? PS_D3D_DSV_READ_ONLY_STENCIL : PS_D3D_DSV_READ_ONLY_DEPTH;
-        if (o->Param3 & read_only) return 0;
+        if (o->Flags & read_only) return 0;
     }
     if (s->ViewDimension == 1 || s->ViewDimension == 11) return 1; // buffers
-    if (!ranges_overlap(s->Param0, s->Param1, o->Param0, 1)) return 0;
+    if (!ranges_overlap(s->FirstMip, s->MipCount, o->FirstMip, 1)) return 0;
     uint32_t first = 0, count = 1;
     switch (s->ViewDimension) {
-        case 3: case 5: first = s->Param2; count = s->Param3; break;
+        case 3: case 5: first = s->FirstSlice; count = s->SliceCount; break;
         case 9: count = 6; break;
-        case 10: first = s->Param2; count = s->Param3 > UINT32_MAX/6 ? 0 : 6*s->Param3; break;
+        case 10: first = s->FirstSlice; count = s->SliceCount > UINT32_MAX/6 ? 0 : 6*s->SliceCount; break;
         default: break;
     }
     if (o->ViewDimension == 3 || o->ViewDimension == 5)
-        return ranges_overlap(first, count, o->Param1, o->Param2);
+        return ranges_overlap(first, count, o->FirstSlice, o->SliceCount);
     return first == 0;
 }
 

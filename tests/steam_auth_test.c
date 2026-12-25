@@ -35,8 +35,36 @@ static void routing(void) {
     assert(PSAuthRead((PSBytes){multi,sizeof multi},7,&payload,&result)==PS_FRAME_BAD);
 }
 
+static void guard_exercise(void) {
+    static const uint8_t begin[]={8,172,2,18,3,1,2,3,29,0,0,128,63,34,2,8,4};
+    static const uint8_t mobile[]={8,45,40,1};
+    static const uint8_t missingAccount[]={8,1,18,1,2,29,0,0,128,63,34,2,8,3};
+    static const uint8_t first[]={8,172,2,18,3,1,2,3},second[]={8,45,18,3,1,2,3};
+    static const uint8_t pending[]={8,0,26,0,34,0,40,1};
+    static const uint8_t ready[]={26,1,'x',34,0,50,1,'y'};
+    uint8_t out[80]={0};
+    PSGuard g;
+    assert(!PSGuardBegin(&g,1,missingAccount,sizeof missingAccount,0));
+    assert(PSGuardBegin(&g,1,begin,sizeof begin,0) && g.method==PS_DEVICE_CONFIRM);
+    assert(!PSGuardPoll(&g,999,out,sizeof out) && !PSGuardPoll(&g,1000,out,sizeof first-1));
+    assert(PSGuardPoll(&g,1000,out,sizeof out)==sizeof first && !memcmp(out,first,sizeof first));
+    assert(!PSGuardPoll(&g,1000,out,sizeof out) && PSGuardReply(&g,1,mobile,sizeof mobile,1000)==PS_GUARD_WAIT);
+    assert(PSGuardPoll(&g,2000,out,sizeof out)==sizeof second && !memcmp(out,second,sizeof second));
+    assert(PSGuardReply(&g,1,0,0,2000)==PS_GUARD_WAIT && !PSGuardPoll(&g,120000,out,sizeof out) && !g.client);
+    assert(PSGuardBegin(&g,1,begin,sizeof begin,0) && PSGuardPoll(&g,1000,out,sizeof out) &&
+           PSGuardReply(&g,5,0,0,1000)==PS_GUARD_STOP && !g.count && !g.client);
+    assert(PSGuardBegin(&g,1,begin,sizeof begin,0) && PSGuardPoll(&g,13000,out,sizeof out) &&
+           PSGuardReconnect(&g,13001) && g.deadline==120000 && !PSGuardPoll(&g,13999,out,sizeof out));
+    assert(PSGuardPoll(&g,14000,out,sizeof out)==sizeof first && !memcmp(out,first,sizeof first) &&
+           !PSGuardReconnect(&g,14001));
+    assert(PSGuardReply(&g,1,pending,sizeof pending,14001)==PS_GUARD_WAIT && g.client==300);
+    assert(PSGuardPoll(&g,15001,out,sizeof out) &&
+           PSGuardReply(&g,1,ready,sizeof ready,15002)==PS_GUARD_HANDOFF && !g.client && !g.reconnected);
+    PSGuardClear(&g);
+}
+
 static void approval(void) {
-    assert(PSGuardExercise()==PS_GUARD_TESTS);
+    guard_exercise();
     uint8_t response[]={8,123,18,2,0,1,29,0,0,32,64,40,13,34,2,8,1};
     PSGuard g;
     PSFrame packet;

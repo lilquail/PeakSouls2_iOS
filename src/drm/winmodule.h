@@ -5,7 +5,7 @@
 // Addresses in this range never identify host code or host memory.
 #define PS_KERNEL_BASE 0x7ff900000000ULL
 #define PS_MODULE_STRIDE 0x10000000ULL
-enum { PS_K32, PS_CRT, PS_ADVAPI, PS_SHELL, PS_KERNELBASE, PS_NTDLL, PS_PSAPI, PS_WS2, PS_USER32, PS_MODULE_COUNT };
+enum { PS_K32, PS_CRT, PS_ADVAPI, PS_SHELL, PS_KERNELBASE, PS_NTDLL, PS_USER32, PS_MODULE_COUNT };
 static inline uint64_t PSModuleBase(unsigned i) {
     return PS_KERNEL_BASE+i*PS_MODULE_STRIDE;
 }

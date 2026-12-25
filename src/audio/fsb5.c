@@ -209,16 +209,29 @@ static int fsb5_parse_metadata(Fsb5Bank *bank, const uint8_t *meta, size_t meta_
     return 1;
 }
 
+static int fsb5_parse_header(const uint8_t hdr[60], uint64_t total_size,
+                             uint32_t *ver, uint32_t *num, uint32_t *shdr_size,
+                             uint32_t *name_size, uint32_t *data_size, uint32_t *mode,
+                             uint64_t *meta_total) {
+    if (memcmp(hdr, "FSB5", 4) != 0) return 0;
+    *ver = rd_u32(hdr + 4);
+    *num = rd_u32(hdr + 8);
+    *shdr_size = rd_u32(hdr + 12);
+    *name_size = rd_u32(hdr + 16);
+    *data_size = rd_u32(hdr + 20);
+    *mode = rd_u32(hdr + 24);
+    if (*ver != 1 || *num > 65536u) return 0;
+    *meta_total = 60ULL + *shdr_size + *name_size;
+    return *meta_total <= total_size && *meta_total <= (32ULL << 20);
+}
+
 Fsb5Bank *fsb5_open_memory(const uint8_t *data, size_t size, int copy_data) {
-    if (!data || size < 60 || memcmp(data, "FSB5", 4) != 0) return NULL;
-    uint32_t ver = rd_u32(data + 4);
-    uint32_t num = rd_u32(data + 8);
-    uint32_t shdr_size = rd_u32(data + 12);
-    uint32_t name_size = rd_u32(data + 16);
-    uint32_t data_size = rd_u32(data + 20);
-    uint32_t mode = rd_u32(data + 24);
-    if (ver != 1 || num > 65536u) return NULL;
-    if (60ULL + shdr_size + name_size > size) return NULL;
+    uint32_t ver, num, shdr_size, name_size, data_size, mode;
+    uint64_t meta_total;
+    if (!data || size < 60 ||
+        !fsb5_parse_header(data, size, &ver, &num, &shdr_size, &name_size, &data_size, &mode, &meta_total)) {
+        return NULL;
+    }
 
     Fsb5Bank *bank = (Fsb5Bank *)calloc(1, sizeof(Fsb5Bank));
     if (!bank) return NULL;
@@ -291,22 +304,10 @@ Fsb5Bank *fsb5_open_file(const char *path) {
 #endif
 
     uint8_t hdr[60];
-    if (fsb5_read_bytes(bank, 0, hdr, 60) != 60 || memcmp(hdr, "FSB5", 4) != 0) {
-        fsb5_free_bank(bank);
-        return NULL;
-    }
-    uint32_t ver = rd_u32(hdr + 4);
-    uint32_t num = rd_u32(hdr + 8);
-    uint32_t shdr_size = rd_u32(hdr + 12);
-    uint32_t name_size = rd_u32(hdr + 16);
-    uint32_t data_size = rd_u32(hdr + 20);
-    uint32_t mode = rd_u32(hdr + 24);
-    if (ver != 1 || num > 65536u) {
-        fsb5_free_bank(bank);
-        return NULL;
-    }
-    uint64_t meta_total = 60ULL + shdr_size + name_size;
-    if (meta_total > bank->total_size || meta_total > (32ULL << 20)) {
+    uint32_t ver, num, shdr_size, name_size, data_size, mode;
+    uint64_t meta_total;
+    if (fsb5_read_bytes(bank, 0, hdr, 60) != 60 ||
+        !fsb5_parse_header(hdr, bank->total_size, &ver, &num, &shdr_size, &name_size, &data_size, &mode, &meta_total)) {
         fsb5_free_bank(bank);
         return NULL;
     }

@@ -25,10 +25,8 @@ typedef enum PSDxbcCompType {
 
 typedef enum PSDxbcResDim {
     PS_DXBC_DIM_NONE           = 0,
-    PS_DXBC_DIM_BUFFER         = 1,
     PS_DXBC_DIM_TEXTURE1D      = 2,
     PS_DXBC_DIM_TEXTURE2D      = 3,
-    PS_DXBC_DIM_TEXTURE2DMS    = 4,
     PS_DXBC_DIM_TEXTURE3D      = 5,
     PS_DXBC_DIM_TEXTURECUBE    = 6,
     PS_DXBC_DIM_TEXTURE1DARRAY = 7,
@@ -50,13 +48,11 @@ typedef struct PSDxbcShaderInfo {
     uint32_t major;              // 4 or 5
     uint32_t minor;              // 0
     uint32_t cb_mask;            // bit i => b#i declared (0..15)
-    uint32_t cb_vec4_count[16];  // declared float4 count per CB (0 if dynamic/unbounded)
     uint32_t srv_mask;           // bit i => t#i declared (0..31)
     uint32_t depth_srv_mask;     // bit i => t#i used with sample_c (depth2d<float>)
     uint32_t ld_srv_mask;        // bit i => t#i used with ld (needs null-texture guard)
     uint8_t  srv_dim[32];        // PSDxbcResDim per t#
     uint32_t sampler_mask;       // bit i => s#i declared (0..15)
-    uint32_t cmp_sampler_mask;   // bit i => s#i declared as comparison sampler
     uint32_t rtv_mask;           // PS: bit i => SV_Target#i output
     uint32_t vs_input_count;
     PSDxbcInputAttr vs_inputs[16];
@@ -65,8 +61,6 @@ typedef struct PSDxbcShaderInfo {
     uint8_t  uses_vertex_id;     // VS reads SV_VertexID
     uint8_t  uses_front_face;    // PS reads SV_IsFrontFace
     uint8_t  uses_position_in;   // PS reads SV_Position
-    uint32_t temp_count;
-    uint32_t instruction_count;
 } PSDxbcShaderInfo;
 
 // Binding convention emitted in MSL:

@@ -2,17 +2,6 @@
 #ifdef PS_AOT
 #include "Prologue.h"
 #endif
-extern void arc4random_buf(void *, unsigned long);
-#if __has_include(<unistd.h>)
-#include <fcntl.h>
-#include <unistd.h>
-#else
-extern int open(const char *, int, ...);
-extern long read(int, void *, unsigned long);
-extern long long lseek(int, long long, int);
-extern int close(int);
-enum { O_RDONLY=0, O_NOFOLLOW=0x100, O_NONBLOCK=4, SEEK_SET=0, SEEK_END=2 };
-#endif
 
 static uint64_t sampleClock(unsigned wall) {
     if (!wall) return (uint64_t)(CACurrentMediaTime()*1000000000.0);
@@ -44,26 +33,7 @@ static void progress(PSGameFolder *result, NSObject *target, unsigned done, NSSt
     [target performSelectorOnMainThread:@selector(bootProgress:) withObject:next waitUntilDone:0];
 }
 
-// Read each DLL within its own coordination callback. Only mapped bytes
-// survive the callback, never a descriptor or a provider URL.
-static void readLibraries(NSURL *root,void *work) {
-    NSString *names[]={@"steam_api64.dll",@"fmod_event64.dll",@"fmodex64.dll"};
-    for (unsigned i=0;i<3;i++) {
-        NSURL *file=[root URLByAppendingPathComponent:names[i] isDirectory:0];
-        if (!file) continue;
-        NSFileCoordinator *coordinator=[NSFileCoordinator new];
-        [coordinator coordinateReadingItemAtURL:file options:0 error:0 byAccessor:^(NSURL *url){
-            if (!url.isFileURL || !url.fileSystemRepresentation) return;
-            int fd=open(url.fileSystemRepresentation,O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
-            if (fd<0) return;
-            long long size=lseek(fd,0,SEEK_END);
-            if (size>0) PSGroupRead(work,i+1,fd,(uint64_t)size,readAt);
-            close(fd);
-        }];
-    }
-}
-
-static void loadImage(PSGameFolder *result, NSObject *target, int fd, long long size, void *libraries) {
+static void loadImage(PSGameFolder *result, NSObject *target, int fd, long long size) {
     PSImagePlan plan;
     uint8_t header[PS_GAME_PAGE];
     result->message=@"Could not read the EXE header";
@@ -81,38 +51,20 @@ static void loadImage(PSGameFolder *result, NSObject *target, int fd, long long 
     progress(result,target,3,@"Mapping the nine sections…");
     result->message=@"Section read failed";
     if (!PSGameMap(&plan,bytes,PS_IMAGE_BYTES,&result->image,fd,readAt)) return;
-    result->tail=plan.tail;
     progress(result,target,4,@"Applying DIR64 fixups…");
     result->message=@"Invalid relocation or import table";
-    if (!PSGameRelocate(&plan,bytes,&result->image,&result->layout)) return;
-    progress(result,target,5,@"Checking Steam discovery and library links…");
+    if (!PSGameRelocate(&plan,bytes,&result->image)) return;
+    progress(result,target,5,@"Checking import directory…");
     result->message=@"Invalid import directory";
     if (!PSGameImports(&plan,bytes,&result->image)) return;
     result->imageOK=1;
     if (game) {
         game->plan=plan;
         game->image=result->image;
-        return;
     }
-    __attribute__((objc_precise_lifetime)) NSMutableData *work=[NSMutableData dataWithLength:sizeof(PSGuestState)];
-    PSGuestState *guest=work.mutableBytes;
-    if (!guest) {
-        result->entry.stop=PS_ENTRY_HEAP;
-        return;
-    }
-    result->guardChecks=PSGuardExercise();
-    result->presenceOK=PSGroupPresence(libraries,guest,&result->presence);
-    result->group.fixed=result->image.fixed;
-    result->groupOK=PSCheckGroup(libraries,&plan,bytes,&result->group,guest);
-    if (!result->groupOK && result->group.step==7) return;
-    progress(result,target,6,@"Interpreting Scholar startup and checking the archive…");
-    double start=CACurrentMediaTime();
-    guest->sample=sampleClock;
-    result->entryOK=PSGameStart(&plan,bytes,&result->image,guest,&result->entry,PS_ENTRY_BUDGET);
-    result->entryMS=(CACurrentMediaTime()-start)*1000;
 }
 
-static void inspectFile(PSGameFolder *result, NSURL *root, BOOL archive, NSObject *target, void *libraries) {
+static void inspectFile(PSGameFolder *result, NSURL *root, BOOL archive, NSObject *target) {
     NSString *name=archive ? @"GameDataEbl.bdt" : @"DarkSoulsII.exe";
     NSURL *file=[root URLByAppendingPathComponent:name isDirectory:0];
     result->message=archive ? @"Archive unavailable" : @"EXE unavailable";
@@ -125,7 +77,7 @@ static void inspectFile(PSGameFolder *result, NSURL *root, BOOL archive, NSObjec
         long long size=lseek(fd,0,SEEK_END);
         uint8_t pages[3*PS_GAME_PAGE];
         if (!archive) {
-            @autoreleasepool { loadImage(result,target,fd,size,libraries); }
+            @autoreleasepool { loadImage(result,target,fd,size); }
         } else {
             result->message=@"Archive size differs";
             for (unsigned index=0;index<3;++index) {
@@ -144,24 +96,29 @@ static void inspectFile(PSGameFolder *result, NSURL *root, BOOL archive, NSObjec
     }];
 }
 
-static BOOL readSteamClientFile(NSURL *root,PSLaunchImage *game) {
+static BOOL runWithSteamClient(NSURL *root, PSLaunchImage *game, BOOL (^body)(void)) {
     NSURL *file=[root URLByAppendingPathComponent:@"steamclient64.dll" isDirectory:0];
     if (!file) return 0;
-    __block BOOL ok=0;
+    __block BOOL opened=0;
     NSFileCoordinator *coordinator=[NSFileCoordinator new];
     [coordinator coordinateReadingItemAtURL:file options:0 error:0 byAccessor:^(NSURL *url){
         if (!url.isFileURL || !url.fileSystemRepresentation) return;
         int fd=open(url.fileSystemRepresentation,O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
         if (fd<0) return;
         long long size=lseek(fd,0,SEEK_END);
-        if (size>4096 && (uint64_t)size<=sizeof game->clientFile &&
-            readAt(fd,0,game->clientFile,(unsigned)size)) {
+        if (size>4096 && (uint64_t)size<=PS_CLIENT_MAX_BYTES &&
+            readAt(fd,0,game->clientHeader,sizeof game->clientHeader)) {
             game->clientLength=(unsigned)size;
-            ok=1;
+            game->clientFd=fd;
+            game->readClient=readAt;
+            opened=1;
+            body();
+            game->clientFd=-1;
+            game->readClient=0;
         }
         close(fd);
     }];
-    return ok;
+    return opened;
 }
 
 // Called roughly 500 times per launch. Cancellation stays responsive here,
@@ -258,16 +215,12 @@ static int gameProgress(void *opaque,uint64_t steps) {
         message=@"Pick folder again";
         return;
     }
-    double start=CACurrentMediaTime();
     @autoreleasepool {
-        __attribute__((objc_precise_lifetime)) NSMutableData *libraries=full ? [NSMutableData dataWithLength:PSGroupSize()] : nil;
-        if (libraries.mutableBytes) readLibraries(root,libraries.mutableBytes);
-        inspectFile(self,root,0,target,libraries.mutableBytes);
+        inspectFile(self,root,0,target);
     }
-    if (imageOK) inspectFile(self,root,1,target,0);
-    milliseconds=(CACurrentMediaTime()-start)*1000;
+    if (imageOK) inspectFile(self,root,1,target);
     if (imageOK && pages==3 && passed) {
-        stage=7;
+        stage=6;
         if (installedGame && selection) [PSGameFolder useInstalledFolder:0];
         saved=installedGame || (restored && !stale);
         if (!saved) {
@@ -294,7 +247,6 @@ static int gameProgress(void *opaque,uint64_t steps) {
 }
 - (void)launchDirect:(NSObject *)target {
     attempting=1;
-    nativeDirect=1;
     clientOK=0;
     clientMS=0;
     message=@"Could not allocate game memory";
@@ -321,18 +273,18 @@ static int gameProgress(void *opaque,uint64_t steps) {
         }
         BOOL haveClient=0;
         if (root.isFileURL && (local || [root startAccessingSecurityScopedResource])) {
-            haveClient=readSteamClientFile(root,staged);
+            haveClient=runWithSteamClient(root,staged,^BOOL{
+                if (__atomic_load_n(&self->cancelled,__ATOMIC_RELAXED)) return 0;
+                [self->observer performSelectorOnMainThread:@selector(launchWillVerify:) withObject:self waitUntilDone:0];
+                self->staged->cpu.sample=sampleClock;
+                double begin=CACurrentMediaTime();
+                self->clientOK=PSLaunchScholarDirect(self->staged,&self->launch,&self->nativeSession)!=0;
+                self->clientMS=(CACurrentMediaTime()-begin)*1000;
+                return self->clientOK;
+            });
             if (!local) [root stopAccessingSecurityScopedResource];
         }
         if (!haveClient) [PSGameFolder forgetSteam];
-        if (haveClient && !__atomic_load_n(&cancelled,__ATOMIC_RELAXED)) {
-            [observer performSelectorOnMainThread:@selector(launchWillVerify:) withObject:self waitUntilDone:0];
-            staged->cpu.sample=sampleClock;
-            arc4random_buf(staged->cpu.randomBytes,sizeof staged->cpu.randomBytes);
-            double begin=CACurrentMediaTime();
-            clientOK=PSLaunchScholarDirect(staged,&launch,&nativeSession)!=0;
-            clientMS=(CACurrentMediaTime()-begin)*1000;
-        }
     }
 #ifdef PS_AOT
     reachedAOT=clientOK && staged->reachedEntry;
@@ -501,17 +453,10 @@ static int gameProgress(void *opaque,uint64_t steps) {
     return [NSString stringWithString:text];
 }
 - (NSString *)summaryFor:(NSString *)source {
-    NSString *summary=[NSString stringWithFormat:
-        @"Game files %@, %@, step %u/7, archive %u/3, Guard fixtures %u/%u"
-         "\nScholar x64 %u steps, %.1f ms, stop %u, requested exit %u, isolated",
-        message ?: @"Unavailable",source ?: @"local",stage,pages,
-        guardChecks,PS_GUARD_TESTS,entry.steps,entryMS,entry.stop,entry.exitCode];
-    if (!passed || !groupOK || !presenceOK || !entryOK) {
-        summary=[NSString stringWithFormat:
-            @"%@\nGroup %u/4, file %u, step %u, FMOD %u, presence %u, opcode %u",
-            summary,group.mapped,group.file,group.step,group.stop,presence.stop,
-            entry.stop==PS_ENTRY_OPCODE ? entry.opcode : 0u];
-    }
-    return summary;
+    return [NSString stringWithFormat:
+        @"Game files %@, %@, step %u/6, EXE %u sections/%u relocs/%u imports, archive %u/3, Steam library %@",
+        message ?: @"Unavailable", source ?: @"local", stage,
+        image.sections, image.fixed, image.imports, pages,
+        [PSGameFolder hasSteamFolder] ? @"linked" : @"missing"];
 }
 @end

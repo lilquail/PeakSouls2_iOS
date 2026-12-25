@@ -52,11 +52,11 @@ void PSRecompLog(const char *fmt, ...) {
 // ---------------- global state ----------------
 
 static char g_game_dir[1024];
-static PSRecompSteamInfo g_steam;
+static PSNativeSteamSession g_steam;
 static int g_has_steam;
 
 const char *PSRecompGameDir(void) { return g_game_dir; }
-const PSRecompSteamInfo *PSRecompSteam(void) { return g_has_steam ? &g_steam : NULL; }
+const PSNativeSteamSession *PSRecompSteam(void) { return g_has_steam ? &g_steam : NULL; }
 
 // ---------------- host function table ----------------
 
@@ -64,43 +64,35 @@ static struct {
     gfn fn;
     const char *name;
 } g_host_fns[PS_RECOMP_MAX_HOSTFN];
-static int g_host_fn_count;
+static _Atomic int g_host_fn_count;
 
 uint64_t PSRecompHostFn(gfn fn, const char *name) {
     core_lock();
-    for (int i = 0; i < g_host_fn_count; i++) {
+    int count = atomic_load_explicit(&g_host_fn_count, memory_order_relaxed);
+    for (int i = 0; i < count; i++) {
         if (g_host_fns[i].fn == fn) {
             core_unlock();
             return PS_RECOMP_HOSTFN_BASE + 16ULL * (uint64_t)i;
         }
     }
-    if (g_host_fn_count >= PS_RECOMP_MAX_HOSTFN) {
+    if (count >= PS_RECOMP_MAX_HOSTFN) {
         core_unlock();
         PSRecompLog("[recomp] host function table full!\n");
         abort();
     }
-    int idx = g_host_fn_count++;
-    g_host_fns[idx].fn = fn;
-    g_host_fns[idx].name = name;
+    g_host_fns[count].fn = fn;
+    g_host_fns[count].name = name;
+    atomic_store_explicit(&g_host_fn_count, count + 1, memory_order_release);
     core_unlock();
-    return PS_RECOMP_HOSTFN_BASE + 16ULL * (uint64_t)idx;
+    return PS_RECOMP_HOSTFN_BASE + 16ULL * (uint64_t)count;
 }
 
 const char *PSRecompHostName(uint64_t addr) {
-    if (addr >= PS_RECOMP_HOSTFN_BASE && addr < PS_RECOMP_HOSTFN_BASE + 16ULL * (uint64_t)g_host_fn_count) {
+    int count = atomic_load_explicit(&g_host_fn_count, memory_order_acquire);
+    if (addr >= PS_RECOMP_HOSTFN_BASE && addr < PS_RECOMP_HOSTFN_BASE + 16ULL * (uint64_t)count) {
         return g_host_fns[(addr - PS_RECOMP_HOSTFN_BASE) / 16].name;
     }
     return NULL;
-}
-
-// ---------------- translated DLL modules ----------------
-
-#define MAX_MODULES 32
-static const GModule *g_modules[MAX_MODULES];
-static int g_module_count;
-
-void rt_register_module(const GModule *m) {
-    if (g_module_count < MAX_MODULES) g_modules[g_module_count++] = m;
 }
 
 // ---------------- fast indirect dispatch ----------------
@@ -132,8 +124,8 @@ static uint32_t g_func_ht_mask;
 #define TRAMP_CACHE_SIZE (1u << TRAMP_CACHE_BITS)
 typedef struct {
     _Atomic uint64_t seq;
-    uint64_t addr;
-    gfn fn;
+    _Atomic uint64_t addr;
+    _Atomic uintptr_t fn;
 } TrampCacheSlot;
 static TrampCacheSlot g_tramp_cache[TRAMP_CACHE_SIZE];
 
@@ -173,10 +165,11 @@ static inline gfn tramp_cache_get(uint64_t addr) {
     TrampCacheSlot *s = &g_tramp_cache[hash_addr(addr, TRAMP_CACHE_SIZE - 1u)];
     uint64_t s1 = atomic_load_explicit(&s->seq, memory_order_acquire);
     if (s1 & 1u) return NULL;
-    uint64_t a = s->addr;
-    gfn fn = s->fn;
-    uint64_t s2 = atomic_load_explicit(&s->seq, memory_order_acquire);
-    return (s1 == s2 && a == addr) ? fn : NULL;
+    uint64_t a = atomic_load_explicit(&s->addr, memory_order_relaxed);
+    uintptr_t fn_raw = atomic_load_explicit(&s->fn, memory_order_relaxed);
+    atomic_thread_fence(memory_order_acquire);
+    uint64_t s2 = atomic_load_explicit(&s->seq, memory_order_relaxed);
+    return (s1 == s2 && a == addr) ? (gfn)fn_raw : NULL;
 }
 
 static inline void tramp_cache_put(uint64_t addr, gfn fn) {
@@ -185,11 +178,12 @@ static inline void tramp_cache_put(uint64_t addr, gfn fn) {
     uint64_t cur = atomic_load_explicit(&s->seq, memory_order_relaxed);
     if (cur & 1u) return;
     if (!atomic_compare_exchange_strong_explicit(
-            &s->seq, &cur, cur + 1u, memory_order_acquire, memory_order_relaxed)) {
+            &s->seq, &cur, cur + 1u, memory_order_acq_rel, memory_order_relaxed)) {
         return;
     }
-    s->addr = addr;
-    s->fn = fn;
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&s->addr, addr, memory_order_relaxed);
+    atomic_store_explicit(&s->fn, (uintptr_t)fn, memory_order_relaxed);
     atomic_store_explicit(&s->seq, cur + 2u, memory_order_release);
 }
 
@@ -265,21 +259,7 @@ static inline gfn find_guest_func(uint64_t addr) {
         }
         return g_func_bitmap ? ht_lookup(addr) : find_in(gfuncs, ngfuncs, addr);
     }
-    for (int i = 0; i < g_module_count; i++) {
-        const GModule *m = g_modules[i];
-        if (addr >= m->base && addr < m->base + m->size)
-            return find_in(m->funcs, m->nfuncs, addr);
-    }
     return NULL;
-}
-
-void rt_module_call(CPU *c, const GModule *m, uint64_t addr) {
-    gfn fn = find_in(m->funcs, m->nfuncs, addr);
-    if (!fn) {
-        PSRecompLog("[recomp] missing export in module %s at 0x%llx\n", m->name, (unsigned long long)addr);
-        abort();
-    }
-    fn(c);
 }
 
 static uint64_t follow_arxan_trampoline(uint64_t addr) {
@@ -376,20 +356,24 @@ static inline int inline_return_site(uint64_t target) {
     return is_call_return_site(target) && !(g_func_bitmap ? has_guest_func(target) : (find_guest_func(target) != NULL));
 }
 
+static gfn resolve_trampoline(uint64_t target) {
+    gfn fn = tramp_cache_get(target);
+    if (fn) return fn;
+    uint64_t resolved = follow_arxan_trampoline(target);
+    if (resolved) {
+        fn = find_guest_func(resolved);
+        if (fn) tramp_cache_put(target, fn);
+    }
+    return fn;
+}
+
 void rt_arxan_ret(CPU *c, uint64_t target) {
     for (;;) {
         if (resumes_native_caller(c, target)) return;
         gfn fn = find_guest_func(target);
         if (!fn) {
             if (is_call_return_site(target)) return;
-            fn = tramp_cache_get(target);
-            if (!fn) {
-                uint64_t resolved = follow_arxan_trampoline(target);
-                if (resolved) {
-                    fn = find_guest_func(resolved);
-                    if (fn) tramp_cache_put(target, fn);
-                }
-            }
+            fn = resolve_trampoline(target);
         }
         if (!fn) {
             if (target >= gimage_base && target < gimage_base + gimage_size) {
@@ -416,40 +400,12 @@ void rt_arxan_ret(CPU *c, uint64_t target) {
 void rt_arxan_ret_tail(CPU *c) {
     uint64_t target = c->ret_target;
     if (resumes_native_caller(c, target)) return;
-    // Fast path for normal Arxan returns (~230M+ calls): 1-bit bitmap check +
-    // call-site check returns immediately with zero hash/binary-search probes.
-    if (g_func_bitmap && __builtin_expect(!has_guest_func(target), 1)) {
-        if (__builtin_expect(is_call_return_site(target), 1)) return;
-        gfn tfn = tramp_cache_get(target);
-        if (!tfn) {
-            uint64_t resolved = follow_arxan_trampoline(target);
-            if (resolved) {
-                tfn = find_guest_func(resolved);
-                if (tfn) tramp_cache_put(target, tfn);
-            }
-        }
-        if (!tfn) return;
-        uint64_t next_on_stack = rds64(c->rsp);
-        if (next_on_stack < gimage_base || next_on_stack >= gimage_base + gimage_size ||
-            (next_on_stack == c->resume_at && c->rsp + 8 == c->resume_rsp) || inline_return_site(next_on_stack)) {
-            __attribute__((musttail)) return tfn(c);
-        }
-        rt_arxan_ret(c, target);
-        return;
-    }
     gfn fn = find_guest_func(target);
-    if (!fn) {
-        if (is_call_return_site(target)) return;
-        fn = tramp_cache_get(target);
-        if (!fn) {
-            uint64_t resolved = follow_arxan_trampoline(target);
-            if (resolved) {
-                fn = find_guest_func(resolved);
-                if (fn) tramp_cache_put(target, fn);
-            }
-        }
+    if (__builtin_expect(!fn, 1)) {
+        if (__builtin_expect(is_call_return_site(target), 1)) return;
+        fn = resolve_trampoline(target);
+        if (!fn) return;
     }
-    if (!fn) return;
     // Pure tail-call if this is a jump-chain (no continuation waiting to be popped),
     // otherwise run continuation loop.
     uint64_t next_on_stack = rds64(c->rsp);
@@ -475,20 +431,9 @@ void call_ind_tail(CPU *c) {
         return;
     }
     gfn fn = find_guest_func(target);
+    if (!fn) fn = resolve_trampoline(target);
     if (fn) {
         __attribute__((musttail)) return fn(c);
-    }
-    fn = tramp_cache_get(target);
-    if (fn) {
-        __attribute__((musttail)) return fn(c);
-    }
-    uint64_t resolved = follow_arxan_trampoline(target);
-    if (resolved) {
-        fn = find_guest_func(resolved);
-        if (fn) {
-            tramp_cache_put(target, fn);
-            __attribute__((musttail)) return fn(c);
-        }
     }
     call_ind_slow(c, target);
 }
@@ -532,8 +477,9 @@ void call_ind_slow(CPU *c, uint64_t target) {
     // Fast-path synthetic host function & D3D11 COM thunk ranges before probing
     // guest function tables or the 96 KiB Arxan trampoline cache (avoids 2x LDAR).
     if (__builtin_expect(target >= 0x600000000000ULL, 1)) {
+        int count = atomic_load_explicit(&g_host_fn_count, memory_order_acquire);
         if (target >= PS_RECOMP_HOSTFN_BASE &&
-            target < PS_RECOMP_HOSTFN_BASE + 16ULL * (uint64_t)g_host_fn_count) {
+            target < PS_RECOMP_HOSTFN_BASE + 16ULL * (uint64_t)count) {
             uint64_t idx = (target - PS_RECOMP_HOSTFN_BASE) / 16ULL;
             g_host_fns[idx].fn(c);
             c->rsp += 8;
@@ -544,23 +490,10 @@ void call_ind_slow(CPU *c, uint64_t target) {
         }
     }
     gfn fn = find_guest_func(target);
+    if (!fn) fn = resolve_trampoline(target);
     if (fn) {
         fn(c);
         return;
-    }
-    fn = tramp_cache_get(target);
-    if (fn) {
-        fn(c);
-        return;
-    }
-    uint64_t resolved = follow_arxan_trampoline(target);
-    if (resolved) {
-        fn = find_guest_func(resolved);
-        if (fn) {
-            tramp_cache_put(target, fn);
-            fn(c);
-            return;
-        }
     }
     if (PSRecompUnknownCall && PSRecompUnknownCall(c, target)) {
         return;
@@ -1064,7 +997,7 @@ uint64_t PSRecompGuestCall(CPU *c, uint64_t addr, int nargs, const uint64_t *arg
     return c->rax;
 }
 
-void PSRecompInit(const char *game_dir, const PSRecompSteamInfo *steam) {
+void PSRecompInit(const char *game_dir, const PSNativeSteamSession *steam) {
     if (game_dir) {
         snprintf(g_game_dir, sizeof g_game_dir, "%s", game_dir);
     }

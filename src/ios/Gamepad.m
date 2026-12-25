@@ -535,10 +535,6 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
     return !_touchLayer.hidden;
 }
 
-- (BOOL)hardwareControllerConnected {
-    return _hwConnected;
-}
-
 - (void)resetTouchInputs {
     for (unsigned s = 0; s < PS_MAX_TOUCHES; s++) {
         _touchIds[s] = nil;
@@ -588,6 +584,15 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
         [self refreshVisibility];
     }
     if (_active) [self publishState];
+}
+
+static void layoutDiamond(UIButton *top, UIButton *bot, UIButton *left, UIButton *right,
+                          double cx, double cy, double step, double sz) {
+    double h = sz * 0.5;
+    top.frame   = (CGRect){{cx - h, cy - step - h}, {sz, sz}};
+    bot.frame   = (CGRect){{cx - h, cy + step - h}, {sz, sz}};
+    left.frame  = (CGRect){{cx - step - h, cy - h}, {sz, sz}};
+    right.frame = (CGRect){{cx + step - h, cy - h}, {sz, sz}};
 }
 
 - (void)layoutForBounds:(CGRect)bounds safe:(UIEdgeInsets)safe {
@@ -640,19 +645,13 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
         double step = fs * 0.90;
         double fcx = right - step - fs * 0.5 - 4.0;
         double fcy = row1Top + row1H * 0.5;
-        _btns[4].frame = (CGRect){{fcx - fs * 0.5, fcy + step - fs * 0.5}, {fs, fs}};             // A
-        _btns[5].frame = (CGRect){{fcx + step - fs * 0.5, fcy - fs * 0.5}, {fs, fs}};             // B
-        _btns[6].frame = (CGRect){{fcx - step - fs * 0.5, fcy - fs * 0.5}, {fs, fs}};             // X
-        _btns[7].frame = (CGRect){{fcx - fs * 0.5, fcy - step - fs * 0.5}, {fs, fs}};             // Y
+        layoutDiamond(_btns[7], _btns[4], _btns[6], _btns[5], fcx, fcy, step, fs);
 
         // Row 2: D-pad on left, L3/R3 center, Right Analog Stick (camera) on right
         double dstep = ds * 0.96;
         double dcx = left + dstep + ds * 0.5 + 2.0;
         double dcy = row2Top + row2H * 0.5;
-        _btns[0].frame = (CGRect){{dcx - ds * 0.5, dcy - dstep - ds * 0.5}, {ds, ds}};            // UP
-        _btns[1].frame = (CGRect){{dcx - ds * 0.5, dcy + dstep - ds * 0.5}, {ds, ds}};            // DOWN
-        _btns[2].frame = (CGRect){{dcx - dstep - ds * 0.5, dcy - ds * 0.5}, {ds, ds}};            // LEFT
-        _btns[3].frame = (CGRect){{dcx + dstep - ds * 0.5, dcy - ds * 0.5}, {ds, ds}};            // RIGHT
+        layoutDiamond(_btns[0], _btns[1], _btns[2], _btns[3], dcx, dcy, dstep, ds);
 
         double rStickY = row2Top + (row2H - stick) * 0.5;
         [_rightStick layoutStick:(CGRect){{right - stick - 4.0, rStickY}, {stick, stick}}];
@@ -682,10 +681,7 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
         double dstep = ds * 0.94;
         double dcx = left + dstep + ds * 0.5 + 2.0;
         double dcy = shY + shH + 12.0 + dstep + ds * 0.5;
-        _btns[0].frame = (CGRect){{dcx - ds * 0.5, dcy - dstep - ds * 0.5}, {ds, ds}};            // UP
-        _btns[1].frame = (CGRect){{dcx - ds * 0.5, dcy + dstep - ds * 0.5}, {ds, ds}};            // DOWN
-        _btns[2].frame = (CGRect){{dcx - dstep - ds * 0.5, dcy - ds * 0.5}, {ds, ds}};            // LEFT
-        _btns[3].frame = (CGRect){{dcx + dstep - ds * 0.5, dcy - ds * 0.5}, {ds, ds}};            // RIGHT
+        layoutDiamond(_btns[0], _btns[1], _btns[2], _btns[3], dcx, dcy, dstep, ds);
 
         [_leftStick layoutStick:(CGRect){{left + 4.0, bottom - stick - 8.0}, {stick, stick}}];
 
@@ -693,10 +689,7 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
         double fstep = fs * 0.86;
         double fcx = right - fstep - fs * 0.5 - 4.0;
         double fcy = shY + shH + 10.0 + fstep + fs * 0.5;
-        _btns[4].frame = (CGRect){{fcx - fs * 0.5, fcy + fstep - fs * 0.5}, {fs, fs}};            // A
-        _btns[5].frame = (CGRect){{fcx + fstep - fs * 0.5, fcy - fs * 0.5}, {fs, fs}};            // B
-        _btns[6].frame = (CGRect){{fcx - fstep - fs * 0.5, fcy - fs * 0.5}, {fs, fs}};            // X
-        _btns[7].frame = (CGRect){{fcx - fs * 0.5, fcy - fstep - fs * 0.5}, {fs, fs}};            // Y
+        layoutDiamond(_btns[7], _btns[4], _btns[6], _btns[5], fcx, fcy, fstep, fs);
 
         [_rightStick layoutStick:(CGRect){{right - rstick - 6.0, bottom - rstick - 6.0}, {rstick, rstick}}];
 

@@ -12,7 +12,6 @@
 #include <unistd.h>
 
 extern int PSRecompReserveImage(void);
-extern uint64_t mach_continuous_time(void);
 typedef struct { uint32_t _os_unfair_lock_opaque; } ps_ios_unfair_lock_t;
 extern void os_unfair_lock_lock(ps_ios_unfair_lock_t *lock);
 extern void os_unfair_lock_unlock(ps_ios_unfair_lock_t *lock);
@@ -31,12 +30,7 @@ static unsigned g_log_pos, g_log_len;
 static uint64_t g_log_t0_ns;
 static char g_last_crash[512];
 static _Atomic unsigned g_fault_count;
-
-static uint64_t log_now_ns(void) {
-    struct timespec ts = {0, 0};
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-}
+static _Atomic unsigned g_fault_ready;
 
 static void log_spin_lock(void) {
     os_unfair_lock_lock(&g_log_lock);
@@ -70,8 +64,9 @@ void PSAOTLogBegin(const char *path) {
     log_spin_lock();
     g_log_pos = 0;
     g_log_len = 0;
-    g_log_t0_ns = log_now_ns();
+    g_log_t0_ns = PSRecompMonotonicNs();
     g_last_crash[0] = '\0';
+    atomic_store_explicit(&g_fault_ready, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_fault_count, 0u, memory_order_relaxed);
     log_spin_unlock();
 
@@ -85,7 +80,7 @@ void PSAOTLogBegin(const char *path) {
 void PSAOTLogLine(const char *tag, const char *msg) {
     if (!tag) tag = "log";
     if (!msg) msg = "";
-    uint64_t now = log_now_ns();
+    uint64_t now = PSRecompMonotonicNs();
     uint64_t elapsed_ms = (g_log_t0_ns && now >= g_log_t0_ns) ? ((now - g_log_t0_ns) / 1000000ULL) : 0ULL;
     char line[512];
     int n = snprintf(line, sizeof line, "[+%llu.%02llus][%s] %s\n",
@@ -126,7 +121,7 @@ unsigned PSAOTLogRead(char *out, unsigned capacity) {
 unsigned PSAOTLastCrash(char *out, unsigned capacity) {
     if (!out || !capacity) return 0;
     out[0] = '\0';
-    if (!atomic_load_explicit(&g_fault_count, memory_order_acquire)) return 0;
+    if (!atomic_load_explicit(&g_fault_ready, memory_order_acquire)) return 0;
     unsigned i = 0;
     while (i + 1u < capacity && g_last_crash[i]) {
         out[i] = g_last_crash[i];
@@ -372,6 +367,7 @@ static void kuser_fault_handler(int sig, siginfo_t *info, void *uctx) {
         if (copy_len >= sizeof g_last_crash) copy_len = sizeof g_last_crash - 1u;
         for (unsigned i = 0; i < copy_len; ++i) g_last_crash[i] = msg[i];
         g_last_crash[copy_len] = '\0';
+        atomic_store_explicit(&g_fault_ready, 1u, memory_order_release);
     }
 
     if (can_unwind) {
@@ -414,8 +410,7 @@ void PSAOTExit(unsigned code) {
 int PSAOTCanReuse(void) {
     return (int)atomic_load(&reusable);
 }
-void PSAOTResetSession(void) {
-    if (!atomic_load(&reusable)) return;
+static void reset_session_now(void) {
     PSRecompFmodReset();
     PSRecompWin32Reset();
     PSRecompResetImage();
@@ -424,6 +419,10 @@ void PSAOTResetSession(void) {
     atomic_store(&exiting, 0);
     atomic_store(&status, 0);
     atomic_flag_clear(&launched);
+}
+void PSAOTResetSession(void) {
+    if (!atomic_exchange(&reusable, 0)) return;
+    reset_session_now();
 }
 void PSAOTSetGamepad(uint8_t connected, uint16_t buttons, uint8_t lt, uint8_t rt,
                      int16_t lx, int16_t ly, int16_t rx, int16_t ry) {
@@ -442,8 +441,8 @@ void PSAOTSetGamepad(uint8_t connected, uint16_t buttons, uint8_t lt, uint8_t rt
 int PSAOTRun(const char *game, const char *saves, const char *work, uint64_t user, unsigned app,
              const uint8_t *ticket, unsigned length, void *graphics, const unsigned *cancel,
              unsigned *exitCode) {
-    PSRecompSteamInfo session={0};
-    if (!user || app!=335300 || !ticket || length<50 || length>sizeof session.ticket)
+    PSNativeSteamSession session={0};
+    if (!user || app!=PS_SCHOLAR_APP_ID || !ticket || length<50 || length>sizeof session.ticket)
         return PS_AOT_SESSION;
     if (!PSRecompReserveImage()) return PS_AOT_ADDRESS;
     char path[1100];
@@ -460,32 +459,27 @@ int PSAOTRun(const char *game, const char *saves, const char *work, uint64_t use
     atomic_store(&status, 0);
     atomic_store(&reusable, 0);
     g_last_crash[0] = '\0';
+    atomic_store(&g_fault_ready, 0u);
     atomic_store(&g_fault_count, 0u);
     cancelFlag=cancel;
-    session.steam_id=user;
-    session.app_id=app;
-    session.ticket_len=length;
+    session.steamId=user;
+    session.appId=app;
+    session.ticketLength=length;
     memcpy(session.ticket,ticket,length);
     PSRecompSetD3D11Runtime(graphics);
     PSAOTLogLine("aot", "PSRecompInit");
     PSRecompInit(game,&session);
-    for (volatile uint8_t *p=session.ticket;p<session.ticket+length;p++) *p=0;
+    PSClearPrivate(session.ticket, length);
     PSAOTLogLine("aot", "PSRecompLoadImage");
     if (!PSRecompLoadImage(path)) {
         PSAOTLogLine("aot", "PSRecompLoadImage failed");
-        PSRecompFmodReset();
-        PSRecompWin32Reset();
-        PSRecompResetImage();
-        atomic_flag_clear(&launched);
+        reset_session_now();
         return PS_AOT_IMAGE;
     }
     CPU *cpu=PSRecompCreateCPU(8u<<20);
     if (!cpu) {
         PSAOTLogLine("aot", "PSRecompCreateCPU failed");
-        PSRecompFmodReset();
-        PSRecompWin32Reset();
-        PSRecompResetImage();
-        atomic_flag_clear(&launched);
+        reset_session_now();
         return PS_AOT_STACK;
     }
     PSRecompThreadState *ts=PSRecompThread(cpu);

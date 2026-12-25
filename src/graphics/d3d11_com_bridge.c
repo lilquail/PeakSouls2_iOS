@@ -10,7 +10,7 @@ enum {
     IFACE_FACTORY    = 1,
     IFACE_ADAPTER    = 2,
     IFACE_OUTPUT     = 3,
-    IFACE_SWAPCHAIN  = 4,
+    IFACE_SWAPCHAIN  = PS_D3D11_IFACE_SWAPCHAIN,
     IFACE_DXGI_DEV   = 5,
     IFACE_DEVICE     = 6,
     IFACE_CONTEXT    = PS_D3D11_IFACE_CONTEXT,
@@ -30,6 +30,7 @@ static PSD3D11MappedEntry *map_find(PSD3D11ComBridge *b, PSHandleId id) {
 }
 
 static void map_set(PSD3D11ComBridge *b, PSHandleId id, void *host_ptr, uint32_t size) {
+    if (b->direct_host_mem) return;
     PSD3D11MappedEntry *e = map_find(b, id);
     if (!e) {
         for (uint32_t i = 0; i < PS_D3D11_MAX_MAPPED; ++i) {
@@ -44,6 +45,7 @@ static void map_set(PSD3D11ComBridge *b, PSHandleId id, void *host_ptr, uint32_t
 }
 
 static void map_clear(PSD3D11ComBridge *b, PSHandleId id) {
+    if (b->direct_host_mem) return;
     PSD3D11MappedEntry *e = map_find(b, id);
     if (e) {
         e->id = 0;
@@ -93,9 +95,9 @@ uint64_t PSD3D11ComHandleToGuestEx(const PSD3D11ComBridge *b, PSHandleId id) {
     // Reused IDs can refer to a different interface than the previous object.
     if (b && b->direct_host_mem && b->obj_base && b->obj_base != PS_D3D11_OBJ_BASE) {
         const PSD3D11Object *obj = PSD3D11GetObject(b->rt, id);
-        if (!obj || !b->mem.write_mem) return 0;
+        if (!obj) return 0;
         uint64_t table = cb_vtbl_base(b) + (uint64_t)kind_to_iface(obj->kind) * 0x1000ULL;
-        if (!b->mem.write_mem(b->mem.user, va, &table, sizeof table)) return 0;
+        cb_copy((void *)(uintptr_t)va, &table, sizeof table);
     }
     return va;
 }
@@ -104,14 +106,6 @@ PSHandleId PSD3D11ComGuestToHandleEx(const PSD3D11ComBridge *b, uint64_t va) {
     uint64_t off = va - cb_obj_base(b);
     if (__builtin_expect(off >= (uint64_t)PS_D3D11_MAX_OBJECTS * 16ULL || (off & 15ULL) != 0, 0)) return 0;
     return (PSHandleId)(off >> 4);
-}
-
-uint64_t PSD3D11ComHandleToGuest(PSHandleId id) {
-    return PSD3D11ComHandleToGuestEx(NULL, id);
-}
-
-PSHandleId PSD3D11ComGuestToHandle(uint64_t va) {
-    return PSD3D11ComGuestToHandleEx(NULL, va);
 }
 
 int PSD3D11ComIsThunk(uint64_t ip) {
@@ -376,6 +370,78 @@ static uint32_t query_command(PSD3D11ComBridge *b, uint32_t slot, const uint64_t
     return PS_S_OK;
 }
 
+// Publish a newly created handle to guest memory, releasing it on write failure.
+static uint32_t publish_handle(PSD3D11ComBridge *b, uint64_t out_va, uint32_t hr, PSHandleId id) {
+    if (hr != PS_S_OK) return hr;
+    uint64_t va = PSD3D11ComHandleToGuestEx(b, id);
+    if ((id && !va) || !wr_u64(b, out_va, va)) {
+        if (id) PSD3D11Release(b->rt, id);
+        return PS_E_INVALIDARG;
+    }
+    return PS_S_OK;
+}
+
+// Pack/unpack Win64 D3D11_SRV_DESC / D3D11_RTV_DESC / D3D11_DSV_DESC <-> canonical PSD3D11ViewDesc.
+static int unpack_win64_view_desc(PSD3D11ComBridge *b, uint32_t slot, uint64_t va, PSD3D11ViewDesc *out) {
+    uint32_t raw[6] = {0};
+    size_t bytes = (slot == 9) ? 20u : 24u; // RTV has 5 DWORDs; SRV & DSV have 6 DWORDs
+    if (!rd_mem(b, va, raw, bytes)) return 0;
+    cb_zero(out, sizeof(*out));
+    out->Format = raw[0];
+    if (slot == 7) { // SRV
+        out->ViewDimension = raw[1];
+        out->FirstMip = raw[2];
+        out->MipCount = raw[3];
+        if (raw[1] == 11u) { // BUFFEREX
+            out->Flags = raw[4];
+        } else {
+            out->FirstSlice = raw[4];
+            out->SliceCount = raw[5];
+        }
+    } else if (slot == 9) { // RTV
+        out->ViewDimension = raw[1];
+        out->FirstMip = raw[2];
+        out->MipCount = 1u;
+        out->FirstSlice = raw[3];
+        out->SliceCount = raw[4];
+    } else { // DSV (slot 10): DSV ViewDimension 1..6 maps to SRV/RTV 2..7; Flags sits at raw[2]
+        if (raw[1] < 1u || raw[1] > 6u) return 0;
+        out->ViewDimension = raw[1] + 1u;
+        out->Flags = raw[2];
+        out->FirstMip = raw[3];
+        out->MipCount = 1u;
+        out->FirstSlice = raw[4];
+        out->SliceCount = raw[5];
+    }
+    return 1;
+}
+
+static void pack_win64_view_desc(PSObjKind kind, const PSD3D11ViewDesc *v, uint32_t raw[6], size_t *bytes_out) {
+    cb_zero(raw, 24u);
+    raw[0] = v->Format;
+    if (kind == PS_OBJ_SRV) {
+        raw[1] = v->ViewDimension;
+        raw[2] = v->FirstMip;
+        raw[3] = v->MipCount;
+        if (v->ViewDimension == 11u) raw[4] = v->Flags;
+        else { raw[4] = v->FirstSlice; raw[5] = v->SliceCount; }
+        *bytes_out = 24u;
+    } else if (kind == PS_OBJ_RTV) {
+        raw[1] = v->ViewDimension;
+        raw[2] = v->FirstMip;
+        raw[3] = v->FirstSlice;
+        raw[4] = v->SliceCount;
+        *bytes_out = 20u;
+    } else { // DSV
+        raw[1] = v->ViewDimension > 0u ? (v->ViewDimension - 1u) : 0u;
+        raw[2] = v->Flags;
+        raw[3] = v->FirstMip;
+        raw[4] = v->FirstSlice;
+        raw[5] = v->SliceCount;
+        *bytes_out = 24u;
+    }
+}
+
 // ---- Per-interface COM Method Dispatchers ----
 
 static int dispatch_dxgi(PSD3D11ComBridge *b, uint32_t iface, uint32_t slot, PSHandleId self, uint64_t regs[16]) {
@@ -409,11 +475,7 @@ static int dispatch_dxgi(PSD3D11ComBridge *b, uint32_t iface, uint32_t slot, PSH
             } else {
                 hr = PS_E_NOINTERFACE;
             }
-            if (hr == PS_S_OK && !wr_u64(b, regs[PS_X64_R8], PSD3D11ComHandleToGuestEx(b, parent))) {
-                PSD3D11Release(b->rt, parent);
-                hr = PS_E_INVALIDARG;
-            }
-            regs[PS_X64_RAX] = hr;
+            regs[PS_X64_RAX] = publish_handle(b, regs[PS_X64_R8], hr, parent);
             return 1;
         }
     }
@@ -423,8 +485,7 @@ static int dispatch_dxgi(PSD3D11ComBridge *b, uint32_t iface, uint32_t slot, PSH
         if (slot == 7) { // EnumAdapters(idx, ppAdapter)
             PSHandleId ad = 0;
             uint32_t hr = PSDxgiEnumAdapters(b->rt, self, (uint32_t)regs[PS_X64_RDX], &ad);
-            if (hr == PS_S_OK && !wr_u64(b, regs[PS_X64_R8], PSD3D11ComHandleToGuestEx(b, ad))) hr = PS_E_INVALIDARG;
-            regs[PS_X64_RAX] = hr;
+            regs[PS_X64_RAX] = publish_handle(b, regs[PS_X64_R8], hr, ad);
             return 1;
         }
         if (slot == 8) { // MakeWindowAssociation
@@ -445,8 +506,7 @@ static int dispatch_dxgi(PSD3D11ComBridge *b, uint32_t iface, uint32_t slot, PSH
             PSHandleId dev = PSD3D11ComGuestToHandleEx(b, regs[PS_X64_RDX]);
             PSHandleId sc = 0;
             uint32_t hr = PSDxgiCreateSwapChain(b->rt, self, dev, &d, &sc);
-            if (hr == PS_S_OK && !wr_u64(b, regs[PS_X64_R9], PSD3D11ComHandleToGuestEx(b, sc))) hr = PS_E_INVALIDARG;
-            regs[PS_X64_RAX] = hr;
+            regs[PS_X64_RAX] = publish_handle(b, regs[PS_X64_R9], hr, sc);
             return 1;
         }
     }
@@ -456,8 +516,7 @@ static int dispatch_dxgi(PSD3D11ComBridge *b, uint32_t iface, uint32_t slot, PSH
         if (slot == 7) { // EnumOutputs(idx, ppOutput)
             PSHandleId out = 0;
             uint32_t hr = PSDxgiEnumOutputs(b->rt, self, (uint32_t)regs[PS_X64_RDX], &out);
-            if (hr == PS_S_OK && !wr_u64(b, regs[PS_X64_R8], PSD3D11ComHandleToGuestEx(b, out))) hr = PS_E_INVALIDARG;
-            regs[PS_X64_RAX] = hr;
+            regs[PS_X64_RAX] = publish_handle(b, regs[PS_X64_R8], hr, out);
             return 1;
         }
         if (slot == 8) { // GetDesc(DXGI_ADAPTER_DESC*: 304 bytes on x64)
@@ -531,8 +590,7 @@ static int dispatch_dxgi(PSD3D11ComBridge *b, uint32_t iface, uint32_t slot, PSH
         if (slot == 7) { // GetAdapter(ppAdapter)
             PSHandleId ad = 0;
             uint32_t hr = PSDxgiDeviceGetAdapter(b->rt, self, &ad);
-            if (hr == PS_S_OK && !wr_u64(b, regs[PS_X64_RDX], PSD3D11ComHandleToGuestEx(b, ad))) hr = PS_E_INVALIDARG;
-            regs[PS_X64_RAX] = hr;
+            regs[PS_X64_RAX] = publish_handle(b, regs[PS_X64_RDX], hr, ad);
             return 1;
         }
     }
@@ -551,8 +609,7 @@ static int dispatch_dxgi(PSD3D11ComBridge *b, uint32_t iface, uint32_t slot, PSH
                 return 1;
             }
             uint32_t hr = PSDxgiSwapChainGetBuffer(b->rt, self, (uint32_t)regs[PS_X64_RDX], iid, &tex);
-            if (hr == PS_S_OK && !wr_u64(b, regs[PS_X64_R9], PSD3D11ComHandleToGuestEx(b, tex))) hr = PS_E_INVALIDARG;
-            regs[PS_X64_RAX] = hr;
+            regs[PS_X64_RAX] = publish_handle(b, regs[PS_X64_R9], hr, tex);
             return 1;
         }
         if (slot == 10) { // SetFullscreenState(Fullscreen, pTarget)
@@ -661,19 +718,10 @@ static int dispatch_child(PSD3D11ComBridge *b, uint32_t iface, uint32_t slot, PS
                 return 1;
             }
             if (slot == 8) { // ID3D11*View::GetDesc
-                PSD3D11ViewDesc out = o->u.view;
-                // The normalized internal view has four payload words. A Win64
-                // RTV only has three. A DSV places Flags before those words.
-                size_t bytes = sizeof(out);
-                if (o->kind == PS_OBJ_RTV) bytes = offsetof(PSD3D11ViewDesc, Param3);
-                if (o->kind == PS_OBJ_DSV) {
-                    --out.ViewDimension;
-                    out.Param3 = o->u.view.Param2;
-                    out.Param2 = o->u.view.Param1;
-                    out.Param1 = o->u.view.Param0;
-                    out.Param0 = o->u.view.Param3;
-                }
-                if (regs[PS_X64_RDX]) wr_mem(b, regs[PS_X64_RDX], &out, bytes);
+                uint32_t raw[6];
+                size_t bytes = 0;
+                pack_win64_view_desc(o->kind, &o->u.view, raw, &bytes);
+                if (regs[PS_X64_RDX]) wr_mem(b, regs[PS_X64_RDX], raw, bytes);
                 regs[PS_X64_RAX] = 0;
                 return 1;
             }
@@ -729,8 +777,7 @@ static int dispatch_device(PSD3D11ComBridge *b, uint32_t slot, PSHandleId self, 
                 }
                 PSHandleId id = 0;
                 uint32_t hr = PSD3D11CreateBuffer(b->rt, self, &d, pinit, &id);
-                if (hr == PS_S_OK && !wr_u64(b, regs[PS_X64_R9], PSD3D11ComHandleToGuestEx(b, id))) hr = PS_E_INVALIDARG;
-                regs[PS_X64_RAX] = hr;
+                regs[PS_X64_RAX] = publish_handle(b, regs[PS_X64_R9], hr, id);
                 return 1;
             }
             case 4: { // CreateTexture1D
@@ -747,8 +794,7 @@ static int dispatch_device(PSD3D11ComBridge *b, uint32_t slot, PSHandleId self, 
                 }
                 PSHandleId id=0;
                 uint32_t hr=PSD3D11CreateTexture1D(b->rt,self,&d,data,&id);
-                if (hr == PS_S_OK && !wr_u64(b, regs[PS_X64_R9], PSD3D11ComHandleToGuestEx(b, id))) hr = PS_E_INVALIDARG;
-                regs[PS_X64_RAX] = hr;
+                regs[PS_X64_RAX] = publish_handle(b, regs[PS_X64_R9], hr, id);
                 return 1;
             }
             case 5: { // CreateTexture2D
@@ -765,8 +811,7 @@ static int dispatch_device(PSD3D11ComBridge *b, uint32_t slot, PSHandleId self, 
                 }
                 PSHandleId id=0;
                 uint32_t hr=PSD3D11CreateTexture2D(b->rt,self,&d,data,&id);
-                if (hr == PS_S_OK && !wr_u64(b, regs[PS_X64_R9], PSD3D11ComHandleToGuestEx(b, id))) hr = PS_E_INVALIDARG;
-                regs[PS_X64_RAX] = hr;
+                regs[PS_X64_RAX] = publish_handle(b, regs[PS_X64_R9], hr, id);
                 return 1;
             }
             case 6: { // CreateTexture3D
@@ -783,8 +828,7 @@ static int dispatch_device(PSD3D11ComBridge *b, uint32_t slot, PSHandleId self, 
                 }
                 PSHandleId id=0;
                 uint32_t hr=PSD3D11CreateTexture3D(b->rt,self,&d,data,&id);
-                if (hr == PS_S_OK && !wr_u64(b, regs[PS_X64_R9], PSD3D11ComHandleToGuestEx(b, id))) hr = PS_E_INVALIDARG;
-                regs[PS_X64_RAX] = hr;
+                regs[PS_X64_RAX] = publish_handle(b, regs[PS_X64_R9], hr, id);
                 return 1;
             }
             case 7:   // CreateShaderResourceView
@@ -794,14 +838,8 @@ static int dispatch_device(PSD3D11ComBridge *b, uint32_t slot, PSHandleId self, 
                 PSD3D11ViewDesc vd = {0};
                 const PSD3D11ViewDesc *pvd = NULL;
                 if (regs[PS_X64_R8]) {
-                    // RTV has three union words, DSV has a flags word before its union.
-                    size_t bytes = slot == 9 ? offsetof(PSD3D11ViewDesc, Param3) : sizeof(vd);
-                    if (!rd_mem(b, regs[PS_X64_R8], &vd, bytes)) { regs[PS_X64_RAX] = PS_E_INVALIDARG; return 1; }
-                    if (slot == 10) {
-                        if (vd.ViewDimension < 1 || vd.ViewDimension > 6) { regs[PS_X64_RAX] = PS_E_INVALIDARG; return 1; }
-                        ++vd.ViewDimension; // normalize to the shared SRV/RTV numbering
-                        uint32_t flags = vd.Param0;
-                        vd.Param0 = vd.Param1; vd.Param1 = vd.Param2; vd.Param2 = vd.Param3; vd.Param3 = flags;
+                    if (!unpack_win64_view_desc(b, slot, regs[PS_X64_R8], &vd)) {
+                        regs[PS_X64_RAX] = PS_E_INVALIDARG; return 1;
                     }
                     pvd = &vd;
                 }
@@ -809,8 +847,7 @@ static int dispatch_device(PSD3D11ComBridge *b, uint32_t slot, PSHandleId self, 
                 uint32_t hr = (slot == 7) ? PSD3D11CreateSRV(b->rt, self, res, pvd, &id) :
                               (slot == 9) ? PSD3D11CreateRTV(b->rt, self, res, pvd, &id) :
                                             PSD3D11CreateDSV(b->rt, self, res, pvd, &id);
-                if (hr == PS_S_OK && !wr_u64(b, regs[PS_X64_R9], PSD3D11ComHandleToGuestEx(b, id))) hr = PS_E_INVALIDARG;
-                regs[PS_X64_RAX] = hr;
+                regs[PS_X64_RAX] = publish_handle(b, regs[PS_X64_R9], hr, id);
                 return 1;
             }
             case 11: { // CreateInputLayout(pDescs, NumElements, pBytecode, Len, ppInputLayout)
@@ -841,8 +878,7 @@ static int dispatch_device(PSD3D11ComBridge *b, uint32_t slot, PSHandleId self, 
                 }
                 PSHandleId id = 0;
                 uint32_t hr = PSD3D11CreateInputLayout(b->rt, self, &ild, &id);
-                if (hr == PS_S_OK && !wr_u64(b, pp_out, PSD3D11ComHandleToGuestEx(b, id))) hr = PS_E_INVALIDARG;
-                regs[PS_X64_RAX] = hr;
+                regs[PS_X64_RAX] = publish_handle(b, pp_out, hr, id);
                 return 1;
             }
             case 12: // CreateVertexShader(pBytecode, Len, pClassLinkage, ppShader)
@@ -864,8 +900,7 @@ static int dispatch_device(PSD3D11ComBridge *b, uint32_t slot, PSHandleId self, 
                 PSHandleId id = 0;
                 uint32_t hr = (slot == 12) ? PSD3D11CreateVertexShader(b->rt, self, bc, len, &id)
                                            : PSD3D11CreatePixelShader(b->rt, self, bc, len, &id);
-                if (hr == PS_S_OK && !wr_u64(b, pp_sh, PSD3D11ComHandleToGuestEx(b, id))) hr = PS_E_INVALIDARG;
-                regs[PS_X64_RAX] = hr;
+                regs[PS_X64_RAX] = publish_handle(b, pp_sh, hr, id);
                 return 1;
             }
             case 20: { // CreateBlendState
@@ -873,8 +908,7 @@ static int dispatch_device(PSD3D11ComBridge *b, uint32_t slot, PSHandleId self, 
                 if (!rd_mem(b, regs[PS_X64_RDX], &d, sizeof(d)) || !regs[PS_X64_R8]) { regs[PS_X64_RAX] = PS_E_INVALIDARG; return 1; }
                 PSHandleId id = 0;
                 uint32_t hr = PSD3D11CreateBlendState(b->rt, self, &d, &id);
-                if (hr == PS_S_OK && !wr_u64(b, regs[PS_X64_R8], PSD3D11ComHandleToGuestEx(b, id))) hr = PS_E_INVALIDARG;
-                regs[PS_X64_RAX] = hr;
+                regs[PS_X64_RAX] = publish_handle(b, regs[PS_X64_R8], hr, id);
                 return 1;
             }
             case 21: { // CreateDepthStencilState
@@ -882,8 +916,7 @@ static int dispatch_device(PSD3D11ComBridge *b, uint32_t slot, PSHandleId self, 
                 if (!rd_mem(b, regs[PS_X64_RDX], &d, sizeof(d)) || !regs[PS_X64_R8]) { regs[PS_X64_RAX] = PS_E_INVALIDARG; return 1; }
                 PSHandleId id = 0;
                 uint32_t hr = PSD3D11CreateDepthStencilState(b->rt, self, &d, &id);
-                if (hr == PS_S_OK && !wr_u64(b, regs[PS_X64_R8], PSD3D11ComHandleToGuestEx(b, id))) hr = PS_E_INVALIDARG;
-                regs[PS_X64_RAX] = hr;
+                regs[PS_X64_RAX] = publish_handle(b, regs[PS_X64_R8], hr, id);
                 return 1;
             }
             case 22: { // CreateRasterizerState
@@ -891,8 +924,7 @@ static int dispatch_device(PSD3D11ComBridge *b, uint32_t slot, PSHandleId self, 
                 if (!rd_mem(b, regs[PS_X64_RDX], &d, sizeof(d)) || !regs[PS_X64_R8]) { regs[PS_X64_RAX] = PS_E_INVALIDARG; return 1; }
                 PSHandleId id = 0;
                 uint32_t hr = PSD3D11CreateRasterizerState(b->rt, self, &d, &id);
-                if (hr == PS_S_OK && !wr_u64(b, regs[PS_X64_R8], PSD3D11ComHandleToGuestEx(b, id))) hr = PS_E_INVALIDARG;
-                regs[PS_X64_RAX] = hr;
+                regs[PS_X64_RAX] = publish_handle(b, regs[PS_X64_R8], hr, id);
                 return 1;
             }
             case 23: { // CreateSamplerState
@@ -900,8 +932,7 @@ static int dispatch_device(PSD3D11ComBridge *b, uint32_t slot, PSHandleId self, 
                 if (!rd_mem(b, regs[PS_X64_RDX], &d, sizeof(d)) || !regs[PS_X64_R8]) { regs[PS_X64_RAX] = PS_E_INVALIDARG; return 1; }
                 PSHandleId id = 0;
                 uint32_t hr = PSD3D11CreateSamplerState(b->rt, self, &d, &id);
-                if (hr == PS_S_OK && !wr_u64(b, regs[PS_X64_R8], PSD3D11ComHandleToGuestEx(b, id))) hr = PS_E_INVALIDARG;
-                regs[PS_X64_RAX] = hr;
+                regs[PS_X64_RAX] = publish_handle(b, regs[PS_X64_R8], hr, id);
                 return 1;
             }
             case 24: { // CreateQuery
@@ -913,12 +944,7 @@ static int dispatch_device(PSD3D11ComBridge *b, uint32_t slot, PSHandleId self, 
                 if (!regs[PS_X64_R8]) { regs[PS_X64_RAX] = PS_S_FALSE; return 1; }
                 PSHandleId id = 0;
                 uint32_t hr = PSD3D11CreateQuery(b->rt, self, qdesc[0], &id);
-                uint64_t va = PSD3D11ComHandleToGuestEx(b, id);
-                if (!wr_u64(b, regs[PS_X64_R8], va) || (id && !va)) {
-                    if (id) PSD3D11Release(b->rt, id);
-                    hr = PS_E_INVALIDARG;
-                }
-                regs[PS_X64_RAX] = hr;
+                regs[PS_X64_RAX] = publish_handle(b, regs[PS_X64_R8], hr, id);
                 return 1;
             }
             case 29: { // CheckFormatSupport
@@ -935,7 +961,9 @@ static int dispatch_device(PSD3D11ComBridge *b, uint32_t slot, PSHandleId self, 
             }
             case 33: { // CheckFeatureSupport
                 uint32_t sz = (uint32_t)regs[PS_X64_R9];
-                if (sz <= sizeof(b->scratch)) {
+                if (b->direct_host_mem) {
+                    if (regs[PS_X64_R8] && sz) cb_zero((void *)(uintptr_t)regs[PS_X64_R8], sz);
+                } else if (sz <= sizeof(b->scratch)) {
                     cb_zero(b->scratch, sz);
                     wr_mem(b, regs[PS_X64_R8], b->scratch, sz);
                 }
@@ -1239,10 +1267,6 @@ static int dispatch_context(PSD3D11ComBridge *b, uint32_t slot, PSHandleId self,
 }
 
 // ---- Main COM Method Dispatcher ----
-int PSD3D11ComDispatch(PSD3D11ComBridge *b, uint64_t regs[16], uint64_t ip) {
-    return PSD3D11ComDispatchXmm(b, regs, 0x3f800000u, ip);
-}
-
 int PSD3D11ComDispatchXmm(PSD3D11ComBridge *b, uint64_t regs[16], uint32_t xmm3_f32_bits, uint64_t ip) {
     if (!b || !b->rt || !PSD3D11ComIsThunk(ip)) return 0;
     uint64_t rel = ip - PS_D3D11_THUNK_BASE;

@@ -520,10 +520,6 @@ uint32_t ps_dec_channels(const PsAudioDecoder *dec) {
     return dec ? dec->channels : 0;
 }
 
-uint32_t ps_dec_total_frames(const PsAudioDecoder *dec) {
-    return dec ? dec->info.num_samples : 0;
-}
-
 int ps_dec_has_loop(const PsAudioDecoder *dec, uint32_t *loop_start, uint32_t *loop_end) {
     if (!dec || !dec->info.has_loop) return 0;
     if (loop_start) *loop_start = dec->info.loop_start;

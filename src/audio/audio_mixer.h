@@ -54,7 +54,6 @@ void ps_audio_voice_set_volume(uint32_t handle, float volume);
 void ps_audio_voice_set_pitch(uint32_t handle, float pitch);
 void ps_audio_voice_set_mute(uint32_t handle, int muted);
 void ps_audio_voice_set_position(uint32_t handle, const float pos[3], int is_3d);
-void ps_audio_voice_set_category(uint32_t handle, uint8_t category);
 
 // Returns 1 if the voice has naturally reached EOF (or was stopped/invalidated).
 int ps_audio_voice_is_finished(uint32_t handle);
@@ -80,9 +79,6 @@ void ps_audio_set_realtime(int enabled);
 // Render `frames` stereo float32 frames (2 * frames floats) at 48,000 Hz.
 // Safe to call from an iOS AudioQueue callback or a Windows audio thread / unit test.
 void ps_audio_mix(float *out_lr, uint32_t frames);
-
-// Diagnostic stats (lock-free approximate counters).
-uint32_t ps_audio_active_voice_count(void);
 uint64_t ps_audio_mixed_frames(void);
 
 #ifdef __cplusplus

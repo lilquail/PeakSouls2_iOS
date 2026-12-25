@@ -25,7 +25,6 @@ extern void os_unfair_lock_unlock(ps_mix_unfair_lock_t *lock);
 
 enum {
     PS_AUDIO_CATS = 32,
-    PS_VOICE_SRC_CAP = 1024,    // per-voice resampling staging frames (>= 1024-frame callback)
     PS_RING_FRAMES = 16384,     // power-of-two per-stream SPSC ring (~341 ms @ 48 kHz)
     PS_RING_MASK = PS_RING_FRAMES - 1,
     PS_RING_PREFILL = 4096,     // synchronous prefill on ps_audio_play() (~85 ms)
@@ -59,10 +58,6 @@ typedef struct {
     uint32_t src_rate;
     uint32_t src_ch;
     uint32_t total_samples;
-    uint32_t loop_start;
-    uint32_t loop_end;
-    int has_loop_points;
-    int looping;
 
     float volume;
     float pitch;
@@ -75,10 +70,8 @@ typedef struct {
     float pos[3];
     uint8_t category;
 
-    // Resampling state (consumer-owned under mix_lock)
-    float src_buf[PS_VOICE_SRC_CAP * 2];
-    uint32_t src_avail;    // valid frames in src_buf[0..src_avail)
-    double src_pos;        // fractional frame index inside src_buf
+    // Resampling state (consumer-owned under mix_lock; reads directly from stream->ring)
+    double src_frac;       // fractional offset in [0, 1) within stream->ring[rd_idx]
     uint64_t played_frames;// monotonic consumer frame counter for position_ms
     float prev_gain_l;
     float prev_gain_r;
@@ -469,6 +462,41 @@ static int feeder_register_stream(MixStream *s) {
     return ok;
 }
 
+static void stream_retire(MixStream *s, int realtime, int signal_feeder) {
+    if (!s) return;
+    if (realtime) {
+        atomic_store_explicit(&s->retired, 1, memory_order_release);
+        if (signal_feeder) feed_signal_nonrt();
+    } else {
+        stream_destroy(s);
+    }
+}
+
+static void voice_clear_non_atomic_locked(MixVoice *v) {
+    // Clear all non-atomic fields without overwriting _Atomic handle/eof non-atomically.
+    v->stream = NULL;
+    v->src_rate = 0;
+    v->src_ch = 0;
+    v->total_samples = 0;
+    v->volume = 0.0f;
+    v->pitch = 0.0f;
+    v->muted = 0;
+    v->paused = 0;
+    v->is_3d = 0;
+    v->min_dist = 0.0f;
+    v->max_dist = 0.0f;
+    memset(&v->distance_curve, 0, sizeof(v->distance_curve));
+    memset(v->pos, 0, sizeof(v->pos));
+    v->category = 0;
+    v->src_frac = 0.0;
+    v->played_frames = 0;
+    v->prev_gain_l = 0.0f;
+    v->prev_gain_r = 0.0f;
+    v->fade_left = 0;
+    v->fade_step = 0.0f;
+    v->start_seq = 0;
+}
+
 static MixVoice *find_voice_locked(uint32_t handle) {
     if (!handle) return NULL;
     uint32_t slot = handle & 0xFFu;
@@ -566,73 +594,54 @@ static void compute_voice_gains(const MixVoice *v, float *out_l, float *out_r) {
     *out_r = g * sinf(angle);
 }
 
-// Pull pre-decoded PCM from the voice's lock-free SPSC ring into src_buf.
-// In realtime mode: ZERO I/O, ZERO decoder calls, ZERO allocations.
-static uint32_t voice_refill_src(MixVoice *v, int realtime) {
-    MixStream *s = v->stream;
-    if (!s) return 0;
-
-    uint32_t ch = v->src_ch;
-    uint32_t drop = (uint32_t)v->src_pos;
-    if (drop > 0) {
-        uint32_t consumed = drop >= v->src_avail ? v->src_avail : drop;
-        v->played_frames += consumed;
-        if (v->looping && v->has_loop_points && v->loop_end > v->loop_start) {
-            if (v->played_frames >= v->loop_end) {
-                uint64_t span = (uint64_t)(v->loop_end - v->loop_start);
-                v->played_frames = v->loop_start + ((v->played_frames - v->loop_start) % span);
+static uint64_t wrap_loop_pos(const MixVoice *v, uint64_t played) {
+    const MixStream *s = v->stream;
+    if (s && s->looping) {
+        if (s->has_loop_points && s->loop_end > s->loop_start) {
+            if (played >= s->loop_end) {
+                uint64_t span = (uint64_t)(s->loop_end - s->loop_start);
+                played = s->loop_start + ((played - s->loop_start) % span);
             }
-        } else if (v->looping && v->total_samples > 0 && v->played_frames >= v->total_samples) {
-            v->played_frames %= v->total_samples;
-        }
-        if (drop >= v->src_avail) {
-            v->src_pos -= (double)v->src_avail;
-            v->src_avail = 0;
-        } else {
-            uint32_t rem = v->src_avail - drop;
-            memmove(v->src_buf, v->src_buf + (size_t)drop * ch, (size_t)rem * ch * sizeof(float));
-            v->src_avail = rem;
-            v->src_pos -= (double)drop;
+        } else if (v->total_samples > 0 && played >= v->total_samples) {
+            played %= v->total_samples;
         }
     }
+    return played;
+}
 
-    uint32_t space = PS_VOICE_SRC_CAP - v->src_avail;
-    if (space == 0) return v->src_avail;
-
+// Query available frames in the voice's lock-free SPSC ring (zero copy).
+// In realtime mode: ZERO I/O, ZERO decoder calls, ZERO allocations.
+static uint32_t voice_ring_avail(MixVoice *v, int realtime, uint32_t min_frames, uint32_t *out_rd) {
+    MixStream *s = v->stream;
+    if (!s) {
+        *out_rd = 0;
+        return 0;
+    }
     uint32_t wr = atomic_load_explicit(&s->wr_idx, memory_order_acquire);
     uint32_t rd = atomic_load_explicit(&s->rd_idx, memory_order_relaxed);
     uint32_t avail = wr - rd;
 
-    if (!realtime && avail < space && !atomic_load_explicit(&s->dec_eof, memory_order_acquire)) {
-        // Offline / unit-test mode: refill synchronously on demand.
+    if (!realtime && avail < min_frames && !atomic_load_explicit(&s->dec_eof, memory_order_acquire)) {
         stream_refill_producer(s, PS_RING_PREFILL);
         wr = atomic_load_explicit(&s->wr_idx, memory_order_acquire);
         avail = wr - rd;
-    }
-
-    uint32_t take = avail < space ? avail : space;
-    if (take > 0) {
-        uint32_t pos = rd & PS_RING_MASK;
-        uint32_t first = PS_RING_FRAMES - pos;
-        if (first > take) first = take;
-        memcpy(v->src_buf + (size_t)v->src_avail * ch, s->ring + (size_t)pos * ch, (size_t)first * ch * sizeof(float));
-        if (take > first) {
-            memcpy(v->src_buf + (size_t)(v->src_avail + first) * ch, s->ring, (size_t)(take - first) * ch * sizeof(float));
-        }
-        rd += take;
-        v->src_avail += take;
-        atomic_store_explicit(&s->rd_idx, rd, memory_order_release);
-        avail -= take;
     }
 
     if (realtime && avail < PS_RING_LOW_WATER && !atomic_load_explicit(&s->dec_eof, memory_order_acquire)) {
         atomic_store_explicit(&g_feed_needed, 1, memory_order_release);
     }
 
-    if (v->src_avail == 0 && avail == 0 && atomic_load_explicit(&s->dec_eof, memory_order_acquire)) {
+    if (avail == 0 && atomic_load_explicit(&s->dec_eof, memory_order_acquire)) {
         atomic_store_explicit(&v->eof, 1, memory_order_release);
     }
-    return v->src_avail;
+    *out_rd = rd;
+    return avail;
+}
+
+static void voice_ring_consume(MixVoice *v, MixStream *s, uint32_t rd, uint32_t consumed) {
+    if (!consumed) return;
+    atomic_store_explicit(&s->rd_idx, rd + consumed, memory_order_release);
+    v->played_frames = wrap_loop_pos(v, v->played_frames + consumed);
 }
 
 void ps_audio_init(void) {
@@ -722,7 +731,8 @@ uint32_t ps_audio_play(Fsb5Bank *bank, uint32_t sample_index, const PsAudioPlayP
     if (slot < 0) {
         uint64_t best_seq = ~0ULL;
         for (int i = 0; i < PS_AUDIO_MAX_VOICES; ++i) {
-            if (!g_voices[i].looping && g_voices[i].start_seq < best_seq) {
+            int is_looping = g_voices[i].stream && g_voices[i].stream->looping;
+            if (!is_looping && g_voices[i].start_seq < best_seq) {
                 best_seq = g_voices[i].start_seq;
                 slot = i;
             }
@@ -739,62 +749,40 @@ uint32_t ps_audio_play(Fsb5Bank *bank, uint32_t sample_index, const PsAudioPlayP
         }
     }
 
-    if (slot >= 0) {
-        evicted = g_voices[slot].stream;
-        uint32_t gen = g_gen++;
-        if (gen == 0 || gen > 0x00FFFFFFu) { gen = 1; g_gen = 2; }
-        handle = (gen << 8) | (uint32_t)slot;
+    evicted = g_voices[slot].stream;
+    uint32_t gen = g_gen++;
+    if (gen == 0 || gen > 0x00FFFFFFu) { gen = 1; g_gen = 2; }
+    handle = (gen << 8) | (uint32_t)slot;
 
-        MixVoice *v = &g_voices[slot];
-        atomic_store_explicit(&v->handle, 0, memory_order_release);
-        memset(v, 0, sizeof(*v));
-        v->stream = stream;
-        v->src_rate = ps_dec_sample_rate(dec);
-        v->src_ch = stream->src_ch;
-        v->total_samples = total_samples;
-        v->loop_start = ls;
-        v->loop_end = le;
-        v->has_loop_points = has_loop;
-        v->looping = looping;
-        v->volume = params && params->volume >= 0.0f ? params->volume : 1.0f;
-        v->pitch = params && params->pitch > 0.01f ? clampf(params->pitch, 0.125f, 4.0f) : 1.0f;
-        v->is_3d = params ? params->is_3d : 0;
-        if (params && params->distance_curve.count <= PS_AUDIO_MAX_CURVE_POINTS)
-            v->distance_curve = params->distance_curve;
-        v->min_dist = params && params->min_dist > 0.0f ? params->min_dist : 1.0f;
-        if (params && v->distance_curve.count && params->min_dist == 0.0f) v->min_dist = 0.0f;
-        v->max_dist = (params && params->max_dist > 0.0f) ? params->max_dist : 10000.0f;
-        if (params) memcpy(v->pos, params->pos, sizeof(v->pos));
-        v->category = (params && params->category < PS_AUDIO_CATS) ? params->category : 0;
-        v->start_seq = g_start_seq++;
-        v->fade_left = params ? fade_frames(params->fade_in_ms) : 0;
-        if (v->fade_left) v->fade_step = 1.0f / (float)v->fade_left;
-        compute_voice_gains(v, &v->prev_gain_l, &v->prev_gain_r);
-        atomic_store_explicit(&v->eof, 0, memory_order_relaxed);
-        // Release-publish handle LAST so lock-free readers observe initialized eof == 0.
-        atomic_store_explicit(&v->handle, handle, memory_order_release);
-        g_active_mask |= (1ULL << (uint32_t)slot);
-        atomic_store_explicit(&g_active_count, (uint32_t)__builtin_popcountll(g_active_mask), memory_order_relaxed);
-        stream = NULL; // ownership transferred
-    }
+    MixVoice *v = &g_voices[slot];
+    atomic_store_explicit(&v->handle, 0, memory_order_release);
+    voice_clear_non_atomic_locked(v);
+    atomic_store_explicit(&v->eof, 0, memory_order_relaxed);
+    v->stream = stream;
+    v->src_rate = ps_dec_sample_rate(dec);
+    v->src_ch = stream->src_ch;
+    v->total_samples = total_samples;
+    v->volume = params && params->volume >= 0.0f ? params->volume : 1.0f;
+    v->pitch = params && params->pitch > 0.01f ? clampf(params->pitch, 0.125f, 4.0f) : 1.0f;
+    v->is_3d = params ? params->is_3d : 0;
+    if (params && params->distance_curve.count <= PS_AUDIO_MAX_CURVE_POINTS)
+        v->distance_curve = params->distance_curve;
+    v->min_dist = params && params->min_dist > 0.0f ? params->min_dist : 1.0f;
+    if (params && v->distance_curve.count && params->min_dist == 0.0f) v->min_dist = 0.0f;
+    v->max_dist = (params && params->max_dist > 0.0f) ? params->max_dist : 10000.0f;
+    if (params) memcpy(v->pos, params->pos, sizeof(v->pos));
+    v->category = (params && params->category < PS_AUDIO_CATS) ? params->category : 0;
+    v->start_seq = g_start_seq++;
+    v->fade_left = params ? fade_frames(params->fade_in_ms) : 0;
+    if (v->fade_left) v->fade_step = 1.0f / (float)v->fade_left;
+    compute_voice_gains(v, &v->prev_gain_l, &v->prev_gain_r);
+    // Release-publish handle LAST so lock-free readers observe initialized eof == 0.
+    atomic_store_explicit(&v->handle, handle, memory_order_release);
+    g_active_mask |= (1ULL << (uint32_t)slot);
+    atomic_store_explicit(&g_active_count, (uint32_t)__builtin_popcountll(g_active_mask), memory_order_relaxed);
     mix_unlock();
 
-    if (evicted) {
-        if (realtime) {
-            atomic_store_explicit(&evicted->retired, 1, memory_order_release);
-            feed_signal_nonrt();
-        } else {
-            stream_destroy(evicted);
-        }
-    }
-    if (stream) {
-        if (realtime) {
-            atomic_store_explicit(&stream->retired, 1, memory_order_release);
-            feed_signal_nonrt();
-        } else {
-            stream_destroy(stream);
-        }
-    }
+    stream_retire(evicted, realtime, 1);
     return handle;
 }
 
@@ -821,20 +809,14 @@ void ps_audio_fade_out(uint32_t handle, uint32_t ms) {
         }
         to_retire = v->stream;
         atomic_store_explicit(&v->handle, 0, memory_order_release);
-        memset(v, 0, sizeof(*v));
+        voice_clear_non_atomic_locked(v);
+        atomic_store_explicit(&v->eof, 0, memory_order_relaxed);
         g_active_mask &= ~(1ULL << (handle & 0xFFu));
         atomic_store_explicit(&g_active_count, (uint32_t)__builtin_popcountll(g_active_mask), memory_order_relaxed);
     }
     mix_unlock();
 
-    if (to_retire) {
-        if (atomic_load_explicit(&g_realtime_mode, memory_order_acquire)) {
-            atomic_store_explicit(&to_retire->retired, 1, memory_order_release);
-            feed_signal_nonrt();
-        } else {
-            stream_destroy(to_retire);
-        }
-    }
+    stream_retire(to_retire, atomic_load_explicit(&g_realtime_mode, memory_order_acquire), 1);
 }
 
 void ps_audio_stop_all(void) {
@@ -844,20 +826,15 @@ void ps_audio_stop_all(void) {
     for (int i = 0; i < PS_AUDIO_MAX_VOICES; ++i) {
         if (g_voices[i].stream) to_retire[n++] = g_voices[i].stream;
         atomic_store_explicit(&g_voices[i].handle, 0, memory_order_release);
-        memset(&g_voices[i], 0, sizeof(g_voices[i]));
+        voice_clear_non_atomic_locked(&g_voices[i]);
+        atomic_store_explicit(&g_voices[i].eof, 0, memory_order_relaxed);
     }
     g_active_mask = 0;
     atomic_store_explicit(&g_active_count, 0, memory_order_relaxed);
     mix_unlock();
 
     int realtime = atomic_load_explicit(&g_realtime_mode, memory_order_acquire);
-    for (int i = 0; i < n; ++i) {
-        if (realtime) {
-            atomic_store_explicit(&to_retire[i]->retired, 1, memory_order_release);
-        } else {
-            stream_destroy(to_retire[i]);
-        }
-    }
+    for (int i = 0; i < n; ++i) stream_retire(to_retire[i], realtime, 0);
     if (realtime && n > 0) feed_signal_nonrt();
 }
 
@@ -897,13 +874,6 @@ void ps_audio_voice_set_position(uint32_t handle, const float pos[3], int is_3d)
         v->is_3d = is_3d;
         memcpy(v->pos, pos, 12);
     }
-    mix_unlock();
-}
-
-void ps_audio_voice_set_category(uint32_t handle, uint8_t category) {
-    mix_lock();
-    MixVoice *v = find_voice_locked(handle);
-    if (v && category < PS_AUDIO_CATS) v->category = category;
     mix_unlock();
 }
 
@@ -1032,88 +1002,78 @@ void ps_audio_mix(float *out_lr, uint32_t frames) {
         if (step < 0.01) step = 0.01;
         if (step > 8.0) step = 8.0;
 
+        MixStream *s = v->stream;
         uint32_t ch = v->src_ch;
         uint32_t count = v->fade_step < 0.0f && v->fade_left < frames ? v->fade_left : frames;
         int silent = (gl == 0.0f && gr == 0.0f && tgt_l == 0.0f && tgt_r == 0.0f);
-        uint32_t pos_i = (uint32_t)v->src_pos;
-        if (step == 1.0 && v->fade_left == 0 && (double)pos_i == v->src_pos) {
-            // Unity-rate fast path (48 kHz @ pitch 1.0): zero fractional interpolation.
+        if (step == 1.0 && v->fade_left == 0 && v->src_frac == 0.0) {
+            // Unity-rate fast path (48 kHz @ pitch 1.0): zero copy, direct ring reads.
             uint32_t f = 0;
             while (f < count) {
-                uint32_t idx = (uint32_t)v->src_pos;
-                if (idx >= v->src_avail) {
-                    voice_refill_src(v, realtime);
-                    idx = (uint32_t)v->src_pos;
-                    if (idx >= v->src_avail) break;
-                }
-                uint32_t avail = v->src_avail - idx;
-                uint32_t n = (count - f) < avail ? (count - f) : avail;
+                uint32_t rd = 0;
+                uint32_t avail = voice_ring_avail(v, realtime, count - f, &rd);
+                if (avail == 0) break;
+                uint32_t pos = rd & PS_RING_MASK;
+                uint32_t contig = PS_RING_FRAMES - pos;
+                uint32_t n = count - f;
+                if (n > avail) n = avail;
+                if (n > contig) n = contig;
                 if (!silent) {
                     any_mixed = 1;
                     float *dst = out_lr + (size_t)f * 2u;
                     if (ch == 1) {
-                        const float *src = v->src_buf + idx;
-                        if (dgl == 0.0f && dgr == 0.0f) {
-                            for (uint32_t k = 0; k < n; ++k) {
-                                float s = src[k];
-                                dst[k * 2]     += s * gl;
-                                dst[k * 2 + 1] += s * gr;
-                            }
-                        } else {
-                            for (uint32_t k = 0; k < n; ++k) {
-                                float s = src[k];
-                                dst[k * 2]     += s * gl;
-                                dst[k * 2 + 1] += s * gr;
-                                gl += dgl;
-                                gr += dgr;
-                            }
+                        const float *src = s->ring + pos;
+                        for (uint32_t k = 0; k < n; ++k) {
+                            float sample = src[k];
+                            dst[k * 2]     += sample * gl;
+                            dst[k * 2 + 1] += sample * gr;
+                            gl += dgl;
+                            gr += dgr;
                         }
                     } else {
-                        const float *src = v->src_buf + (size_t)idx * 2u;
-                        if (dgl == 0.0f && dgr == 0.0f) {
-                            for (uint32_t k = 0; k < n; ++k) {
-                                dst[k * 2]     += src[k * 2]     * gl;
-                                dst[k * 2 + 1] += src[k * 2 + 1] * gr;
-                            }
-                        } else {
-                            for (uint32_t k = 0; k < n; ++k) {
-                                dst[k * 2]     += src[k * 2]     * gl;
-                                dst[k * 2 + 1] += src[k * 2 + 1] * gr;
-                                gl += dgl;
-                                gr += dgr;
-                            }
+                        const float *src = s->ring + (size_t)pos * 2u;
+                        for (uint32_t k = 0; k < n; ++k) {
+                            dst[k * 2]     += src[k * 2]     * gl;
+                            dst[k * 2 + 1] += src[k * 2 + 1] * gr;
+                            gl += dgl;
+                            gr += dgr;
                         }
                     }
                 }
-                v->src_pos += (double)n;
+                voice_ring_consume(v, s, rd, n);
                 f += n;
             }
         } else {
+            uint32_t min_need = (uint32_t)step + 2u;
+            uint32_t rd = 0;
+            uint32_t avail = voice_ring_avail(v, realtime, min_need, &rd);
+            uint32_t consumed = 0;
             for (uint32_t f = 0; f < count; ++f) {
-                uint32_t idx = (uint32_t)v->src_pos;
-                if (idx + 1 >= v->src_avail) {
-                    voice_refill_src(v, realtime);
-                    idx = (uint32_t)v->src_pos;
-                    if (idx >= v->src_avail) {
-                        // Either true EOF (v->eof already set) or brief realtime underrun (output silence).
-                        break;
+                if (avail < min_need) {
+                    if (consumed) {
+                        voice_ring_consume(v, s, rd, consumed);
+                        rd += consumed;
+                        consumed = 0;
                     }
+                    avail = voice_ring_avail(v, realtime, min_need, &rd);
+                    if (avail == 0) break;
                 }
                 if (!silent) {
                     any_mixed = 1;
-                    uint32_t idx1 = (idx + 1 < v->src_avail) ? (idx + 1) : idx;
-                    float frac = (float)(v->src_pos - (double)idx);
+                    uint32_t p0 = (rd + consumed) & PS_RING_MASK;
+                    uint32_t p1 = (avail > 1) ? ((rd + consumed + 1u) & PS_RING_MASK) : p0;
+                    float frac = (float)v->src_frac;
 
                     float sl, sr;
                     if (ch == 1) {
-                        float s0 = v->src_buf[idx];
-                        float s1 = v->src_buf[idx1];
+                        float s0 = s->ring[p0];
+                        float s1 = s->ring[p1];
                         sl = sr = s0 + (s1 - s0) * frac;
                     } else {
-                        float l0 = v->src_buf[idx * 2];
-                        float r0 = v->src_buf[idx * 2 + 1];
-                        float l1 = v->src_buf[idx1 * 2];
-                        float r1 = v->src_buf[idx1 * 2 + 1];
+                        float l0 = s->ring[p0 * 2u];
+                        float r0 = s->ring[p0 * 2u + 1u];
+                        float l1 = s->ring[p1 * 2u];
+                        float r1 = s->ring[p1 * 2u + 1u];
                         sl = l0 + (l1 - l0) * frac;
                         sr = r0 + (r1 - r0) * frac;
                     }
@@ -1125,12 +1085,27 @@ void ps_audio_mix(float *out_lr, uint32_t frames) {
                         sl *= gain;
                         sr *= gain;
                     }
-                    out_lr[f * 2]     += sl * gl;
-                    out_lr[f * 2 + 1] += sr * gr;
+                    out_lr[f * 2u]      += sl * gl;
+                    out_lr[f * 2u + 1u] += sr * gr;
                     gl += dgl;
                     gr += dgr;
                 }
-                v->src_pos += step;
+                v->src_frac += step;
+                uint32_t adv = (uint32_t)v->src_frac;
+                if (adv >= avail) {
+                    consumed += avail;
+                    avail = 0;
+                    v->src_frac = 0.0;
+                } else if (adv > 0) {
+                    consumed += adv;
+                    avail -= adv;
+                    v->src_frac -= (double)adv;
+                }
+            }
+            if (consumed) voice_ring_consume(v, s, rd, consumed);
+            if (realtime && avail < PS_RING_LOW_WATER &&
+                !atomic_load_explicit(&s->dec_eof, memory_order_acquire)) {
+                atomic_store_explicit(&g_feed_needed, 1, memory_order_release);
             }
         }
         v->fade_left = v->fade_left > frames ? v->fade_left - frames : 0;
@@ -1153,13 +1128,7 @@ void ps_audio_mix(float *out_lr, uint32_t frames) {
 
     // In realtime mode, only flag retired (zero free/close on audio callback thread);
     // feeder thread reaps them asynchronously. In non-realtime mode, destroy directly.
-    for (int i = 0; i < finished_n; ++i) {
-        if (realtime) {
-            atomic_store_explicit(&finished_streams[i]->retired, 1, memory_order_release);
-        } else {
-            stream_destroy(finished_streams[i]);
-        }
-    }
+    for (int i = 0; i < finished_n; ++i) stream_retire(finished_streams[i], realtime, 0);
 
     if (any_mixed) {
         for (uint32_t i = 0; i < frames * 2u; ++i) {
@@ -1175,21 +1144,11 @@ uint32_t ps_audio_voice_position_ms(uint32_t handle) {
     mix_lock();
     MixVoice *v = find_voice_locked(handle);
     if (v && v->src_rate > 0) {
-        uint64_t played = v->played_frames + (uint64_t)(uint32_t)v->src_pos;
-        if (v->looping && v->has_loop_points && v->loop_end > v->loop_start && played >= v->loop_end) {
-            uint64_t span = (uint64_t)(v->loop_end - v->loop_start);
-            played = v->loop_start + ((played - v->loop_start) % span);
-        } else if (v->looping && v->total_samples > 0 && played >= v->total_samples) {
-            played %= v->total_samples;
-        }
+        uint64_t played = wrap_loop_pos(v, v->played_frames);
         ms = (uint32_t)((played * 1000ULL) / v->src_rate);
     }
     mix_unlock();
     return ms;
-}
-
-uint32_t ps_audio_active_voice_count(void) {
-    return atomic_load_explicit(&g_active_count, memory_order_relaxed);
 }
 
 uint64_t ps_audio_mixed_frames(void) {

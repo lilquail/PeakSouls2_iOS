@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 
-from tools.config import ROOT, SRC_GRAPHICS as GRAPHICS, SRC_IOS as IOS, find_clang, find_fxc
+from tools.config import ROOT, SRC_GRAPHICS as GRAPHICS, SRC_IOS as IOS, SRC_RECOMP as RECOMP, find_clang, find_fxc
 
 CSV_PATH = ROOT / "docs" / "data" / "scholar-9527516-first-present.csv"
 
@@ -209,24 +209,24 @@ static void check_passes(void) {
     PSMetalTargets next = PSMetalDrawTargets(&state);
     assert(PSMetalSameTargets(&first, &next));
     PSMetalClears clears = {0};
-    clears.colors[clears.count++] = (PSMetalClear){11, {0,0,0,1}};
-    clears.colors[clears.count++] = (PSMetalClear){11, {1,0,0,1}};
+    assert(PSMetalQueueColor(&clears, 11, (const float[4]){0,0,0,1}));
+    assert(PSMetalQueueColor(&clears, 11, (const float[4]){1,0,0,1}));
+    assert(clears.count == 1);
     PSMetalQueueDepth(&clears, 12, PS_D3D_CLEAR_DEPTH, 0.75f, 0);
     PSMetalQueueDepth(&clears, 12, PS_D3D_CLEAR_STENCIL, 0, 7);
     const PSMetalDepthClear *dc12 = PSMetalClearDepth(&clears, 12);
     assert(clears.depthCount == 1 && dc12 && dc12->flags == 3 && dc12->depth == 0.75f && dc12->stencil == 7);
-    assert(PSMetalCanFold(&clears, &next));
     assert(!PSMetalClearColor(&clears,10) && PSMetalClearColor(&clears,11)[0] == 1);
     next.dsv = 0;
-    assert(!PSMetalSameTargets(&first,&next) && !PSMetalCanFold(&clears,&next));
+    assert(!PSMetalSameTargets(&first,&next));
     state.rtv_count = 1;
     next = PSMetalDrawTargets(&state);
-    assert(!PSMetalSameTargets(&first,&next) && !PSMetalCanFold(&clears,&next));
+    assert(!PSMetalSameTargets(&first,&next));
     state.rtv_count = 2;
     state.rtv[0] = 11;
     state.rtv[1] = 10;
     next = PSMetalDrawTargets(&state);
-    assert(!PSMetalSameTargets(&first,&next) && PSMetalCanFold(&clears,&next));
+    assert(!PSMetalSameTargets(&first,&next));
 
     // Partial clear extraction, in-place color replacement, and multi-DSV folding
     PSMetalClears multi = {0};
@@ -290,11 +290,13 @@ static void check_cube(PSD3D11Runtime *rt, PSHandleId dev, PSHandleId ctx) {
         PS_D3D_USAGE_DEFAULT,PS_D3D_BIND_SRV|PS_D3D_BIND_RTV,0,PS_D3D_MISC_CUBE};
     PSHandleId tex, rtv, srvs[4];
     assert(PSD3D11CreateTexture2D(rt, dev, &desc, NULL, &tex) == PS_S_OK);
-    PSD3D11ViewDesc out = {desc.Format,5,2,3,1,0}; // mip 2 of face 3
+    PSD3D11ViewDesc out = {desc.Format, 5, .FirstMip=2, .MipCount=1, .FirstSlice=3, .SliceCount=1}; // mip 2 of face 3
     assert(PSD3D11CreateRTV(rt,dev,tex,&out,&rtv) == PS_S_OK);
     PSD3D11ViewDesc inputs[] = {
-        {desc.Format,9,0,2,0,0}, {desc.Format,5,2,1,2,1},
-        {desc.Format,5,1,UINT32_MAX,3,1}, {desc.Format,9,0,UINT32_MAX,0,0}
+        {desc.Format, 9, .FirstMip=0, .MipCount=2},
+        {desc.Format, 5, .FirstMip=2, .MipCount=1, .FirstSlice=2, .SliceCount=1},
+        {desc.Format, 5, .FirstMip=1, .MipCount=UINT32_MAX, .FirstSlice=3, .SliceCount=1},
+        {desc.Format, 9, .FirstMip=0, .MipCount=UINT32_MAX}
     };
     for (unsigned i=0; i<4; i++) assert(PSD3D11CreateSRV(rt,dev,tex,&inputs[i],&srvs[i]) == PS_S_OK);
     PSD3D11CtxVSSetShaderResources(rt,ctx,0,4,srvs);
@@ -582,7 +584,7 @@ int main(int argc, char **argv) {
     assert(rt.immediate.ps_srv[1] == inputs[1] && rt.immediate.vs_srv[1] == inputs[1]);
     assert(!rt.immediate.ps_srv[2] && !rt.immediate.vs_srv[2]);
     assert(rt.immediate.ps_srv_mask == 0x2u && rt.immediate.vs_srv_mask == 0x2u);
-    PSD3D11ViewDesc ro = {PS_FMT_D24_UNORM_S8_UINT,4,0,0,0,1};
+    PSD3D11ViewDesc ro = {PS_FMT_D24_UNORM_S8_UINT, 4, .MipCount=1, .Flags=PS_D3D_DSV_READ_ONLY_DEPTH};
     PSHandleId read_only;
     assert(PSD3D11CreateDSV(&rt,dev,depth_tex,&ro,&read_only) == PS_S_OK);
     PSD3D11CtxOMSetRenderTargets(&rt,ctx,0,NULL,read_only);
@@ -706,12 +708,12 @@ class D3D11RuntimeTests(unittest.TestCase):
              f"-I{GRAPHICS}", "-c", str(GRAPHICS / "d3d11_runtime.c"), "-o", str(cls.rt_obj)],
             [str(cls.clang), "-target", "arm64-apple-ios18.0", "-ffreestanding",
              "-fblocks", "-fobjc-arc", "-Oz", "-Wall", "-Wextra", "-Werror", "-std=gnu11",
-             f"-I{GRAPHICS}", f"-I{IOS}", "-c", str(IOS / "MetalD3D11.m"), "-o", str(cls.mtl_obj)],
+             f"-I{GRAPHICS}", f"-I{IOS}", f"-I{RECOMP}", "-c", str(IOS / "MetalD3D11.m"), "-o", str(cls.mtl_obj)],
             [str(cls.fxc), "/nologo", "/WX", "/T", "vs_5_0", "/E", "vs", "/Fo", str(cls.vs_bin), str(hlsl)],
             [str(cls.fxc), "/nologo", "/WX", "/T", "ps_5_0", "/E", "ps", "/Fo", str(cls.ps_bin), str(hlsl)],
             [str(cls.clang), "-std=c11", "-O0", "-fuse-ld=lld", "-Wall", "-Wextra", "-Werror",
              "-D_CRT_SECURE_NO_WARNINGS",
-             f"-I{GRAPHICS}", str(GRAPHICS / "dxbc_msl.c"), str(GRAPHICS / "d3d11_runtime.c"),
+             f"-I{GRAPHICS}", f"-I{RECOMP}", str(GRAPHICS / "dxbc_msl.c"), str(GRAPHICS / "d3d11_runtime.c"),
              str(harness), "-o", str(cls.exe)],
         ]
         with ThreadPoolExecutor(max_workers=5) as pool:

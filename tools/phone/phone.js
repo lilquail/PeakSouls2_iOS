@@ -22,7 +22,7 @@ function ready() {
   const valid = /^PeakSouls \d{2,4} · [0-9A-F]{8} \| .{1,100}$/.test(lines[0]) &&
     lines.length >= 3 && lines.length <= 320 && lines.every(line => line.length <= 512) &&
     (startup || recovered ? text.length <= 24000 && (recovered || isDirect || isCheckpoint) :
-      lines.length <= 40 && text.length <= 2400 && /^(ALL PASSED|FAILED)$/.test(lines[1]) && /^CPU \d+\/\d+$/.test(lines[2]));
+      lines.length <= 40 && text.length <= 2400 && /^(ALL PASSED|FAILED)$/.test(lines[1]));
   const mismatch = crash && currentBuild && (crash.meta.slice_uuid && currentBuild.executableUUID
     ? crash.meta.slice_uuid.toLowerCase() !== currentBuild.executableUUID
     : crash.meta.app_version !== "?" && crash.meta.app_version !== currentBuild.version);

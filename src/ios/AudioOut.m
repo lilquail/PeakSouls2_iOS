@@ -170,19 +170,9 @@ void PSAudioOutStop(void) {
     PSAudioOutStopOutputOnly();
     ps_audio_shutdown();
 }
-
-uint64_t PSAudioOutMixedFrames(void) {
-    return ps_audio_mixed_frames();
-}
-
-uint32_t PSAudioOutActiveVoices(void) {
-    return ps_audio_active_voice_count();
-}
 #else
 void PSAudioOutStart(void) {}
 void PSAudioOutSetPaused(int paused) { (void)paused; }
 void PSAudioOutStop(void) {}
 void PSAudioOutStopOutputOnly(void) {}
-uint64_t PSAudioOutMixedFrames(void) { return 0; }
-uint32_t PSAudioOutActiveVoices(void) { return 0; }
 #endif

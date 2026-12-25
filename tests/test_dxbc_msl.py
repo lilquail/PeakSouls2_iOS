@@ -1,53 +1,16 @@
 """Tests for the freestanding C11 SM4/SM5 DXBC-to-MSL translator (src/graphics/dxbc_msl.c)."""
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
+import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 from tools.config import ROOT, SRC_GRAPHICS as GRAPHICS, find_clang, find_fxc
-
-
-class PSDxbcInputAttr(ctypes.Structure):
-    _fields_ = [
-        ("name", ctypes.c_char * 32),
-        ("semantic_index", ctypes.c_uint32),
-        ("reg", ctypes.c_uint32),
-        ("sysval", ctypes.c_uint32),
-        ("comp_type", ctypes.c_uint32),
-        ("mask", ctypes.c_uint8),
-        ("rw_mask", ctypes.c_uint8),
-    ]
-
-
-class PSDxbcShaderInfo(ctypes.Structure):
-    _fields_ = [
-        ("stage", ctypes.c_uint32),
-        ("major", ctypes.c_uint32),
-        ("minor", ctypes.c_uint32),
-        ("cb_mask", ctypes.c_uint32),
-        ("cb_vec4_count", ctypes.c_uint32 * 16),
-        ("srv_mask", ctypes.c_uint32),
-        ("depth_srv_mask", ctypes.c_uint32),
-        ("ld_srv_mask", ctypes.c_uint32),
-        ("srv_dim", ctypes.c_uint8 * 32),
-        ("sampler_mask", ctypes.c_uint32),
-        ("cmp_sampler_mask", ctypes.c_uint32),
-        ("rtv_mask", ctypes.c_uint32),
-        ("vs_input_count", ctypes.c_uint32),
-        ("vs_inputs", PSDxbcInputAttr * 16),
-        ("writes_depth", ctypes.c_uint8),
-        ("writes_clip_dist", ctypes.c_uint8),
-        ("uses_vertex_id", ctypes.c_uint8),
-        ("uses_front_face", ctypes.c_uint8),
-        ("uses_position_in", ctypes.c_uint8),
-        ("temp_count", ctypes.c_uint32),
-        ("instruction_count", ctypes.c_uint32),
-    ]
-
 
 MOCK_METAL_STDLIB = r"""
 #pragma once
@@ -252,13 +215,36 @@ class DxbcMslTests(unittest.TestCase):
         cls.td = tempfile.TemporaryDirectory()
         cls.tmp = Path(cls.td.name)
 
-        # Build Win64 DLL wrapper for PSDxbcToMsl
+        # Build Win64 DLL wrapper that serializes PSDxbcShaderInfo directly from dxbc_msl.h
         wrapper = cls.tmp / "wrap.c"
         wrapper.write_text(
             '#include "dxbc_msl.h"\n'
+            '#include <stdio.h>\n'
             '__declspec(dllexport) int wrap_to_msl(const void *d, size_t l, const char *e,'
-            ' char *o, size_t c, size_t *ol, PSDxbcShaderInfo *inf, char *er, size_t ec) {'
-            ' return PSDxbcToMsl(d, l, e, o, c, ol, inf, er, ec); }\n',
+            ' char *o, size_t c, size_t *ol, char *inf_json, size_t inf_cap, char *er, size_t ec) {\n'
+            '  PSDxbcShaderInfo info;\n'
+            '  int rc = PSDxbcToMsl(d, l, e, o, c, ol, inf_json ? &info : NULL, er, ec);\n'
+            '  if (rc == 0 && inf_json && inf_cap) {\n'
+            '    int n = snprintf(inf_json, inf_cap,\n'
+            '      "{\\"stage\\":%u,\\"major\\":%u,\\"minor\\":%u,\\"cb_mask\\":%u,\\"srv_mask\\":%u,'\
+            '\\"depth_srv_mask\\":%u,\\"ld_srv_mask\\":%u,\\"sampler_mask\\":%u,\\"rtv_mask\\":%u,'\
+            '\\"vs_input_count\\":%u,\\"writes_depth\\":%u,\\"writes_clip_dist\\":%u,'\
+            '\\"uses_vertex_id\\":%u,\\"uses_front_face\\":%u,\\"uses_position_in\\":%u,\\"vs_inputs\\":[",\n'
+            '      info.stage, info.major, info.minor, info.cb_mask, info.srv_mask,\n'
+            '      info.depth_srv_mask, info.ld_srv_mask, info.sampler_mask, info.rtv_mask,\n'
+            '      info.vs_input_count, info.writes_depth, info.writes_clip_dist,\n'
+            '      info.uses_vertex_id, info.uses_front_face, info.uses_position_in);\n'
+            '    for (uint32_t i = 0; i < info.vs_input_count && n > 0 && (size_t)n < inf_cap; ++i) {\n'
+            '      const PSDxbcInputAttr *a = &info.vs_inputs[i];\n'
+            '      n += snprintf(inf_json + n, inf_cap - (size_t)n,\n'
+            '        "%s{\\"name\\":\\"%s\\",\\"semantic_index\\":%u,\\"reg\\":%u,\\"sysval\\":%u,'\
+            '\\"comp_type\\":%u,\\"mask\\":%u,\\"rw_mask\\":%u}",\n'
+            '        i ? "," : "", a->name, a->semantic_index, a->reg, a->sysval, a->comp_type, a->mask, a->rw_mask);\n'
+            '    }\n'
+            '    if (n > 0 && (size_t)n < inf_cap) snprintf(inf_json + n, inf_cap - (size_t)n, "]}");\n'
+            '  }\n'
+            '  return rc;\n'
+            '}\n',
             encoding="ascii",
         )
         cls.dll_path = cls.tmp / "dxbc_msl_test.dll"
@@ -283,7 +269,7 @@ class DxbcMslTests(unittest.TestCase):
         cls.dll.wrap_to_msl.argtypes = [
             ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p,
             ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
-            ctypes.POINTER(PSDxbcShaderInfo), ctypes.c_char_p, ctypes.c_size_t,
+            ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t,
         ]
         cls.dll.wrap_to_msl.restype = ctypes.c_int
 
@@ -311,18 +297,20 @@ class DxbcMslTests(unittest.TestCase):
 
     def translate(self, dxbc, entry_name):
         out_buf = ctypes.create_string_buffer(65536)
+        info_buf = ctypes.create_string_buffer(4096)
         err_buf = ctypes.create_string_buffer(256)
         out_len = ctypes.c_size_t(0)
-        info = PSDxbcShaderInfo()
         rc = self.dll.wrap_to_msl(
             dxbc, len(dxbc), entry_name.encode(),
             out_buf, len(out_buf), ctypes.byref(out_len),
-            ctypes.byref(info), err_buf, len(err_buf),
+            info_buf, len(info_buf), err_buf, len(err_buf),
         )
         self.assertEqual(rc, 0, f"PSDxbcToMsl failed ({rc}): {err_buf.value.decode()}")
         msl = out_buf.value.decode("ascii")
         self.assertEqual(len(msl), out_len.value)
-        return msl, info
+        raw = json.loads(info_buf.value.decode("ascii"))
+        raw["vs_inputs"] = [SimpleNamespace(**a) for a in raw["vs_inputs"]]
+        return msl, SimpleNamespace(**raw)
 
     def typecheck_msl_batch(self, named_msls, batch_name):
         """Type-check all generated MSL shaders in a single clang++ invocation."""
@@ -474,14 +462,14 @@ class DxbcMslTests(unittest.TestCase):
     def test_error_and_overflow_handling(self):
         err = ctypes.create_string_buffer(256)
         out_len = ctypes.c_size_t(0)
-        rc = self.dll.wrap_to_msl(b"BAD!", 4, b"x", None, 0, ctypes.byref(out_len), None, err, len(err))
+        rc = self.dll.wrap_to_msl(b"BAD!", 4, b"x", None, 0, ctypes.byref(out_len), None, 0, err, len(err))
         self.assertEqual(rc, -1)
 
         hlsl = self.tmp / "tiny.hlsl"
         hlsl.write_text("float4 main(float4 p : POSITION) : SV_Position { return p; }", encoding="ascii")
         dxbc = self.compile_hlsl_batch([(hlsl, "vs_5_0", "main")])[0]
         tiny = ctypes.create_string_buffer(16)
-        rc = self.dll.wrap_to_msl(dxbc, len(dxbc), b"main", tiny, 16, ctypes.byref(out_len), None, err, len(err))
+        rc = self.dll.wrap_to_msl(dxbc, len(dxbc), b"main", tiny, 16, ctypes.byref(out_len), None, 0, err, len(err))
         self.assertEqual(rc, -2)
         self.assertGreater(out_len.value, 100)
 

@@ -20,7 +20,6 @@ import zipfile
 import zlib
 
 import lief
-import segno
 
 from tools import config, crash, share
 
@@ -88,20 +87,24 @@ def verified(folder):
 
 def inputs(fast=False):
     """Watch source and checks, excluding outputs, the venv and third_party."""
-    paths = [ROOT / "peak.py", ROOT / "tools" / "build_ios.py", ROOT / "tools" / "build_movie.py",
-             ROOT / "tools" / "config.py", ROOT / "tools" / "recomp_ui.py"]
+    paths = [ROOT / "peak.py"]
     folders = list(config.WATCH_SRC_DIRS)
     archive = config.AOT_ARCHIVE
     if archive.is_file():
         paths.append(archive)
-    if not fast:
+    if fast:
+        paths.extend(ROOT / "tools" / name for name in (
+            "build_ios.py", "build_movie.py", "config.py", "depot_codec.py",
+            "recomp_ui.py", "winmodule.py",
+        ))
+    else:
         folders += [ROOT / "tests", ROOT / "tools"]
     for folder in folders:
         if folder.is_dir():
             paths.extend(p for p in folder.iterdir() if p.is_file() and p.suffix in
                          {".c", ".m", ".h", ".py", ".metal", ".json", ".txt"})
     snapshot = []
-    for path in sorted(paths):
+    for path in sorted(set(paths)):
         stat = path.stat()
         snapshot.append((str(path), stat.st_mtime_ns, stat.st_size))
     return tuple(snapshot)

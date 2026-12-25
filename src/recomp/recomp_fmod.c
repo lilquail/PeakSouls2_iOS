@@ -173,7 +173,7 @@ typedef struct {
 } FMLooseEntry;
 
 typedef struct {
-    uint16_t file_idx;
+    char bank_key[64];
     uint64_t last_use;
     Fsb5Bank *bank;
 } FMStreamLru;
@@ -372,9 +372,13 @@ static int resolve_audio_file(const char *rel_in, char *out, size_t cap) {
         p += 5;
     }
 
+    char media_path[512];
+    fm_lock();
+    snprintf(media_path, sizeof(media_path), "%s", g_media_path);
+    fm_unlock();
     snprintf(cand[ncand++], sizeof(cand[0]), "%s", p);
-    if (g_media_path[0]) {
-        snprintf(cand[ncand++], sizeof(cand[0]), "%s/%s", g_media_path, p);
+    if (media_path[0]) {
+        snprintf(cand[ncand++], sizeof(cand[0]), "%s/%s", media_path, p);
     }
     snprintf(cand[ncand++], sizeof(cand[0]), "sound/%s", p);
     const char *slash = strrchr(p, '/');
@@ -652,12 +656,12 @@ static void ensure_loose_index_unlocked(void) {
     loose_unlock();
 }
 
-static Fsb5Bank *open_loose_bank_lru(uint16_t file_idx) {
-    if (file_idx >= g_loose_file_count) return NULL;
+static Fsb5Bank *open_loose_bank_by_key_unlocked(const char *bank_key) {
+    if (!bank_key || !bank_key[0]) return NULL;
     Fsb5Bank *hit = NULL;
     fm_lock();
     for (int i = 0; i < FM_STREAM_LRU; ++i) {
-        if (g_stream_lru[i].bank && g_stream_lru[i].file_idx == file_idx) {
+        if (g_stream_lru[i].bank && strcmp(g_stream_lru[i].bank_key, bank_key) == 0) {
             g_stream_lru[i].last_use = ++g_stream_lru_clock;
             hit = fsb5_retain(g_stream_lru[i].bank);
             break;
@@ -666,40 +670,52 @@ static Fsb5Bank *open_loose_bank_lru(uint16_t file_idx) {
     fm_unlock();
     if (hit) return hit;
 
-    Fsb5Bank *opened = fsb5_open_file(g_loose_files[file_idx]);
+    char rel[128], full[2048];
+    snprintf(rel, sizeof(rel), "%s.fsb", bank_key);
+    if (!resolve_audio_file(rel, full, sizeof(full))) return NULL;
+
+    Fsb5Bank *opened = fsb5_open_file(full);
     if (!opened) return NULL;
 
     Fsb5Bank *evicted = NULL;
     fm_lock();
-    int slot = -1;
-    uint64_t oldest = ~0ULL;
+    // Deduplicate if another thread concurrently inserted the same bank_key.
     for (int i = 0; i < FM_STREAM_LRU; ++i) {
-        if (!g_stream_lru[i].bank) { slot = i; break; }
-        if (g_stream_lru[i].last_use < oldest) {
-            oldest = g_stream_lru[i].last_use;
-            slot = i;
+        if (g_stream_lru[i].bank && strcmp(g_stream_lru[i].bank_key, bank_key) == 0) {
+            g_stream_lru[i].last_use = ++g_stream_lru_clock;
+            hit = fsb5_retain(g_stream_lru[i].bank);
+            break;
         }
     }
-    if (slot >= 0) {
-        evicted = g_stream_lru[slot].bank;
-        g_stream_lru[slot].file_idx = file_idx;
-        g_stream_lru[slot].last_use = ++g_stream_lru_clock;
-        g_stream_lru[slot].bank = fsb5_retain(opened);
+    if (!hit) {
+        int slot = -1;
+        uint64_t oldest = ~0ULL;
+        for (int i = 0; i < FM_STREAM_LRU; ++i) {
+            if (!g_stream_lru[i].bank) { slot = i; break; }
+            if (g_stream_lru[i].last_use < oldest) {
+                oldest = g_stream_lru[i].last_use;
+                slot = i;
+            }
+        }
+        if (slot >= 0) {
+            evicted = g_stream_lru[slot].bank;
+            snprintf(g_stream_lru[slot].bank_key, sizeof(g_stream_lru[slot].bank_key), "%s", bank_key);
+            g_stream_lru[slot].last_use = ++g_stream_lru_clock;
+            g_stream_lru[slot].bank = fsb5_retain(opened);
+        }
     }
     fm_unlock();
     if (evicted) fsb5_release(evicted);
+    if (hit) {
+        fsb5_release(opened);
+        return hit;
+    }
     return opened;
 }
 
-static Fsb5Bank *open_loose_bank_by_key_unlocked(const char *bank_key) {
-    if (!bank_key || !bank_key[0]) return NULL;
-    ensure_loose_index_unlocked();
-    for (uint32_t i = 0; i < g_loose_file_count; ++i) {
-        if (strcmp(g_loose_bank_keys[i], bank_key) == 0) {
-            return open_loose_bank_lru((uint16_t)i);
-        }
-    }
-    return NULL;
+static Fsb5Bank *open_loose_bank_lru(uint16_t file_idx) {
+    if (file_idx >= g_loose_file_count) return NULL;
+    return open_loose_bank_by_key_unlocked(g_loose_bank_keys[file_idx]);
 }
 
 static Fsb5Bank *find_loaded_bank_by_key_locked(const char *bank_key) {
@@ -869,40 +885,27 @@ static FMProject *register_project(const PSFev *fev) {
     project_groups[pidx].proj_idx = (uint16_t)pidx;
 
     PSFevGraph g;
-    if (fev->lgcy && fev_parse_lgcy(&g, fev)) {
-        p->graph = g;
-        p->has_graph = 1;
-        for (uint32_t i = 0; i < g.cat_count; ++i) {
-            if (!g.cats[i].name[0]) continue;
-            FMCategory *cat = get_or_create_category_locked(g.cats[i].name);
-            if (cat && !cat->vol_overridden && g.cats[i].volume >= 0.0f && g.cats[i].volume <= 2.0f) {
-                cat->volume = g.cats[i].volume;
-            }
-            if (cat && !cat->pitch_overridden) cat->pitch_raw = g.cats[i].pitch;
+    if (!fev->lgcy || !fev_parse_lgcy(&g, fev)) return NULL;
+    p->graph = g;
+    p->has_graph = 1;
+    for (uint32_t i = 0; i < g.cat_count; ++i) {
+        if (!g.cats[i].name[0]) continue;
+        FMCategory *cat = get_or_create_category_locked(g.cats[i].name);
+        if (cat && !cat->vol_overridden && g.cats[i].volume >= 0.0f && g.cats[i].volume <= 2.0f) {
+            cat->volume = g.cats[i].volume;
         }
-        for (uint32_t i = 0; i < g.event_count; ++i) {
-            const char *name = g.events[i].name;
-            if (!name[0]) continue;
-            if (p->first + p->count == FM_KEYS) break;
-            FMKey *key = &keys[p->first + p->count];
-            key->vtable = (uintptr_t)g_fmod_vtbl_generic;
-            key->local_id = p->count++;
-            key->proj_idx = (uint16_t)pidx;
-            key->ev_idx = i;
-            snprintf(key->name, sizeof key->name, "%s", name);
-        }
-    } else {
-        for (uint32_t i = 0; i < fev->count; ++i) {
-            const char *name = fev_event_key(fev, i);
-            if (!name) continue;
-            if (p->first + p->count == FM_KEYS) return NULL;
-            FMKey *key = &keys[p->first + p->count];
-            key->vtable = (uintptr_t)g_fmod_vtbl_generic;
-            key->local_id = p->count++;
-            key->proj_idx = (uint16_t)pidx;
-            key->ev_idx = ~0u;
-            snprintf(key->name, sizeof key->name, "%s", name);
-        }
+        if (cat && !cat->pitch_overridden) cat->pitch_raw = g.cats[i].pitch;
+    }
+    for (uint32_t i = 0; i < g.event_count; ++i) {
+        const char *name = g.events[i].name;
+        if (!name[0]) continue;
+        if (p->first + p->count == FM_KEYS) break;
+        FMKey *key = &keys[p->first + p->count];
+        key->vtable = (uintptr_t)g_fmod_vtbl_generic;
+        key->local_id = p->count++;
+        key->proj_idx = (uint16_t)pidx;
+        key->ev_idx = i;
+        snprintf(key->name, sizeof key->name, "%s", name);
     }
     key_count += p->count;
     ++project_count;
@@ -1742,7 +1745,7 @@ void PSRecompFmodReset(void) {
         if (g_stream_lru[i].bank) {
             to_release[n++] = g_stream_lru[i].bank;
             g_stream_lru[i].bank = NULL;
-            g_stream_lru[i].file_idx = 0;
+            g_stream_lru[i].bank_key[0] = '\0';
             g_stream_lru[i].last_use = 0;
         }
     }
@@ -1764,10 +1767,30 @@ void PSRecompFmodReset(void) {
     memset(voices, 0, sizeof voices);
     active_voice_count = 0;
     memset(recent_effects, 0, sizeof recent_effects);
+    memset(categories, 0, sizeof categories);
+    memset(chgroups, 0, sizeof chgroups);
+    init_default_categories_locked();
+    g_media_path[0] = '\0';
+    memset(g_listener_pos, 0, sizeof g_listener_pos);
+    memset(g_listener_vel, 0, sizeof g_listener_vel);
+    g_listener_fwd[0] = 0.0f; g_listener_fwd[1] = 0.0f; g_listener_fwd[2] = 1.0f;
+    g_listener_up[0]  = 0.0f; g_listener_up[1]  = 1.0f; g_listener_up[2]  = 0.0f;
+    g_voice_start_seq = 0;
     project_count = key_count = next_voice = 0;
+    atomic_store_explicit(&g_starts, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_started, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_audible, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_steals, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_bank_unloads, 0, memory_order_relaxed);
     atomic_store_explicit(&g_fmod_perf_ns, 0, memory_order_relaxed);
     atomic_store_explicit(&g_fmod_perf_calls, 0, memory_order_relaxed);
     fm_unlock();
+    loose_lock();
+    free(g_loose_entries);
+    g_loose_entries = NULL;
+    g_loose_entry_count = g_loose_entry_cap = g_loose_file_count = 0;
+    g_loose_indexed = 0;
+    loose_unlock();
     for (int i = 0; i < n; ++i) fsb5_release(to_release[i]);
 }
 

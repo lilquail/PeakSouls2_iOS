@@ -31,12 +31,15 @@ DEFAULT_GAME_DIR = Path(os.environ.get("PEAKSOULS_GAME") or
 
 # Central source manifests shared across build_ios.py, build_recomp.py, and test runners.
 DRM_SRCS = tuple(SRC_DRM / f"{n}.c" for n in (
-    "entry", "winmodule", "scholar", "gamefiles", "steam_guard", "steam_auth", "steam_depot",
+    "x64_interp", "steamstub", "winmodule", "scholar", "steam_guard", "steam_auth", "steam_depot",
 ))
 IOS_SHELL_SRCS = tuple(SRC_IOS / f"{n}.m" for n in (
-    "DS2UI", "SteamLogin", "SteamInstall", "GameFolder", "Launch", "Gamepad", "StartupReport", "SettingsSheet", "App",
+    "DS2UI", "SteamLogin", "SteamInstall", "GameFolder", "Launch", "Gamepad",
+    "StartupReport", "SettingsSheet", "DiagnosticsSheet", "App",
 ))
-RECOMP_COMMON_SRCS = tuple(SRC_RECOMP / f"recomp_{n}.c" for n in ("core", "win32", "fmod"))
+RECOMP_COMMON_SRCS = tuple(SRC_RECOMP / f"recomp_{n}.c" for n in (
+    "core", "win32", "files", "input", "steam", "d3d_bridge", "fmod",
+))
 RECOMP_WIN_SRCS = (*RECOMP_COMMON_SRCS, SRC_RECOMP / "recomp_main.c")
 RECOMP_IOS_SRCS = (*RECOMP_COMMON_SRCS, SRC_RECOMP / "recomp_ios.c")
 AUDIO_SRCS = tuple(SRC_AUDIO / f"{n}.c" for n in ("fsb5", "audio_decode", "audio_mixer"))

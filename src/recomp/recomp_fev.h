@@ -1,6 +1,4 @@
-// parser for FMOD Designer FEV1 (0x00450000) RIFF containers.
-// Supports both lightweight STRR-only synthetic FEVs (unit tests) and the full
-// LGCY event/category/wavebank/sounddef graph used by Dark Souls II SotFS.
+// Parser for FMOD Designer FEV1 (0x00450000) RIFF containers (LGCY graph).
 // Retains parsed metadata only; the caller may free the raw FEV buffer immediately.
 #ifndef PS_RECOMP_FEV_H
 #define PS_RECOMP_FEV_H
@@ -182,17 +180,6 @@ static const char *fev_strr(const PSFev *fev, uint32_t i) {
         if (s[k] == '\0') return s;
     }
     return NULL;
-}
-
-// Scholar's legacy STRR-only event filter (kept for unit tests without LGCY).
-static const char *fev_event_key(const PSFev *fev, uint32_t i) {
-    if (i >= fev->count) return NULL;
-    uint32_t offset = fev_u32(fev->offsets + i * 4);
-    if (offset > fev->bytes || fev->bytes - offset < 11) return NULL;
-    const char *name = (const char *)fev->strings + offset;
-    if (name[0] < 'a' || name[0] > 'z' || name[10]) return NULL;
-    for (int j = 1; j < 10; ++j) if (name[j] < '0' || name[j] > '9') return NULL;
-    return name;
 }
 
 // ---- Full FEV1 LGCY graph parser ----

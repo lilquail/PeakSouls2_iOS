@@ -60,17 +60,66 @@ static int text(PSFrame *f,unsigned k,const char *s) {
     while (s[n]) ++n;
     return bytes(f,k,s,n);
 }
+// Connection Manager messages use the same protobuf envelope as sign-in.
+static int cmHeader(PSFrame *f,uint32_t type,uint64_t user,uint32_t session,uint64_t job,const char *method) {
+    f->n=8;
+    if (!fixed(f,1,user) || !integer(f,2,(uint64_t)(int64_t)(int32_t)session)) return 0;
+    if (job && !fixed(f,10,job)) return 0;
+    if (method && (!text(f,12,method) || !integer(f,32,1))) return 0;
+    type|=0x80000000u;
+    uint32_t n=f->n-8;
+    __builtin_memcpy(f->data,&type,4);
+    __builtin_memcpy(f->data+4,&n,4);
+    return 1;
+}
+
+typedef struct {
+    uint32_t type;
+    uint64_t user, target;
+    uint32_t session, result;
+    unsigned seen; // bit 0=user(1), 1=session(2), 2=target(11), 3=result(13)
+    Input body;
+} Envelope;
+
+static int parseEnvelope(PSBytes data, Envelope *env, unsigned max_bytes) {
+    *env = (Envelope){0};
+    if (!data.p || data.n < 8 || data.n > max_bytes) return 0;
+    uint32_t type, n;
+    __builtin_memcpy(&type, data.p, 4);
+    __builtin_memcpy(&n, data.p + 4, 4);
+    if (!(type & 0x80000000u) || n > data.n - 8) return 0;
+    env->type = type & 0x7fffffffu;
+    Input hdr = {data.p + 8, n};
+    env->body = (Input){data.p + 8 + n, data.n - 8 - n};
+    while (hdr.n) {
+        Field f;
+        if (!field(&hdr, &f)) return 0;
+        if (f.key == 1) {
+            if ((env->seen & 1u) || f.wire != 1) return 0;
+            env->seen |= 1u;
+            __builtin_memcpy(&env->user, f.bytes.p, 8);
+        } else if (f.key == 2) {
+            if ((env->seen & 2u) || f.wire || (f.value > UINT32_MAX && f.value < 0xffffffff80000000ULL)) return 0;
+            env->seen |= 2u;
+            env->session = (uint32_t)f.value;
+        } else if (f.key == 11) {
+            if ((env->seen & 4u) || f.wire != 1) return 0;
+            env->seen |= 4u;
+            __builtin_memcpy(&env->target, f.bytes.p, 8);
+        } else if (f.key == 13) {
+            if ((env->seen & 8u) || f.wire || f.value > UINT32_MAX) return 0;
+            env->seen |= 8u;
+            env->result = (unsigned)f.value;
+        }
+    }
+    return 1;
+}
+
 int PSAuthFrame(PSFrame *f,unsigned op,uint64_t job,PSBytes name,PSBytes secret,
                 uint64_t stamp,PSGuard *g,uint64_t now,int remember) {
     f->n=0;
     if (op>PS_POLL || (op && !job)) return 0;
-    uint32_t type=0x80000000u|(op ? 9804u : 9805u);
-    f->n=8;
-    if (!fixed(f,1,0) || !integer(f,2,0)) return 0;
-    if (op && (!fixed(f,10,job) || !text(f,12,methods[op]) || !integer(f,32,1))) return 0;
-    uint32_t header=f->n-8;
-    __builtin_memcpy(f->data,&type,4);
-    __builtin_memcpy(f->data+4,&header,4);
+    if (!cmHeader(f, op ? 9804u : 9805u, 0, 0, op ? job : 0, op ? methods[op] : 0)) return 0;
     if (!op) return integer(f,1,65581);
     if (op==PS_POLL) {
         if (!g) return 0;
@@ -163,17 +212,10 @@ int PSAuthRenewal(PSBytes body,PSBytes *account,PSBytes *renewal) {
 int PSAuthRead(PSBytes data,uint64_t job,PSBytes *body,unsigned *result) {
     *result=0;
     *body=(PSBytes){0};
-    if (!job || !data.p || data.n<8 || data.n>1024*1024) return PS_FRAME_BAD;
-    uint32_t type,length;
-    __builtin_memcpy(&type,data.p,4);
-    __builtin_memcpy(&length,data.p+4,4);
-    if (!(type&0x80000000u) || length>data.n-8) return PS_FRAME_BAD;
-    type&=0x7fffffffu;
-    Input in={data.p+8,length};
-    data.p+=8+length;
-    data.n-=8+length;
-    if (type==1) {
-        in=(Input){data.p,data.n};
+    Envelope env;
+    if (!job || !parseEnvelope(data, &env, 1024*1024)) return PS_FRAME_BAD;
+    if (env.type==1) {
+        Input in=env.body;
         unsigned expanded=0;
         while (in.n) {
             Field f;
@@ -189,39 +231,12 @@ int PSAuthRead(PSBytes data,uint64_t job,PSBytes *body,unsigned *result) {
         *result=expanded;
         return body->n ? PS_FRAME_MULTI : PS_FRAME_BAD;
     }
-    if (type!=147) return PS_FRAME_IGNORE;
-    uint64_t id=0;
-    int seen=0;
-    while (in.n) {
-        Field f;
-        if (!field(&in,&f)) return PS_FRAME_BAD;
-        if (f.key==11) {
-            if (f.wire!=1 || id) return PS_FRAME_BAD;
-            __builtin_memcpy(&id,f.bytes.p,8);
-        } else if (f.key==13) {
-            if (seen || f.wire || f.value>UINT32_MAX) return PS_FRAME_BAD;
-            seen=1;
-            *result=(unsigned)f.value;
-        }
-    }
-    if (id!=job) return PS_FRAME_IGNORE;
-    if (!seen) return PS_FRAME_BAD;
-    *body=data;
+    if (env.type!=147) return PS_FRAME_IGNORE;
+    if (!(env.seen & 4u) || env.target!=job) return PS_FRAME_IGNORE;
+    if (!(env.seen & 8u)) return PS_FRAME_BAD;
+    *result=env.result;
+    *body=(PSBytes){env.body.p,env.body.n};
     return PS_FRAME_REPLY;
-}
-
-// Connection Manager messages use the same protobuf envelope as sign-in.
-// Only the client logon packet can contain an approved renewal.
-static int cmHeader(PSFrame *f,uint32_t type,uint64_t user,uint32_t session,uint64_t job,const char *method) {
-    f->n=8;
-    if (!fixed(f,1,user) || !integer(f,2,(uint64_t)(int64_t)(int32_t)session)) return 0;
-    if (job && !fixed(f,10,job)) return 0;
-    if (method && (!text(f,12,method) || !integer(f,32,1))) return 0;
-    type|=0x80000000u;
-    uint32_t n=f->n-8;
-    __builtin_memcpy(f->data,&type,4);
-    __builtin_memcpy(f->data+4,&n,4);
-    return 1;
 }
 
 int PSCMCanDownload(const PSCM *cm) {
@@ -252,34 +267,16 @@ int PSCMTokenRequest(PSFrame *f,const PSCM *cm,PSBytes host,uint64_t job) {
 int PSCMContentReply(const PSCM *cm,PSBytes packet,unsigned action,uint64_t job,PSDepotAccess *out) {
     if (!PSCMCanDownload(cm) || !job || action>PS_CDN_TOKEN) return PS_FRAME_BAD;
     if (!packet.p || packet.n<8) return PS_FRAME_IGNORE;
-    uint32_t type,n;
-    __builtin_memcpy(&type,packet.p,4);
-    if (type!=(0x80000000u|(action==PS_DEPOT_KEY ? 5439u : 147u))) return PS_FRAME_IGNORE;
-    __builtin_memcpy(&n,packet.p+4,4);
-    if (n>packet.n-8) return PS_FRAME_BAD;
-    Input header={packet.p+8,n},body={packet.p+8+n,packet.n-8-n};
-    uint64_t target=0,user=0;
-    unsigned seen=0,status=0;
-    uint32_t session=0;
-    while (header.n) {
-        Field f;
-        if (!field(&header,&f)) return PS_FRAME_BAD;
-        if (f.key!=1 && f.key!=2 && f.key!=11 && f.key!=13) continue;
-        if (seen&(1u<<f.key)) return PS_FRAME_BAD;
-        seen|=1u<<f.key;
-        if (f.key==1 || f.key==11) {
-            if (f.wire!=1) return PS_FRAME_BAD;
-            __builtin_memcpy(f.key==1 ? &user : &target,f.bytes.p,8);
-        } else {
-            if (f.wire) return PS_FRAME_BAD;
-            if (f.key==2) session=(uint32_t)f.value;
-            else status=f.value==1;
-        }
-    }
-    if (target!=job) return PS_FRAME_IGNORE;
-    if ((user && user!=cm->user) || (session && session!=cm->session) ||
-        (action!=PS_DEPOT_KEY && !status)) return PS_FRAME_BAD;
-    seen=0;
+    uint32_t rawType;
+    __builtin_memcpy(&rawType,packet.p,4);
+    if (rawType!=(0x80000000u|(action==PS_DEPOT_KEY ? 5439u : 147u))) return PS_FRAME_IGNORE;
+    Envelope env;
+    if (!parseEnvelope(packet, &env, UINT32_MAX)) return PS_FRAME_BAD;
+    if (env.target!=job) return PS_FRAME_IGNORE;
+    if ((env.user && env.user!=cm->user) || (env.session && env.session!=cm->session) ||
+        (action!=PS_DEPOT_KEY && (!(env.seen & 8u) || env.result!=1))) return PS_FRAME_BAD;
+    Input body=env.body;
+    unsigned seen=0;
     const uint8_t *key=0;
     Input token={0};
     uint64_t value=0;
@@ -480,56 +477,30 @@ static int ownershipReply(PSCM *cm,Input body) {
 int PSCMRead(PSCM *cm,PSBytes packet,unsigned *status) {
     *status=0;
     if (!packet.p || packet.n<4 || packet.n>1048576) return PS_CM_BAD;
-    uint32_t type,n;
-    __builtin_memcpy(&type,packet.p,4);
-    if (!(type&0x80000000u)) return PS_CM_SKIP;
-    type&=0x7fffffffu;
+    uint32_t rawType;
+    __builtin_memcpy(&rawType,packet.p,4);
+    if (!(rawType&0x80000000u)) return PS_CM_SKIP;
+    uint32_t type=rawType&0x7fffffffu;
     if (type!=751 && type!=757 && type!=147 && type!=703 && type!=858) return PS_CM_SKIP;
-    if (packet.n<8) return PS_CM_BAD;
-    __builtin_memcpy(&n,packet.p+4,4);
-    if (n>packet.n-8) return PS_CM_BAD;
-    Input header={packet.p+8,n},body={packet.p+8+n,packet.n-8-n};
-    uint64_t user=0,target=0;
-    uint32_t sid=0;
-    unsigned seen=0;
-    while (header.n) {
-        Field f;
-        if (!field(&header,&f)) return PS_CM_BAD;
-        if (f.key==1) {
-            if ((seen&1) || f.wire!=1) return PS_CM_BAD;
-            seen|=1;
-            __builtin_memcpy(&user,f.bytes.p,8);
-        } else if (f.key==2) {
-            if ((seen&2) || f.wire || (f.value>UINT32_MAX && f.value<0xffffffff80000000ULL)) return PS_CM_BAD;
-            seen|=2;
-            sid=(uint32_t)f.value;
-        } else if (type==858 && f.key==11) {
-            if ((seen&4) || f.wire!=1) return PS_CM_BAD;
-            seen|=4;
-            __builtin_memcpy(&target,f.bytes.p,8);
-        }
-    }
+    Envelope env;
+    if (!parseEnvelope(packet, &env, 1048576)) return PS_CM_BAD;
     if (type==703 || type==147 || type==858) {
         if (!cm->user || !cm->session) return PS_CM_SKIP;
-        if ((user && user!=cm->user) || (sid && sid!=cm->session)) return PS_CM_BAD;
+        if ((env.user && env.user!=cm->user) || (env.session && env.session!=cm->session)) return PS_CM_BAD;
         if (type==858) {
-            if (!cm->ticketJob || target!=cm->ticketJob) return PS_CM_SKIP;
-            return ownershipReply(cm,body);
+            if (!cm->ticketJob || !(env.seen & 4u) || env.target!=cm->ticketJob) return PS_CM_SKIP;
+            return ownershipReply(cm,env.body);
         }
         if (type==703) return PS_CM_PULSE;
-        if (!cm->query) return PS_CM_SKIP;
-        PSBytes reply;
-        unsigned result;
-        int kind=PSAuthRead(packet,cm->query,&reply,&result);
-        if (kind==PS_FRAME_IGNORE) return PS_CM_SKIP;
-        if (kind!=PS_FRAME_REPLY) return PS_CM_BAD;
+        if (!cm->query || !(env.seen & 4u) || env.target!=cm->query) return PS_CM_SKIP;
+        if (!(env.seen & 8u)) return PS_CM_BAD;
         cm->query=0;
-        cm->library=result==1 ? libraryResult(reply) : PS_LIBRARY_FAILED;
-        cm->libraryError=result==1 ? 0 : result;
+        cm->library=env.result==1 ? libraryResult((PSBytes){env.body.p,env.body.n}) : PS_LIBRARY_FAILED;
+        cm->libraryError=env.result==1 ? 0 : env.result;
         return PS_CM_LIBRARY;
     }
-    unsigned beat=0,legacy=0;
-    seen=0;
+    unsigned beat=0,legacy=0,seen=0;
+    Input body=env.body;
     while (body.n) {
         Field f;
         if (!field(&body,&f)) return PS_CM_BAD;
@@ -541,10 +512,10 @@ int PSCMRead(PSCM *cm,PSBytes packet,unsigned *status) {
         if (f.key==3) beat=(unsigned)f.value;
     }
     if (type==757 || *status!=1) return cmEnd(cm);
-    if (cm->session || !sid || (user>>56)!=1 || ((user>>52)&15)!=1 || !(uint32_t)user ||
-        (cm->expected && cm->expected!=user)) return PS_CM_BAD;
-    cm->user=user;
-    cm->session=sid;
+    if (cm->session || !env.session || (env.user>>56)!=1 || ((env.user>>52)&15)!=1 || !(uint32_t)env.user ||
+        (cm->expected && cm->expected!=env.user)) return PS_CM_BAD;
+    cm->user=env.user;
+    cm->session=env.session;
     cm->heartbeat=legacy ? legacy : beat;
     if (cm->heartbeat<5 || cm->heartbeat>120) cm->heartbeat=20;
     return PS_CM_ONLINE;

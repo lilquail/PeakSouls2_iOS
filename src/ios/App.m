@@ -1,45 +1,16 @@
 #import "Launch.h"
 #import "SteamLogin.h"
 #import "SteamInstall.h"
-#import "LoginPlatform.h"
 #import "SettingsSheet.h"
+#import "DiagnosticsSheet.h"
+#ifndef BUILD_ID
+#include "build_id.h"
+#endif
 #ifdef PS_AOT
 #import "Gamepad.h"
 #import "AudioOut.h"
 #include "Prologue.h"
 #include "recomp_ios.h"
-#endif
-#if defined(PS_AOT) && !__has_include(<UIKit/UIKit.h>)
-@interface NSThread : NSObject
-- (instancetype)initWithTarget:(id)target selector:(SEL)action object:(id)object;
-@property NSUInteger stackSize;
-@property NSInteger qualityOfService;
-- (void)start;
-@end
-typedef struct { float minimum, maximum, preferred; } CAFrameRateRange;
-@interface NSRunLoop : NSObject
-+ (NSRunLoop *)mainRunLoop;
-@end
-extern NSString *const NSRunLoopCommonModes;
-@interface CADisplayLink : NSObject
-+ (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)sel;
-@property CAFrameRateRange preferredFrameRateRange;
-@property(getter=isPaused) BOOL paused;
-- (void)addToRunLoop:(NSRunLoop *)runloop forMode:(NSString *)mode;
-- (void)invalidate;
-@end
-extern int open(const char *, int, ...);
-extern long read(int, void *, unsigned long);
-extern long long lseek(int, long long, int);
-extern long write(int, const void *, unsigned long);
-extern int close(int);
-extern char *strstr(const char *, const char *);
-extern NSString *const UIApplicationUserDidTakeScreenshotNotification;
-extern NSString *const UIApplicationDidReceiveMemoryWarningNotification;
-enum { PS_O_RDONLY=0, PS_O_WRONLY=1, PS_O_APPEND=0x0008 };
-@interface MTKView (PSDisplay)
-- (void)setDrawableSize:(CGSize)size;
-@end
 #endif
 
 #ifdef PS_AOT
@@ -78,8 +49,9 @@ static NSString *mib(unsigned long long bytes) {
 #import "UITheme.h"
 #import "DS2UI.h"
 
-@interface PSController : UIViewController <UIDocumentPickerDelegate, PSSteamObserver, PSSettingsSheetDelegate, PSInstallObserver> {
+@interface PSController : UIViewController <UIDocumentPickerDelegate, PSSteamObserver, PSSettingsSheetDelegate, PSDiagnosticsDelegate, PSInstallObserver> {
     PSLaunchView *launcher;
+    __weak PSDiagnosticsSheet *diagSheet;
     PSSteamLogin *login;
     PSSteamInstall *installer;
     BOOL previousIdleTimer;
@@ -89,7 +61,7 @@ static NSString *mib(unsigned long long bytes) {
     NSString *lastStartupReport;
     NSString *folderSource;
     unsigned bootStep;
-    BOOL diagnostics, reading, picking, pickingClient, sceneActive, showLaunchResult, showRecoveredCrash;
+    BOOL reading, picking, pickingClient, sceneActive, showLaunchResult, showRecoveredCrash;
 #ifdef PS_AOT
     UIView *gameSurface;
     MTKView *gameView;
@@ -179,7 +151,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
         URLByAppendingPathComponent:@"last_session.log" isDirectory:0];
     const char *path = logURL.fileSystemRepresentation;
     if (!path) return nil;
-    int fd = open(path, PS_O_RDONLY);
+    int fd = open(path, O_RDONLY);
     if (fd < 0) return nil;
     // Keep the original build and session identity, even after an IPA update.
     // The shutdown/crash marker is at the END even for a long play session.
@@ -208,7 +180,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     // Clean sessions always finish with "[ui] folderReady done".
     if (strstr(buf, "[ui] folderReady done")) return nil;
     // Mark recovered so subsequent normal launches don't re-pop the same report.
-    int wfd = open(path, PS_O_WRONLY | PS_O_APPEND);
+    int wfd = open(path, O_WRONLY | O_APPEND);
     if (wfd >= 0) {
         const char marker[] = "[ui] folderReady done (recovered)\n";
         (void)write(wfd, marker, sizeof marker - 1);
@@ -244,7 +216,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     [login attach:self];
     launcher=[PSLaunchView new];
     [self.view addSubview:launcher];
-    [launcher build:self revision:@BUILD_ID];
+    [launcher build:self];
     // Make Saves visible in Files even before the first game launch.
     [PSGameFolder saveFolder];
 #ifdef PS_AOT
@@ -306,17 +278,19 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
         if (!login.canDownload) [installer pause];
         return;
     }
-    if (!diagnostics && !launching) [launcher home:login folder:folder reading:reading];
+    if (!launching) [launcher home:login folder:folder reading:reading];
 }
-- (void)toggleDiagnostics {
-    if (installer || login.busy || reading || picking) return;
-    diagnostics=!diagnostics;
-    if (!diagnostics) { [self steamDidChange]; return; }
-    if ((!folder || !folder->diagnostic) && [PSGameFolder hasBookmark]) {
-        [self beginRead:nil source:@"retry"];
-        return;
-    }
-    [launcher display:folder progress:nil step:0];
+- (void)openDiagnostics {
+    if (installer || login.busy || reading || picking || self.presentedViewController) return;
+    BOOL runNow = (!folder || !folder->diagnostic) && [PSGameFolder hasBookmark];
+    PSDiagnosticsSheet *sheet = [PSDiagnosticsSheet new];
+    sheet->delegate = self;
+    sheet->revision = @BUILD_ID;
+    sheet->initialFolder = folder;
+    sheet->initialBusy = runNow;
+    diagSheet = sheet;
+    [self presentSheet:sheet detents:@[[UISheetPresentationControllerDetent largeDetent]]];
+    if (runNow) [self beginRead:nil source:@"retry" diagnostics:1];
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
@@ -426,6 +400,16 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     unsigned bytes = [launching->renderer discardReusableBuffers];
     PSAOTLogLine("released buffers",mib(bytes).UTF8String);
 }
+- (NSString *)formatLiveReport:(NSString *)status attempt:(PSGameFolder *)attempt {
+    char perf[1024] = {0};
+    PSAOTPerfReport(perf, sizeof perf);
+    unsigned elapsed = (unsigned)(CACurrentMediaTime() - launchBegan);
+    return [NSString stringWithFormat:
+        @"PeakSouls " PS_DEVICE_TEST " · %@ | Scholar startup · iOS %@\n%@ at %u s.\nDisplayed %u frames, footprint %@, sampled peak %@.\n%@\n%@\n%s",
+        @BUILD_ID, [UIDevice currentDevice].systemVersion, status, elapsed,
+        attempt->renderer.displayedFrames, mib(gameMemory.current), mib(gameMemory.peak),
+        sessionTag, [attempt->renderer timingReport], perf];
+}
 - (void)sampleGameMemory:(PSGameFolder *)attempt {
     if (!gameSurface || attempt!=launching || !sceneActive) return;
     if (__atomic_load_n(&attempt->cancelled,__ATOMIC_RELAXED)) return;
@@ -443,13 +427,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     if (!(tick % 3)) [self logGameEvent:"sample"];
     else sampleFootprint(&gameMemory);
     if (!(tick % 12)) {
-        char perf[1024] = {0};
-        PSAOTPerfReport(perf, sizeof perf);
-        unsigned elapsed = (unsigned)(CACurrentMediaTime() - launchBegan);
-        lastStartupReport=[NSString stringWithFormat:
-            @"PeakSouls " PS_DEVICE_TEST " · %@ | Scholar startup · iOS %@\nReached the compiled entry. Last sample at %u s.\nDisplayed %u frames, footprint %@, sampled peak %@.\n%@\n%@\n%s",
-            @BUILD_ID,[UIDevice currentDevice].systemVersion,elapsed,
-            attempt->renderer.displayedFrames,mib(gameMemory.current),mib(gameMemory.peak),sessionTag,[attempt->renderer timingReport],perf];
+        lastStartupReport = [self formatLiveReport:@"Reached the compiled entry. Last sample" attempt:attempt];
         [[NSUserDefaults standardUserDefaults] setObject:lastStartupReport forKey:PSStartupReportKey];
     }
     [self performSelector:@selector(sampleGameMemory:) withObject:attempt afterDelay:5.0];
@@ -590,7 +568,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     }
 }
 - (void)beginDirectLaunch {
-    if (installer || reading || picking || diagnostics || !sceneActive || !PSOfferLaunch(login,folder) || !login.hasTicket)
+    if (installer || reading || picking || !sceneActive || !PSOfferLaunch(login,folder) || !login.hasTicket)
         return;
 #ifdef PS_AOT
     if (compiledSession) { [self showStartupReport:@"Reopen PeakSouls before another game session."]; return; }
@@ -618,14 +596,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     PSAOTLogLine("ui", "stopActiveGame start");
     if (gameSurface && launching->renderer) {
         sampleFootprint(&gameMemory);
-        char perf[1024] = {0};
-        PSAOTPerfReport(perf, sizeof perf);
-        unsigned elapsed = (unsigned)(CACurrentMediaTime() - launchBegan);
-        lastStartupReport = [NSString stringWithFormat:
-            @"PeakSouls " PS_DEVICE_TEST " · %@ | Scholar startup · iOS %@\nStopped by user at %u s.\nDisplayed %u frames, footprint %@, sampled peak %@.\n%@\n%@\n%s",
-            @BUILD_ID, [UIDevice currentDevice].systemVersion, elapsed,
-            launching->renderer.displayedFrames, mib(gameMemory.current), mib(gameMemory.peak),
-            sessionTag, [launching->renderer timingReport], perf];
+        lastStartupReport = [self formatLiveReport:@"Stopped by user" attempt:launching];
         [[NSUserDefaults standardUserDefaults] setObject:lastStartupReport forKey:PSStartupReportKey];
     }
     stopGame.enabled = 0;
@@ -652,7 +623,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     installer=nil;
     [UIApplication sharedApplication].idleTimerDisabled=previousIdleTimer;
     if (!error && game) {
-        [self beginRead:nil source:@"Steam download"];
+        [self beginRead:nil source:@"Steam download" diagnostics:0];
         return;
     }
     [self steamDidChange];
@@ -697,7 +668,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
         [self stopActiveGame];
         return;
     }
-    if (picking || !sceneActive || diagnostics) return;
+    if (picking || !sceneActive) return;
     switch (PSCurrentHomeStep(login,folder,reading)) {
     case PSHomeReading: return;
     case PSHomeSigningIn: [login cancel]; return;
@@ -715,23 +686,30 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     case PSHomePlay: [self beginDirectLaunch]; return;
     }
 }
-- (void)copyBoot {
-    if (reading) return;
-    BOOL passed=!folder || (folder->passed && folder->groupOK && folder->entryOK && folder->saved && folder->presenceOK);
+- (BOOL)diagnosticsCopyReport {
+    if (reading) return 0;
+    BOOL passed=!folder || (folder->passed && folder->imageOK && folder->saved);
     NSString *folderReport=folder ? [folder summaryFor:folderSource] : @"No game folder selected.";
     NSString *text=[NSString stringWithFormat:
         @"PeakSouls " PS_DEVICE_TEST " · %@ | Offline diagnostics   ·   iOS %@\n%@\n%@",
         @BUILD_ID,[UIDevice currentDevice].systemVersion,passed ? @"ALL PASSED" : @"FAILED",folderReport];
-    [launcher copied:PSWriteReportToPasteboard(text)];
+    return PSWriteReportToPasteboard(text);
 }
-- (void)forgetFolder {
+- (void)diagnosticsForgetFolder {
     if (login.busy || reading || picking) return;
     [PSGameFolder forget];
     folder=nil;
-    [launcher display:nil progress:nil step:0];
+    [diagSheet updateFolder:nil progress:nil step:0];
+    [self steamDidChange];
 }
+- (void)diagnosticsRunChecks {
+    if (!login.busy && [PSGameFolder hasBookmark])
+        [self beginRead:nil source:@"retry" diagnostics:1];
+}
+- (void)diagnosticsPickGameFolder  { [self openFolderPicker:0]; }
+- (void)diagnosticsPickSteamFolder { [self openFolderPicker:1]; }
 - (void)bootProgress:(NSString *)note {
-    if (reading && diagnostics) [launcher display:nil progress:note step:++bootStep];
+    if (reading) [diagSheet updateFolder:nil progress:note step:++bootStep];
 }
 - (void)presentSheet:(UIViewController *)vc detents:(NSArray *)detents {
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
@@ -852,34 +830,32 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
         PSAOTLogFlush();
 #endif
     }
-    if (diagnostics) [launcher display:folder progress:nil step:0];
-    else [self steamDidChange];
+    [diagSheet updateFolder:folder progress:nil step:0];
+    [self steamDidChange];
 }
-- (void)readFolder:(NSURL *)url {
+- (void)readFolder:(NSArray *)args {
     @autoreleasepool {
+        NSURL *url = args.count > 1 ? args[1] : nil;
+        BOOL full = [(NSNumber *)args[0] longLongValue] != 0;
         PSGameFolder *result=[PSGameFolder new];
-        [result inspect:url diagnostics:diagnostics notify:self];
+        [result inspect:url diagnostics:full notify:self];
         [self performSelectorOnMainThread:@selector(folderReady:) withObject:result waitUntilDone:0];
     }
 }
-- (void)beginRead:(NSURL *)url source:(NSString *)source {
+- (void)beginRead:(NSURL *)url source:(NSString *)source diagnostics:(BOOL)full {
     if (reading || picking) return;
     reading=1;
     bootStep=0;
     folderSource=source;
     folder=nil;
-    if (diagnostics) [launcher display:nil progress:@"Reading the three game DLLs…" step:0];
-    else [self steamDidChange];
-    [self performSelectorInBackground:@selector(readFolder:) withObject:url];
+    [diagSheet updateFolder:nil progress:@"Checking DarkSoulsII.exe…" step:0];
+    [self steamDidChange];
+    id items[2] = {[NSNumber numberWithBool:full], url};
+    [self performSelectorInBackground:@selector(readFolder:)
+                           withObject:[NSArray arrayWithObjects:items count:url ? 2 : 1]];
 }
-- (void)recheckFolder {
-    if (login.busy) return;
-    if ([PSGameFolder hasBookmark]) [self beginRead:nil source:@"retry"];
-    else [self pickFolder];
-}
-- (void)pickFolder {
+- (void)openSettings {
     if (installer || login.busy || reading || picking || self.presentedViewController) return;
-    if (diagnostics) { [self openFolderPicker:0]; return; }
     if (!lastStartupReport) lastStartupReport=[[NSUserDefaults standardUserDefaults] stringForKey:PSStartupReportKey];
     PSSettingsSheet *sheet = [PSSettingsSheet new];
     sheet->delegate = self;
@@ -926,21 +902,13 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
 #endif
     [self layoutPages];
 }
-- (void)pickClient {
-    if (login.busy) return;
-    [self openFolderPicker:1];
-}
 - (void)openFolderPicker:(BOOL)client {
     if (installer || reading || picking || !sceneActive) return;
-    if (client && diagnostics && !folder) return;
     UTType *type=[UTType typeWithIdentifier:@"public.folder"];
     UIDocumentPickerViewController *picker=type ? [[UIDocumentPickerViewController alloc]
         initForOpeningContentTypes:@[type] asCopy:0] : nil;
     if (!picker) {
-        if (client) {
-            if (!diagnostics) [launcher home:login folder:folder reading:0];
-            return;
-        }
+        if (client) { [launcher home:login folder:folder reading:0]; return; }
         PSGameFolder *error=[PSGameFolder new];
         error->message=@"Files unavailable";
         folderSource=@"picker";
@@ -959,11 +927,11 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     BOOL client=pickingClient;
     pickingClient=0;
     if (!urls.firstObject) return;
-    if (!client) { [self beginRead:urls.firstObject source:@"picker"]; return; }
+    if (!client) { [self beginRead:urls.firstObject source:@"picker" diagnostics:0]; return; }
     if (![PSGameFolder saveSteamFolder:urls.firstObject])
         [self installNotice:@"Select a local folder that contains steamclient64.dll."];
-    if (diagnostics) [launcher display:folder progress:nil step:0];
-    else [self steamDidChange];
+    [diagSheet updateFolder:folder progress:nil step:0];
+    [self steamDidChange];
 }
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
     (void)controller;
@@ -996,8 +964,12 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
 #ifdef PS_AOT
     PSAOTSetKeyboardHandler(NULL);
     g_activeController = nil;
-    if (launching) [launching->renderer suspendOutput];
-    PSAudioOutStop();
+    if (launching) {
+        [launching->renderer suspendOutput];
+        PSAudioOutStopOutputOnly();
+    } else {
+        PSAudioOutStop();
+    }
 #endif
     [login cancel];
 }

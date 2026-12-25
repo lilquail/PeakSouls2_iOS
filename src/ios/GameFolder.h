@@ -10,12 +10,8 @@
 
 @interface PSGameFolder : NSObject {
 @public
-    PSGameLayout layout;
     PSImageResult image;
-    PSGroupStats group;
-    PSPresence presence;
-    unsigned guardChecks;
-    BOOL presenceOK, attempting, nativeDirect, clientOK;
+    BOOL attempting, clientOK;
     double clientMS;
     PSNativeSteamSession nativeSession;
     PSLaunchImage *staged;
@@ -27,10 +23,8 @@
     unsigned exitCode;
 #endif
     NSObject *observer;
-    PSEntryReport entry;
-    unsigned pages, stage, tail;
-    double milliseconds, entryMS;
-    BOOL saved, restored, imageOK, entryOK, groupOK, passed, diagnostic;
+    unsigned pages, stage;
+    BOOL saved, restored, imageOK, passed, diagnostic;
     NSString *message;
 @private
     NSData *archiveBookmark;

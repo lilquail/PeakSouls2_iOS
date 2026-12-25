@@ -76,7 +76,6 @@ enum {
     OP_NOT              = 59,
     OP_OR               = 60,
     OP_RET              = 62,
-    OP_RETC             = 63,
     OP_ROUND_NE         = 64,
     OP_ROUND_NI         = 65,
     OP_ROUND_PI         = 66,
@@ -86,7 +85,6 @@ enum {
     OP_SAMPLE_C         = 70,
     OP_SAMPLE_C_LZ      = 71,
     OP_SAMPLE_L         = 72,
-    OP_SAMPLE_D         = 73,
     OP_SAMPLE_B         = 74,
     OP_SQRT             = 75,
     OP_SINCOS           = 77,
@@ -102,7 +100,6 @@ enum {
     OP_DCL_RESOURCE     = 88,
     OP_DCL_CONSTANTBUF  = 89,
     OP_DCL_SAMPLER      = 90,
-    OP_DCL_INDEX_RANGE  = 91,
     OP_DCL_INPUT        = 95,
     OP_DCL_INPUT_SGV    = 96,
     OP_DCL_INPUT_SIV    = 97,
@@ -307,10 +304,14 @@ typedef struct Operand {
     uint32_t imm[4];
 } Operand;
 
-static int decode_operand(const uint32_t *w, size_t total, size_t *pos, Operand *out) {
+static inline uint32_t shex_word(const uint8_t *shex, size_t idx) {
+    return rd_u32(shex + idx * 4u);
+}
+
+static int decode_operand(const uint8_t *shex, size_t total, size_t *pos, Operand *out) {
     if (*pos >= total) return -1;
     ps_zero(out, sizeof(*out));
-    uint32_t tok = w[(*pos)++];
+    uint32_t tok = shex_word(shex, (*pos)++);
     out->num_comp = tok & 3u;
     out->sel_mode = (tok >> 2) & 3u;
     out->type = (tok >> 12) & 0xffu;
@@ -333,7 +334,7 @@ static int decode_operand(const uint32_t *w, size_t total, size_t *pos, Operand 
     uint32_t ext = (tok >> 31) & 1u;
     while (ext) {
         if (*pos >= total) return -1;
-        uint32_t et = w[(*pos)++];
+        uint32_t et = shex_word(shex, (*pos)++);
         if ((et & 0x3fu) == 1u) {
             uint32_t mod = (et >> 6) & 0xffu;
             if (mod & 1u) out->neg = 1;
@@ -345,7 +346,7 @@ static int decode_operand(const uint32_t *w, size_t total, size_t *pos, Operand 
     if (out->type == OPER_IMM32) {
         uint32_t n = (out->num_comp == 1u) ? 1u : ((out->num_comp == 2u) ? 4u : 0u);
         if (*pos + n > total) return -1;
-        for (uint32_t i = 0; i < n; ++i) out->imm[i] = w[(*pos)++];
+        for (uint32_t i = 0; i < n; ++i) out->imm[i] = shex_word(shex, (*pos)++);
         if (n == 1u) out->imm[1] = out->imm[2] = out->imm[3] = out->imm[0];
         return 0;
     }
@@ -355,14 +356,14 @@ static int decode_operand(const uint32_t *w, size_t total, size_t *pos, Operand 
         uint32_t rep = (tok >> (22u + 3u * d)) & 7u;
         if (rep == 0u) {
             if (*pos >= total) return -1;
-            out->idx_val[d] = w[(*pos)++];
+            out->idx_val[d] = shex_word(shex, (*pos)++);
         } else if (rep == 2u || rep == 3u) {
             if (rep == 3u) {
                 if (*pos >= total) return -1;
-                out->idx_val[d] = w[(*pos)++];
+                out->idx_val[d] = shex_word(shex, (*pos)++);
             }
             Operand rel;
-            if (decode_operand(w, total, pos, &rel) != 0) return -1;
+            if (decode_operand(shex, total, pos, &rel) != 0) return -1;
             if (rel.type != OPER_TEMP) return -1;
             out->has_rel[d] = 1;
             out->rel_reg[d] = rel.idx_val[0];
@@ -370,6 +371,43 @@ static int decode_operand(const uint32_t *w, size_t total, size_t *pos, Operand 
         } else {
             return -1;
         }
+    }
+    return 0;
+}
+
+// Advance *p to the next non-customdata instruction, skipping extended opcode tokens.
+// Returns 1 if an instruction was yielded, 0 at end of stream, -1 on malformed length.
+static int next_shex_inst(const uint8_t *shex, size_t word_cnt, size_t *p,
+                          uint32_t *tok_out, size_t *q_out, size_t *end_out,
+                          char *err_out, size_t err_cap) {
+    while (*p < word_cnt) {
+        uint32_t tok = shex_word(shex, *p);
+        uint32_t op = tok & 0x7ffu;
+        if (op == OP_CUSTOMDATA) {
+            if (*p + 1 >= word_cnt) { set_err(err_out, err_cap, "Truncated customdata"); return -1; }
+            uint32_t len = shex_word(shex, *p + 1);
+            if (len < 2 || *p + len > word_cnt) { set_err(err_out, err_cap, "Invalid customdata length"); return -1; }
+            *p += len;
+            continue;
+        }
+        uint32_t len = (tok >> 24) & 0x7fu;
+        if (len == 0 || *p + len > word_cnt) {
+            set_err(err_out, err_cap, "Invalid instruction length at word %zu", *p);
+            return -1;
+        }
+        size_t end_p = *p + len;
+        size_t q = *p + 1;
+        if (tok & 0x80000000u) {
+            while (q < end_p) {
+                uint32_t et = shex_word(shex, q++);
+                if (!(et & 0x80000000u)) break;
+            }
+        }
+        *p = end_p;
+        *tok_out = tok;
+        *q_out = q;
+        *end_out = end_p;
+        return 1;
     }
     return 0;
 }
@@ -639,19 +677,13 @@ int PSDxbcToMsl(
         return -1;
     }
 
-    uint32_t words[4096];
-    if (word_cnt > 4096u) {
-        set_err(err_out, err_cap, "Shader exceeds 4096 words (%zu)", word_cnt);
-        return -1;
-    }
-    for (size_t i = 0; i < word_cnt; ++i) words[i] = rd_u32(shex + i * 4u);
-
     PSDxbcShaderInfo info;
     ps_zero(&info, sizeof(info));
     info.stage = stage;
     info.major = major;
     info.minor = minor;
 
+    uint32_t temp_count = 0;
     int uses_bfi = 0;
     uint32_t in_reg_mask = 0;
     uint32_t out_reg_mask = 0;
@@ -736,60 +768,39 @@ int PSDxbcToMsl(
 
     // Pass 1: Scan declarations & sample_c / bfi
     size_t p = 2;
-    while (p < word_cnt) {
-        uint32_t tok = words[p];
+    uint32_t tok = 0;
+    size_t q = 0, end_p = 0;
+    int step;
+    while ((step = next_shex_inst(shex, word_cnt, &p, &tok, &q, &end_p, err_out, err_cap)) > 0) {
         uint32_t op = tok & 0x7ffu;
-        uint32_t len = 0;
-        if (op == OP_CUSTOMDATA) {
-            if (p + 1 >= word_cnt) { set_err(err_out, err_cap, "Truncated customdata"); return -1; }
-            len = words[p + 1];
-            if (len < 2 || p + len > word_cnt) { set_err(err_out, err_cap, "Invalid customdata length"); return -1; }
-            p += len;
-            continue;
-        }
-        len = (tok >> 24) & 0x7fu;
-        if (len == 0 || p + len > word_cnt) {
-            set_err(err_out, err_cap, "Invalid instruction length at word %zu", p);
-            return -1;
-        }
-        size_t q = p + 1;
-        if (tok & 0x80000000u) {
-            while (q < p + len) {
-                uint32_t et = words[q++];
-                if (!(et & 0x80000000u)) break;
-            }
-        }
         if (op == OP_DCL_TEMPS) {
-            if (q < p + len) info.temp_count = words[q];
+            if (q < end_p) temp_count = shex_word(shex, q);
         } else if (op == OP_DCL_CONSTANTBUF) {
             Operand cb;
-            if (decode_operand(words, p + len, &q, &cb) == 0 && cb.type == OPER_CBUFFER && cb.idx_val[0] < 16) {
+            if (decode_operand(shex, end_p, &q, &cb) == 0 && cb.type == OPER_CBUFFER && cb.idx_val[0] < 16) {
                 info.cb_mask |= (1u << cb.idx_val[0]);
-                info.cb_vec4_count[cb.idx_val[0]] = cb.idx_val[1];
             }
         } else if (op == OP_DCL_RESOURCE) {
             uint32_t dim = (tok >> 11) & 0x1fu;
             Operand t;
-            if (decode_operand(words, p + len, &q, &t) == 0 && t.type == OPER_RESOURCE && t.idx_val[0] < 32) {
+            if (decode_operand(shex, end_p, &q, &t) == 0 && t.type == OPER_RESOURCE && t.idx_val[0] < 32) {
                 info.srv_mask |= (1u << t.idx_val[0]);
                 info.srv_dim[t.idx_val[0]] = (uint8_t)dim;
             }
         } else if (op == OP_DCL_SAMPLER) {
-            uint32_t mode = (tok >> 11) & 0xfu;
             Operand s;
-            if (decode_operand(words, p + len, &q, &s) == 0 && s.type == OPER_SAMPLER && s.idx_val[0] < 16) {
+            if (decode_operand(shex, end_p, &q, &s) == 0 && s.type == OPER_SAMPLER && s.idx_val[0] < 16) {
                 info.sampler_mask |= (1u << s.idx_val[0]);
-                if (mode == 1u) info.cmp_sampler_mask |= (1u << s.idx_val[0]);
             }
         } else if (op == OP_DCL_INPUT_PS) {
             uint32_t interp = (tok >> 11) & 0xfu;
             Operand inp;
-            if (decode_operand(words, p + len, &q, &inp) == 0 && inp.type == OPER_INPUT && inp.idx_val[0] < 32) {
+            if (decode_operand(shex, end_p, &q, &inp) == 0 && inp.type == OPER_INPUT && inp.idx_val[0] < 32) {
                 ps_interp[inp.idx_val[0]] = (uint8_t)interp;
             }
         } else if (op == OP_DCL_INPUT_PS_SGV) {
             Operand inp;
-            if (decode_operand(words, p + len, &q, &inp) == 0 && q < p + len && words[q] == SV_IS_FRONT_FACE) {
+            if (decode_operand(shex, end_p, &q, &inp) == 0 && q < end_p && shex_word(shex, q) == SV_IS_FRONT_FACE) {
                 uint32_t r = inp.idx_val[0];
                 if (r < 32 && (!(ps_sig_seen & (1u << r)) || (ps_sig_live & (1u << r)))) {
                     ff_in_reg = (int)r;
@@ -798,7 +809,7 @@ int PSDxbcToMsl(
             }
         } else if (op == OP_DCL_INPUT_PS_SIV) {
             Operand inp;
-            if (decode_operand(words, p + len, &q, &inp) == 0 && q < p + len && words[q] == SV_POSITION) {
+            if (decode_operand(shex, end_p, &q, &inp) == 0 && q < end_p && shex_word(shex, q) == SV_POSITION) {
                 uint32_t r = inp.idx_val[0];
                 if (r < 32 && (!(ps_sig_seen & (1u << r)) || (ps_sig_live & (1u << r)))) {
                     pos_in_reg = (int)r;
@@ -807,31 +818,31 @@ int PSDxbcToMsl(
             }
         } else if (op == OP_DCL_INPUT_SGV) {
             Operand inp;
-            if (decode_operand(words, p + len, &q, &inp) == 0 && q < p + len && words[q] == SV_VERTEX_ID) {
+            if (decode_operand(shex, end_p, &q, &inp) == 0 && q < end_p && shex_word(shex, q) == SV_VERTEX_ID) {
                 vid_in_reg = (int)inp.idx_val[0];
                 info.uses_vertex_id = 1;
             }
         } else if (op == OP_SAMPLE_C || op == OP_SAMPLE_C_LZ) {
             Operand dst, coord, res;
-            if (decode_operand(words, p + len, &q, &dst) == 0 &&
-                decode_operand(words, p + len, &q, &coord) == 0 &&
-                decode_operand(words, p + len, &q, &res) == 0 &&
+            if (decode_operand(shex, end_p, &q, &dst) == 0 &&
+                decode_operand(shex, end_p, &q, &coord) == 0 &&
+                decode_operand(shex, end_p, &q, &res) == 0 &&
                 res.type == OPER_RESOURCE && res.idx_val[0] < 32) {
                 info.depth_srv_mask |= (1u << res.idx_val[0]);
             }
         } else if (op == OP_LD) {
             Operand dst, coord, res;
-            if (decode_operand(words, p + len, &q, &dst) == 0 &&
-                decode_operand(words, p + len, &q, &coord) == 0 &&
-                decode_operand(words, p + len, &q, &res) == 0 &&
+            if (decode_operand(shex, end_p, &q, &dst) == 0 &&
+                decode_operand(shex, end_p, &q, &coord) == 0 &&
+                decode_operand(shex, end_p, &q, &res) == 0 &&
                 res.type == OPER_RESOURCE && res.idx_val[0] < 32) {
                 info.ld_srv_mask |= (1u << res.idx_val[0]);
             }
         } else if (op == OP_BFI) {
             uses_bfi = 1;
         }
-        p += len;
     }
+    if (step < 0) return -1;
 
     const char *fn_name = (entry_name && entry_name[0]) ? entry_name :
                           (stage == PS_DXBC_VERTEX ? "vsMain" : "psMain");
@@ -969,7 +980,7 @@ int PSDxbcToMsl(
     }
     sb_puts(&sb, ") {\n");
 
-    for (uint32_t i = 0; i < info.temp_count; ++i) {
+    for (uint32_t i = 0; i < temp_count; ++i) {
         sb_appendf(&sb, "    float4 r%u = float4(0.0f);\n", i);
     }
     if (stage == PS_DXBC_VERTEX) {
@@ -1014,34 +1025,17 @@ int PSDxbcToMsl(
     // Pass 2: Emit Body
     int indent = 1;
     p = 2;
-    while (p < word_cnt) {
-        uint32_t tok = words[p];
+    while (next_shex_inst(shex, word_cnt, &p, &tok, &q, &end_p, err_out, err_cap) > 0) {
         uint32_t op = tok & 0x7ffu;
-        if (op == OP_CUSTOMDATA) {
-            p += words[p + 1];
-            continue;
-        }
-        uint32_t len = (tok >> 24) & 0x7fu;
-        size_t end_p = p + len;
-        size_t q = p + 1;
-        if (tok & 0x80000000u) {
-            while (q < end_p) {
-                uint32_t et = words[q++];
-                if (!(et & 0x80000000u)) break;
-            }
-        }
-        p = end_p;
-
         if (op == OP_NOP || (op >= 88u && op <= 106u)) continue;
 
-        info.instruction_count++;
         int sat = (tok & 0x2000u) != 0;
         int test_nz = ((tok >> 18) & 1u) != 0;
 
         Operand a[6];
         int argc = 0;
         while (q < end_p) {
-            if (argc >= 6 || decode_operand(words, end_p, &q, &a[argc]) != 0) {
+            if (argc >= 6 || decode_operand(shex, end_p, &q, &a[argc]) != 0) {
                 set_err(err_out, err_cap, "Operand decode failed on op %u", op);
                 return -1;
             }

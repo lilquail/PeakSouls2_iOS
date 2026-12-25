@@ -2,11 +2,6 @@
 
 #include "steam_wire.h"
 
-void PSGuardClear(PSGuard *g) {
-    volatile uint8_t *p=(volatile uint8_t *)g;
-    for (unsigned i=0;i<sizeof *g;i++) p[i]=0;
-}
-
 static int confirmation(Input in,unsigned *method) {
     int seen=0;
     while (in.n) {
@@ -151,37 +146,4 @@ unsigned PSGuardReply(PSGuard *g,unsigned result,const uint8_t *data,unsigned si
 end:
     PSGuardClear(g);
     return next;
-}
-
-// Generated test values only. No transport and no live account input.
-unsigned PSGuardExercise(void) {
-    static const uint8_t begin[]={8,172,2,18,3,1,2,3,29,0,0,128,63,34,2,8,4};
-    static const uint8_t mobile[]={8,45,40,1};
-    static const uint8_t missingAccount[]={8,1,18,1,2,29,0,0,128,63,34,2,8,3};
-    static const uint8_t first[]={8,172,2,18,3,1,2,3},second[]={8,45,18,3,1,2,3};
-    uint8_t out[80]={0};
-    PSGuard g;
-    unsigned checks=0;
-    if (!PSGuardBegin(&g,1,missingAccount,sizeof missingAccount,0)) ++checks;
-    if (PSGuardBegin(&g,1,begin,sizeof begin,0) && g.method==PS_DEVICE_CONFIRM) ++checks;
-    if (!PSGuardPoll(&g,999,out,sizeof out) && !PSGuardPoll(&g,1000,out,sizeof first-1)) ++checks;
-    const uint64_t now=1000;
-    if (PSGuardPoll(&g,now,out,sizeof out)==sizeof first && !__builtin_memcmp(out,first,sizeof first)) ++checks;
-    if (!PSGuardPoll(&g,now,out,sizeof out) &&
-        PSGuardReply(&g,1,mobile,sizeof mobile,now)==PS_GUARD_WAIT) ++checks;
-    if (PSGuardPoll(&g,now+1000,out,sizeof out)==sizeof second && !__builtin_memcmp(out,second,sizeof second)) ++checks;
-    if (PSGuardReply(&g,1,0,0,now+1000)==PS_GUARD_WAIT && !PSGuardPoll(&g,120000,out,sizeof out) && !g.client) ++checks;
-    if (PSGuardBegin(&g,1,begin,sizeof begin,0) && PSGuardPoll(&g,1000,out,sizeof out) &&
-        PSGuardReply(&g,5,0,0,1000)==PS_GUARD_STOP && !g.count && !g.client) ++checks;
-    static const uint8_t pending[]={8,0,26,0,34,0,40,1};
-    static const uint8_t ready[]={26,1,'x',34,0,50,1,'y'};
-    if (PSGuardBegin(&g,1,begin,sizeof begin,0) && PSGuardPoll(&g,13000,out,sizeof out) &&
-        PSGuardReconnect(&g,13001) && g.deadline==120000 && !PSGuardPoll(&g,13999,out,sizeof out)) ++checks;
-    if (PSGuardPoll(&g,14000,out,sizeof out)==sizeof first && !__builtin_memcmp(out,first,sizeof first) &&
-        !PSGuardReconnect(&g,14001)) ++checks;
-    if (PSGuardReply(&g,1,pending,sizeof pending,14001)==PS_GUARD_WAIT && g.client==300) ++checks;
-    if (PSGuardPoll(&g,15001,out,sizeof out) &&
-        PSGuardReply(&g,1,ready,sizeof ready,15002)==PS_GUARD_HANDOFF && !g.client && !g.reconnected) ++checks;
-    PSGuardClear(&g);
-    return checks;
 }

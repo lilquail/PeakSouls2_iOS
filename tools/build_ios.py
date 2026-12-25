@@ -90,27 +90,23 @@ LIBS = {
     ),
     "Security": (
         None,
-        "_SecCertificateCreateWithData _SecPolicyCreateSSL _SecTrustCreateWithCertificates "
-        "_SecTrustSetNetworkFetchAllowed _SecTrustEvaluateWithError _SecKeyCreateWithData _SecKeyCreateEncryptedData "
+        "_SecKeyCreateWithData _SecKeyCreateEncryptedData "
         "_kSecKeyAlgorithmRSAEncryptionPKCS1 _kSecAttrKeyClass _kSecAttrKeyClassPublic _kSecAttrKeyType "
-        "_kSecAttrKeyTypeRSA _SecKeyCreateRandomKey _SecKeyCopyPublicKey _SecKeyCreateDecryptedData "
-        "_kSecAttrKeyTypeECSECPrimeRandom _kSecAttrKeySizeInBits _kSecKeyAlgorithmECIESEncryptionStandardX963SHA256AESGCM "
-        "_SecItemAdd _SecItemUpdate _SecItemCopyMatching _SecItemDelete _kSecClass _kSecClassGenericPassword "
+        "_kSecAttrKeyTypeRSA _SecItemAdd _SecItemCopyMatching _SecItemDelete _kSecClass _kSecClassGenericPassword "
         "_kSecAttrService _kSecAttrAccount _kSecAttrSynchronizable _kSecAttrAccessible "
         "_kSecAttrAccessibleWhenUnlockedThisDeviceOnly _kSecValueData _kSecReturnData",
     ),
     "CoreFoundation": (
         None,
         "_CFStringCreateWithCString _CFArrayCreate ___CFConstantStringClassReference _CFDataCreate _CFRelease "
-        "_CFNumberCreate _CFDataCreateWithBytesNoCopy _kCFAllocatorNull "
-        "_CFDataGetBytePtr _CFDataGetLength _CFDataGetTypeID _CFGetTypeID _CFDictionaryCreate "
+        "_CFDataGetBytePtr _CFDataGetLength _CFDictionaryCreate "
         "_kCFTypeDictionaryKeyCallBacks _kCFTypeDictionaryValueCallBacks _kCFBooleanTrue _kCFBooleanFalse",
     ),
     "Foundation": (
         None,
         "_NSClassFromString _NSSetUncaughtExceptionHandler _OBJC_CLASS_$_NSNotificationCenter "
         "_OBJC_CLASS_$_NSThread _OBJC_CLASS_$_NSFileManager _NSURLErrorDomain _NSPOSIXErrorDomain "
-        "_OBJC_CLASS_$_NSString _OBJC_CLASS_$_NSMutableData _OBJC_CLASS_$_NSCondition _OBJC_CLASS_$_NSBundle _OBJC_CLASS_$_NSCache "
+        "_OBJC_CLASS_$_NSString _OBJC_CLASS_$_NSMutableData _OBJC_CLASS_$_NSCondition "
         "_OBJC_CLASS_$_NSMutableString _OBJC_CLASS_$_NSData _OBJC_CLASS_$_NSDictionary _OBJC_CLASS_$_NSHTTPURLResponse "
         "_OBJC_CLASS_$_NSJSONSerialization _OBJC_CLASS_$_NSOperationQueue _OBJC_CLASS_$_NSURLSession "
         "_OBJC_CLASS_$_NSOperation _OBJC_METACLASS_$_NSOperation _OBJC_CLASS_$_NSProcessInfo "
@@ -150,25 +146,25 @@ LIBS = {
         "_CGContextDrawLinearGradient _CGContextDrawRadialGradient _CGContextSetRGBFillColor "
         "_CGContextSetRGBStrokeColor _CGContextSetLineWidth _CGContextSetLineCap _CGContextSetLineJoin "
         "_CGContextFillRect _CGContextStrokeRect _CGContextFillEllipseInRect _CGContextClipToRect "
-        "_CGContextMoveToPoint _CGContextAddLineToPoint _CGContextAddCurveToPoint _CGContextAddQuadCurveToPoint "
+        "_CGContextMoveToPoint _CGContextAddLineToPoint _CGContextAddQuadCurveToPoint "
         "_CGContextAddArc _CGContextClosePath _CGContextFillPath _CGContextStrokePath",
     ),
     "UIKit": (
         None,
         "_UIApplicationMain _UIApplicationUserDidTakeScreenshotNotification _UIApplicationDidReceiveMemoryWarningNotification "
-        "_UIGraphicsGetCurrentContext _UIAccessibilityIsReduceMotionEnabled _UIRectFill "
+        "_UIGraphicsGetCurrentContext "
         "_NSFontAttributeName _NSForegroundColorAttributeName _NSKernAttributeName "
         "_OBJC_METACLASS_$_UIView _OBJC_METACLASS_$_UIControl _OBJC_METACLASS_$_UIResponder _OBJC_METACLASS_$_UIViewController "
         + " ".join(
             "_OBJC_CLASS_$_UI" + cls
             for cls in (
                 "ActivityIndicatorView", "ActivityViewController", "AlertAction", "AlertController", "Application", "BarButtonItem",
-                "BlurEffect", "Button", "ButtonConfiguration", "Color", "Control", "Device",
-                "DocumentPickerViewController", "Font", "Image", "ImageView",
+                "Button", "ButtonConfiguration", "Color", "Control", "Device",
+                "DocumentPickerViewController", "Font", "Image",
                 "ImpactFeedbackGenerator", "Label", "NavigationBarAppearance", "NavigationController", "Pasteboard",
-                "Responder", "ScrollView", "SegmentedControl",
-                "SheetPresentationControllerDetent", "Switch", "TextView", "View",
-                "ViewController", "VisualEffectView", "Window",
+                "Responder", "ScrollView",
+                "SheetPresentationControllerDetent", "TextView", "View",
+                "ViewController", "Window",
             )
         ),
     ),
@@ -383,8 +379,6 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="ios-", dir=BUILD) as tmp:
         out = Path(tmp)
         kernel = _prepare_winmodule_tables(out, clang, use_cache)
-        # scholar.c includes handlers.inc as a table of recognized diagnostic names.
-        (out / "handlers.inc").write_text('{"kernel32.dll","CloseHandle"},\n', encoding="ascii", newline="\n")
 
         drm_srcs = list(config.DRM_SRCS)
         ios_srcs = list(config.IOS_SHELL_SRCS)
@@ -468,7 +462,13 @@ def main() -> int:
         inputs.extend(notices.values())
         inputs.extend(fonts.values())
         stamp = f"{DEVICE_TEST}/{BUNDLE_VERSION}/{int(aot)}/".encode("ascii")
-        revision = hashlib.sha256(stamp + b"".join(f.read_bytes() for f in inputs)).hexdigest()[:8].upper()
+        digest = hashlib.sha256(stamp)
+        for f in inputs:
+            with f.open("rb") as fp:
+                while chunk := fp.read(1 << 20):
+                    digest.update(chunk)
+        revision = digest.hexdigest()[:8].upper()
+        (out / "build_id.h").write_text(f'#define BUILD_ID "{revision}"\n', encoding="utf-8")
 
         base_flags = [
             str(clang),
@@ -506,15 +506,13 @@ def main() -> int:
 
         for src in drm_srcs:
             obj = f"{src.stem}.o"
-            opt = ["-O3"] if src.stem == "entry" else []
+            opt = ["-O3"] if src.stem == "x64_interp" else []
             jobs.append((obj, [*base_flags, *opt, "-c", str(src), "-o", obj]))
             objs.append(obj)
 
         for src in ios_srcs:
             obj = f"{src.stem}.o"
             extra_def = [f'-DPS_DEVICE_TEST="{DEVICE_TEST}"']
-            if src.stem == "App":
-                extra_def.append(f'-DBUILD_ID="{revision}"')
             jobs.append((obj, [*base_flags, "-fobjc-arc", *extra_def, "-c", str(src), "-o", obj]))
             objs.append(obj)
 
@@ -633,9 +631,7 @@ def main() -> int:
             "_OBJC_CLASS_$_PSScene",
             "_OBJC_CLASS_$_PSController",
             "_PSLaunchScholarDirect",
-            "_PSGameStart",
             "_PSKernelImage",
-            "_PSGuardExercise",
             "_PSCMLogon",
             "_OBJC_CLASS_$_PSSteamInstall",
             "_PSDepotMatches",
@@ -645,7 +641,8 @@ def main() -> int:
             if not executable.has_symbol(sym):
                 raise RuntimeError(f"Missing required iOS symbol {sym}")
 
-        linked_kernel, _tables = winmodule.read_linked(executable)
+        pos = executable.get_symbol("_PSKernelImage").value
+        linked_kernel = bytes(executable.get_content_from_virtual_address(pos, len(kernel)))
         if linked_kernel != kernel:
             raise RuntimeError("Linked guest Win32 module image differs from generated table")
 

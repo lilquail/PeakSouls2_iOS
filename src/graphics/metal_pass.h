@@ -53,17 +53,8 @@ static inline int PSMetalHasColor(const PSMetalTargets *targets, PSHandleId view
     return 0;
 }
 
-static inline int PSMetalCanFold(const PSMetalClears *pending, const PSMetalTargets *targets) {
-    for (unsigned i = 0; i < pending->depthCount; i++)
-        if (pending->depths[i].dsv != targets->dsv) return 0;
-    for (unsigned i = 0; i < pending->count; i++)
-        if (!PSMetalHasColor(targets, pending->colors[i].view)) return 0;
-    return 1;
-}
-
 static inline const float *PSMetalClearColor(const PSMetalClears *pending, PSHandleId view) {
-    // The last clear of a view wins. Preserve insertion order for standalone clears.
-    for (unsigned i = pending->count; i--;)
+    for (unsigned i = 0; i < pending->count; i++)
         if (pending->colors[i].view == view) return pending->colors[i].rgba;
     return NULL;
 }

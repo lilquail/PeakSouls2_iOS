@@ -1,7 +1,23 @@
 #import "SteamInstall.h"
 #import "GameFolder.h"
-#import "InstallPlatform.h"
+#import "LoginPlatform.h"
 #include "steam_depot.h"
+
+#if __has_include(<CommonCrypto/CommonCryptor.h>)
+#include <CommonCrypto/CommonCryptor.h>
+#include <CommonCrypto/CommonDigest.h>
+#else
+extern NSString *const NSURLIsExcludedFromBackupKey, *const NSURLVolumeAvailableCapacityForImportantUsageKey;
+@interface NSURL (PSInstallResources)
+- (BOOL)setResourceValue:(id)value forKey:(NSString *)name error:(NSError **)error;
+- (BOOL)getResourceValue:(id *)value forKey:(NSString *)name error:(NSError **)error;
+@end
+extern unsigned char *CC_SHA1(const void *, unsigned, unsigned char *);
+extern unsigned char *CC_SHA256(const void *, unsigned, unsigned char *);
+extern int CCCrypt(unsigned, unsigned, unsigned, const void *, unsigned long, const void *,
+                   const void *, unsigned long, void *, unsigned long, unsigned long *);
+enum { kCCDecrypt=1, kCCAlgorithmAES=0, kCCOptionPKCS7Padding=1, kCCOptionECBMode=2 };
+#endif
 
 // Steam login and UIKit stay on main. Network completions, decoding, and
 // staging are serialized on a separate queue with up to six GETs in flight.
@@ -267,7 +283,7 @@ static NSArray *steamCaches(NSData *data) {
     PSZipEntry entry;
     if (zip.length!=package.size || __builtin_memcmp(hash,package.sha,32) ||
         !PSZipFind(bytes(zip),"steamclient64.dll",&entry) || entry.size<=4096 ||
-        entry.size>sizeof(((PSLaunchImage *)0)->clientFile)) {
+        entry.size>PS_CLIENT_MAX_BYTES) {
         [self finish:@"Steam’s update failed verification. Retry or choose a Steam folder."];
         return;
     }

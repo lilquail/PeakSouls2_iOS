@@ -26,8 +26,6 @@ from tools import config, scholar_target
 
 DEFAULT_GAME_DIR = config.DEFAULT_GAME_DIR
 DEFAULT_OUTDIR = config.GEN_DIR
-RDATA_IAT_SHIFT = scholar_target.RDATA_IAT_SHIFT
-GAME_IAT_LAST = scholar_target.GAME_IAT_LAST
 
 FUNCTIONS_PER_FILE = 400
 
@@ -101,6 +99,8 @@ def _write_funcs_h(outdir: Path, funcs: list[int], import_names: list[str]) -> N
         "jmp_buf *rt_eh_prepare(CPU *c);",
         "void rt_eh_resumed(CPU *c);",
         "void rt_arxan_ret(CPU *c, uint64_t target);",
+        "void rt_arxan_ret_tail(CPU *c);",
+        "void call_ind_tail(CPU *c);",
         "#ifdef _WIN32",
         "#define rt_eh_site(c) do { if (setjmp(*rt_eh_prepare(c))) { rt_eh_resumed(c); return; } } while (0)",
         "#else",
@@ -145,53 +145,10 @@ def _write_exe_tables(outdir: Path, pe, funcs: list[int], import_names: list[str
     _write_if_changed(outdir / "tables.c", "\n".join(lines) + "\n")
 
 
-def _write_module_tables(outdir: Path, module: str, pe, funcs: list[int], import_names: list[str]) -> None:
-    c_mod = _cname(module)
-    lines = [
-        '#include "cpu.h"',
-        '#include "tables.h"',
-        '#include "funcs.h"',
-        "static const GFunc funcs[] = {",
-    ]
-    lines.extend(f"  {{0x{a:x}ull, F_{a:x}}}," for a in funcs)
-    lines.append("};")
-    for name in import_names:
-        lines.append(f'__attribute__((weak)) void I_{_cname(name)}(CPU *c) {{ unimpl_import(c, "{name}"); }}')
-    lines.append("static const GImport imports[] = {")
-    for slot, name in sorted(pe.iat.items()):
-        lines.append(f'  {{0x{slot:x}ull, "{name}", I_{_cname(name)}}},')
-    lines.append("  {0, 0, 0}")
-    lines.append("};")
-    lines.append("static const GSection sections[] = {")
-    for sec in pe.sections:
-        lines.append('  {"%s", 0x%xull, 0x%x, 0x%x, 0x%x, 0x%x},' % sec)
-    lines.append("};")
-    relocs = pe.relocs if pe.delta else []
-    lines.append("static const uint64_t relocs[] = {")
-    lines.extend(f"  0x{slot:x}ull," for slot in relocs)
-    lines.append("  0")
-    lines.append("};")
-    lines.append(
-        f'const GModule gmod_{c_mod} = {{ "{module.lower()}", funcs, {len(funcs)}, imports, {len(pe.iat)}, '
-        f'sections, {len(pe.sections)}, 0x{pe.base:x}ull, 0x{pe.size:x}ull, 0x{pe.entry:x}ull, '
-        f'relocs, {len(relocs)}, {pe.delta}ll, "{pe.loaded_sha256}" }};'
-    )
-    dll = module.lower() + ".dll"
-    for name, addr in sorted(pe.exports.items()):
-        if not name.startswith("#"):
-            lines.append(f'void I_{_cname(dll + "!" + name)}(CPU *c) {{ rt_module_call(c, &gmod_{c_mod}, 0x{addr:x}ull); }}')
-    for ordinal, addr in sorted(pe.export_ordinals.items()):
-        lines.append(f'void I_{_cname(f"{dll}!#{ordinal}")}(CPU *c) {{ rt_module_call(c, &gmod_{c_mod}, 0x{addr:x}ull); }}')
-    lines.append(f"__attribute__((constructor)) static void register_module_{c_mod}(void) {{ rt_register_module(&gmod_{c_mod}); }}")
-    _write_if_changed(outdir / "tables.c", "\n".join(lines) + "\n")
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", type=Path, default=DEFAULT_GAME_DIR / "DarkSoulsII.exe")
     parser.add_argument("--outdir", type=Path, default=DEFAULT_OUTDIR)
-    parser.add_argument("--module", type=str, default=None, help="Translate as a DLL module (e.g. fmodex64)")
-    parser.add_argument("--rebase", type=lambda s: int(s, 16), default=None)
     parser.add_argument("--entry", type=lambda s: int(s, 16), default=scholar_target.DEFAULT_ENTRY, help="Override entry (default mainCRTStartup)")
     parser.add_argument("--native", type=Path, default=config.SRC_RECOMP / "native.txt", help="Native C function override list")
     parser.add_argument("--workers", type=int, default=min(12, max(1, os.cpu_count() or 4)))
@@ -199,7 +156,7 @@ def main() -> int:
     args = parser.parse_args()
 
     native_map: dict[int, str] = {}
-    if args.module is None and args.native and args.native.is_file():
+    if args.native and args.native.is_file():
         for raw_line in args.native.read_text(encoding="utf-8").splitlines():
             line = raw_line.split("#", 1)[0].strip()
             if line:
@@ -210,12 +167,11 @@ def main() -> int:
         raise SystemExit(f"Image not found: {args.image}")
 
     t0 = time.perf_counter()
-    is_exe = args.module is None
-    tr = _load_translator(str(args.image), args.rebase, add_rdata_mirror=is_exe)
+    tr = _load_translator(str(args.image), None, add_rdata_mirror=True)
     t1 = time.perf_counter()
 
     funcs = sorted(tr.funcs_set)
-    if is_exe and args.skip_bind:
+    if args.skip_bind:
         funcs = [a for a in funcs if a < scholar_target.BIND_START]
 
     args.outdir.mkdir(parents=True, exist_ok=True)
@@ -238,7 +194,7 @@ def main() -> int:
     with ProcessPoolExecutor(
         max_workers=args.workers,
         initializer=_worker_init,
-        initargs=(str(args.image), args.rebase, is_exe),
+        initargs=(str(args.image), None, True),
     ) as pool:
         for _idx, changed, u, im, errs in pool.map(_worker_translate, jobs):
             written += int(changed)
@@ -251,10 +207,7 @@ def main() -> int:
 
     import_names = sorted(set(tr.pe.iat.values()))
     _write_funcs_h(args.outdir, funcs, import_names)
-    if is_exe:
-        _write_exe_tables(args.outdir, tr.pe, funcs, import_names, args.entry)
-    else:
-        _write_module_tables(args.outdir, args.module, tr.pe, funcs, import_names)
+    _write_exe_tables(args.outdir, tr.pe, funcs, import_names, args.entry)
 
     t2 = time.perf_counter()
     print(

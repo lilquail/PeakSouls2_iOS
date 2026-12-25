@@ -5,42 +5,12 @@
 #include <errno.h>
 #include <zlib.h>
 #else
-// The Windows cross-build uses the public iOS ABI, resolved on device.
-@interface NSObject (LoginTraits)
-+ (Class)class;
-- (BOOL)isEqual:(id)obj;
-- (BOOL)isKindOfClass:(Class)cls;
-+ (void)cancelPreviousPerformRequestsWithTarget:(id)obj;
-@end
-@interface NSString (LoginString)
-- (BOOL)getCString:(char *)buffer maxLength:(NSUInteger)size encoding:(NSUInteger)encoding;
-- (NSUInteger)lengthOfBytesUsingEncoding:(NSUInteger)encoding;
-@property(readonly) NSString *uppercaseString;
-- (BOOL)hasSuffix:(NSString *)suffix;
-- (instancetype)initWithData:(NSData *)data encoding:(NSUInteger)encoding;
-- (NSData *)dataUsingEncoding:(NSUInteger)encoding;
-- (BOOL)isEqualToString:(NSString *)s;
-- (NSInteger)caseInsensitiveCompare:(NSString *)s;
-@end
-@interface NSData (LoginData)
-@property(readonly) NSUInteger length;
-@property(readonly) const void *bytes;
-+ (instancetype)dataWithBytes:(const void *)p length:(NSUInteger)n;
-- (NSData *)base64EncodedDataWithOptions:(NSUInteger)options;
-@end
-extern void arc4random_buf(void *,unsigned long);
+// Networking, Security/Keychain, and zlib declarations for SteamLogin & SteamInstall.
 @interface NSJSONSerialization : NSObject
 + (id)JSONObjectWithData:(NSData *)data options:(NSUInteger)options error:(NSError **)error;
 @end
-@interface NSOperationQueue : NSObject
-+ (instancetype)mainQueue;
-@end
 @interface NSURL (LoginURL)
 + (instancetype)URLWithString:(NSString *)s;
-@end
-@interface NSError (LoginError)
-@property(readonly) NSInteger code;
-@property(readonly) NSString *domain;
 @end
 extern NSString *const NSURLErrorDomain,*const NSPOSIXErrorDomain;
 enum { EPIPE=32, ECONNABORTED=53, ECONNRESET=54, ENOTCONN=57, ETIMEDOUT=60 };
@@ -68,6 +38,7 @@ enum { NSURLErrorCancelled=-999, NSURLErrorTimedOut=-1001, NSURLErrorCannotConne
 @interface NSURLSessionConfiguration : NSObject
 + (instancetype)ephemeralSessionConfiguration;
 @property BOOL HTTPShouldSetCookies;
+@property BOOL allowsCellularAccess;
 @property double timeoutIntervalForRequest,timeoutIntervalForResource;
 @property(strong) id HTTPCookieStorage,URLCache,URLCredentialStorage;
 @end
@@ -77,24 +48,6 @@ enum { NSURLErrorCancelled=-999, NSURLErrorTimedOut=-1001, NSURLErrorCannotConne
 - (NSURLSessionTask *)dataTaskWithURL:(NSURL *)url completionHandler:(void (^)(NSData *,NSURLResponse *,NSError *))block;
 - (NSURLSessionWebSocketTask *)webSocketTaskWithURL:(NSURL *)url;
 - (void)invalidateAndCancel;
-@end
-@interface UITextField : UIView
-@property(copy) NSString *text,*placeholder;
-@property BOOL secureTextEntry;
-@property NSInteger autocapitalizationType,autocorrectionType,spellCheckingType;
-@end
-@interface UIAlertAction : NSObject
-+ (instancetype)actionWithTitle:(NSString *)title style:(NSInteger)style handler:(void (^)(UIAlertAction *))block;
-@end
-@interface UIAlertController : UIViewController
-+ (instancetype)alertControllerWithTitle:(NSString *)title message:(NSString *)message preferredStyle:(NSInteger)style;
-@property(readonly) NSArray *textFields;
-- (void)addAction:(UIAlertAction *)action;
-- (void)addTextFieldWithConfigurationHandler:(void (^)(UITextField *))block;
-@end
-@interface UIViewController (LoginSheet)
-@property(readonly) UIViewController *presentedViewController;
-- (void)dismissViewControllerAnimated:(BOOL)animated completion:(void (^)(void))block;
 @end
 typedef const void *CFTypeRef,*CFDataRef,*CFStringRef,*CFDictionaryRef,*SecKeyRef;
 extern void CFRelease(CFTypeRef);

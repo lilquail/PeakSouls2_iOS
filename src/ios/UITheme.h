@@ -7,8 +7,6 @@
 // HP crimson & Stamina moss accents), typography, and preferences.
 enum {
     PS_COLOR_PAPER     = 0x090908, // pitch charcoal obsidian
-    PS_COLOR_CARD      = 0x141311, // smoked dark stone plate
-    PS_COLOR_STEEL     = 0x2b3d4e, // DS2 menu header steel-blue sheen
     PS_COLOR_IRON      = 0x7b786f, // hammered aged iron / pewter border
     PS_COLOR_IRON_HI   = 0xb7b2a4, // burnished silver-iron corner highlight
     PS_COLOR_IRON_LO   = 0x3b3934, // recessed iron inner line
@@ -16,43 +14,20 @@ enum {
     PS_COLOR_QUIET     = 0x9f9b8f, // weathered stone gray
     PS_COLOR_GOLD      = 0xd69b54, // SotFS ember / torchlight gold
     PS_COLOR_GOLD_HI   = 0xf4d8a2, // candlelit highlight
-    PS_COLOR_BRONZE    = 0x7b786f, // alias to hammered iron for frame consistency
-    PS_COLOR_BRONZE_LO = 0x3b3934,
     PS_COLOR_CRIMSON   = 0x9a3d34, // DS2 HP bar & active medallion crimson
     PS_COLOR_GOOD      = 0x629660, // DS2 stamina bar moss-emerald
     PS_COLOR_BAD       = 0xc25042, // DS2 crimson warning/error
 };
 
 enum {
-    PSGlassStyleRegular   = 0,  // UIGlassEffectStyleRegular
-    PSGlassStyleClear     = 1,  // UIGlassEffectStyleClear
-    PSBlurDarkThin        = 16, // UIBlurEffectStyleSystemUltraThinMaterialDark
-    PSBlurDarkRegular     = 18, // UIBlurEffectStyleSystemMaterialDark
-    PSCornerStyleFixed    = 0,  // UIButtonConfigurationCornerStyleFixed
-    PSCornerStyleLarge    = 3,  // UIButtonConfigurationCornerStyleLarge
     PSCornerStyleCapsule  = 4,  // UIButtonConfigurationCornerStyleCapsule
     PSImpactLight         = 0,  // UIImpactFeedbackStyleLight
     PSImpactMedium        = 1,  // UIImpactFeedbackStyleMedium
 };
 
 // Typed ObjC runtime declarations for iOS 16+ / iOS 26+ classes resolved via NSClassFromString.
-@protocol PSGlassEffectProto
-+ (id)effectWithStyle:(NSInteger)style;
-- (void)setInteractive:(BOOL)interactive;
-- (void)setTintColor:(UIColor *)color;
-@end
-
-@protocol PSGlassContainerProto
-- (void)setSpacing:(CGFloat)spacing;
-@end
-
-@protocol PSCornerRadiusProto
-+ (id)fixedRadius:(CGFloat)radius;
-@end
-
 @protocol PSCornerConfigProto
 + (id)capsuleConfiguration;
-+ (id)configurationWithRadius:(id)radius;
 @end
 
 @protocol PSGeoPrefIOSProto
@@ -146,10 +121,6 @@ static inline void PSApplyTextShadow(UILabel *label, double alpha) {
     label.shadowOffset = (CGSize){0.0, 1.0};
 }
 
-static inline BOOL PSHasLiquidGlass(void) {
-    return NSClassFromString(@"UIGlassEffect") != nil;
-}
-
 static inline void PSSetCapsuleCorners(UIView *view, double fallbackRadius) {
     if (!view) return;
     Class cc = NSClassFromString(@"UICornerConfiguration");
@@ -160,92 +131,6 @@ static inline void PSSetCapsuleCorners(UIView *view, double fallbackRadius) {
         view.layer.cornerRadius = fallbackRadius;
         view.clipsToBounds = 1;
     }
-}
-
-static inline void PSSetRoundedCorners(UIView *view, double radius) {
-    if (!view) return;
-    Class cc = NSClassFromString(@"UICornerConfiguration");
-    Class cr = NSClassFromString(@"UICornerRadius");
-    if (cc && cr && [cr respondsToSelector:@selector(fixedRadius:)] &&
-        [cc respondsToSelector:@selector(configurationWithRadius:)] &&
-        [view respondsToSelector:@selector(setCornerConfiguration:)]) {
-        id r = [(id<PSCornerRadiusProto>)cr fixedRadius:radius];
-        view.cornerConfiguration = [(id<PSCornerConfigProto>)cc configurationWithRadius:r];
-    } else {
-        view.layer.cornerRadius = radius;
-        view.clipsToBounds = 1;
-    }
-}
-
-static inline UIVisualEffect *PSMakeGlassEffect(NSInteger style, BOOL interactive, UIColor *tint) {
-    Class glassCls = NSClassFromString(@"UIGlassEffect");
-    if (glassCls && [glassCls respondsToSelector:@selector(effectWithStyle:)]) {
-        id ge = [(id<PSGlassEffectProto>)glassCls effectWithStyle:style];
-        if (ge) {
-            if (interactive && [ge respondsToSelector:@selector(setInteractive:)])
-                [(id<PSGlassEffectProto>)ge setInteractive:1];
-            if (tint && [ge respondsToSelector:@selector(setTintColor:)])
-                [(id<PSGlassEffectProto>)ge setTintColor:tint];
-            return (UIVisualEffect *)ge;
-        }
-    }
-    return [UIBlurEffect effectWithStyle:(style == PSGlassStyleClear ? PSBlurDarkThin : PSBlurDarkRegular)];
-}
-
-static inline UIVisualEffectView *PSMakeGlassView(NSInteger style, BOOL interactive, UIColor *tint) {
-    return [[UIVisualEffectView alloc] initWithEffect:PSMakeGlassEffect(style, interactive, tint)];
-}
-
-static inline UIVisualEffectView *PSMakeGlassContainer(double spacing) {
-    Class ctrCls = NSClassFromString(@"UIGlassContainerEffect");
-    UIVisualEffect *effect = nil;
-    if (ctrCls) {
-        id ce = [ctrCls new];
-        if (ce) {
-            if (spacing > 0 && [ce respondsToSelector:@selector(setSpacing:)])
-                [(id<PSGlassContainerProto>)ce setSpacing:spacing];
-            effect = (UIVisualEffect *)ce;
-        }
-    }
-    return [[UIVisualEffectView alloc] initWithEffect:effect];
-}
-
-static inline UIButtonConfiguration *PSGlassButtonConfig(NSString *title, NSString *sfSymbol,
-                                                         BOOL prominent, BOOL clearStyle,
-                                                         UIColor *bgTint, UIColor *fgTint) {
-    UIButtonConfiguration *cfg = nil;
-    if (prominent && clearStyle && [UIButtonConfiguration respondsToSelector:@selector(prominentClearGlassButtonConfiguration)]) {
-        cfg = [UIButtonConfiguration prominentClearGlassButtonConfiguration];
-    } else if (prominent && [UIButtonConfiguration respondsToSelector:@selector(prominentGlassButtonConfiguration)]) {
-        cfg = [UIButtonConfiguration prominentGlassButtonConfiguration];
-    } else if (clearStyle && [UIButtonConfiguration respondsToSelector:@selector(clearGlassButtonConfiguration)]) {
-        cfg = [UIButtonConfiguration clearGlassButtonConfiguration];
-    } else if ([UIButtonConfiguration respondsToSelector:@selector(glassButtonConfiguration)]) {
-        cfg = [UIButtonConfiguration glassButtonConfiguration];
-    } else {
-        cfg = prominent ? [UIButtonConfiguration filledButtonConfiguration]
-                        : [UIButtonConfiguration grayButtonConfiguration];
-    }
-    cfg.title = title;
-    if (sfSymbol) {
-        UIImage *img = [UIImage systemImageNamed:sfSymbol];
-        if (img) cfg.image = img;
-    }
-    if (title.length && sfSymbol.length) cfg.imagePadding = 7.0;
-    if (bgTint) cfg.baseBackgroundColor = bgTint;
-    if (fgTint) cfg.baseForegroundColor = fgTint;
-    cfg.cornerStyle = PSCornerStyleCapsule;
-    return cfg;
-}
-
-static inline UIButton *PSMakeGlassButton(NSString *title, NSString *sfSymbol,
-                                          BOOL prominent, BOOL clearStyle,
-                                          UIColor *bgTint, UIColor *fgTint,
-                                          id target, SEL action) {
-    UIButtonConfiguration *cfg = PSGlassButtonConfig(title, sfSymbol, prominent, clearStyle, bgTint, fgTint);
-    UIButton *btn = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
-    if (target && action) [btn addTarget:target action:action forControlEvents:UIControlEventTouchUpInside];
-    return btn;
 }
 
 // Flat translucent capsule button for overlays drawn over the live 60 FPS MTKView.
