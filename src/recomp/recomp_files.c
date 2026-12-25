@@ -1,7 +1,8 @@
 // Guest file, archive streaming, and directory search services.
 #include "recomp_internal.h"
 
-static void complete_io_locked(uint64_t ovl, uint32_t count, uint32_t error);
+static unsigned complete_io_locked(uint64_t ovl, uint32_t count, uint32_t error,
+                                   PSCond *woken[PS_WAKE_BATCH_MAX]);
 static GuestHandle *pin_file_handle(uint64_t handle, FILE **out_fp, int *out_fd,
                                     PSMutex **out_fl, int *out_writable, int *out_overlapped);
 static void unpin_file_handle(GuestHandle *gh, uint64_t ovl, uint32_t io_count,
@@ -560,9 +561,11 @@ static void unpin_file_handle(GuestHandle *gh, uint64_t ovl, uint32_t io_count,
     int fd_close = -1;
     PSMutex *fl_close = NULL;
     uint8_t *ra_close = NULL;
+    PSCond *woken[PS_WAKE_BATCH_MAX];
+    unsigned nwoken = 0;
     ps_mutex_lock(&g_sync_lock);
     if (new_size > gh->size) gh->size = new_size;
-    if (ovl) complete_io_locked(ovl, io_count, io_error);
+    if (ovl) nwoken = complete_io_locked(ovl, io_count, io_error, woken);
     if (gh->io_active > 0) gh->io_active--;
     if (gh->close_pending && gh->io_active == 0) {
         fp_close = gh->fp;
@@ -578,20 +581,23 @@ static void unpin_file_handle(GuestHandle *gh, uint64_t ovl, uint32_t io_count,
         gh->kind = H_FREE;
     }
     ps_mutex_unlock(&g_sync_lock);
+    ps_signal_collected(woken, nwoken);
     ps_destroy_file_resources(fp_close, fd_close, fl_close, ra_close);
 }
 
 
 // All file transfers finish inline. Publish the completion before waking a waiter.
-static void complete_io_locked(uint64_t ovl, uint32_t count, uint32_t error) {
+static unsigned complete_io_locked(uint64_t ovl, uint32_t count, uint32_t error,
+                                   PSCond *woken[PS_WAKE_BATCH_MAX]) {
     wr64(ovl + 8, count);
     wr64(ovl, error ? 0xc0000001u : 0u);
     uint64_t handle = rd64(ovl + 24) & ~1ULL;
     GuestHandle *ev = ps_get_handle_locked(handle);
     if (ev && ev->kind == H_EVENT) {
         ev->signaled = 1;
-        ps_notify_handle_locked(handle);
+        return ps_notify_handle_collect_locked(handle, woken);
     }
+    return 0;
 }
 
 static uint64_t record_io(CPU *c, uint64_t start) {

@@ -50,8 +50,10 @@ static int waitFor(unsigned target) {
         }
         unsigned cur = (unsigned)((now - epoch) * PS_MOVIE_RATE / 1000000000);
         atomic_store_explicit(&clockSamples, cur, memory_order_relaxed);
-        if (cur >= target + 2048) return 1;
-        usleep(2000);
+        unsigned goal = target + 2u * PS_AQ_FRAMES;
+        if (cur >= goal) return 1;
+        unsigned rem_us = (unsigned)(((uint64_t)(goal - cur) * 1000000ULL) / PS_MOVIE_RATE);
+        usleep(rem_us > 16000u ? 16000u : (rem_us < 2000u ? 2000u : rem_us));
     }
     return 0;
 }

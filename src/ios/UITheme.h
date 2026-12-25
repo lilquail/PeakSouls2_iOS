@@ -133,7 +133,7 @@ static inline void PSSetCapsuleCorners(UIView *view, double fallbackRadius) {
     }
 }
 
-// Flat translucent capsule button for overlays drawn over the live 60 FPS MTKView.
+// Flat translucent capsule button for overlays drawn over the live game.
 // Avoids UIVisualEffectView/UIGlassEffect backdrop blur passes every frame.
 static inline UIButtonConfiguration *PSOverlayButtonConfig(NSString *title, NSString *sfSymbol,
                                                            UIColor *bgTint, UIColor *fgTint) {

@@ -63,6 +63,35 @@ typedef struct PSDxbcShaderInfo {
     uint8_t  uses_position_in;   // PS reads SV_Position
 } PSDxbcShaderInfo;
 
+// Deterministic 128-bit content hash and entry-point naming ("vs_<16hex>" / "ps_<16hex>")
+// so multi-shader batched MTLLibrary pre-warming produces identical MTLFunction names
+// and AIR bitcode across sessions for MTLBinaryArchive hits.
+static inline void PSDxbcHash128(const void *data, size_t len, uint8_t stage,
+                                 uint64_t *h1_out, uint64_t *h2_out) {
+    uint64_t h1 = 14695981039346656037ULL ^ (uint64_t)len;
+    uint64_t h2 = 0x9e3779b97f4a7c15ULL ^ ((uint64_t)stage << 56);
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < len; ++i) {
+        uint64_t b = p[i];
+        h1 = (h1 ^ b) * 1099511628211ULL;
+        h2 = ((h2 << 7) | (h2 >> 57)) ^ (b * 0xbf58476d1ce4e5b9ULL);
+    }
+    if (!h1) h1 = 1;
+    *h1_out = h1;
+    *h2_out = h2;
+}
+
+static inline void PSDxbcFormatEntry(uint8_t stage, uint64_t h1, char out[24]) {
+    static const char hex[] = "0123456789abcdef";
+    out[0] = (stage == PS_DXBC_VERTEX) ? 'v' : 'p';
+    out[1] = 's';
+    out[2] = '_';
+    for (unsigned i = 0; i < 16; ++i) {
+        out[3 + i] = hex[(h1 >> ((15u - i) * 4u)) & 15u];
+    }
+    out[19] = '\0';
+}
+
 // Binding convention emitted in MSL:
 //   Constant buffers b0..b13  -> [[buffer(0)]] .. [[buffer(13)]]
 //   Vertex attributes         -> [[attribute(reg)]] (buffers live in [[buffer(16..30)]])

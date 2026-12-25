@@ -416,6 +416,7 @@ typedef struct PSD3D11Backend {
     int  (*create_tex2d)(void *u, PSHandleId id, const PSD3D11Tex2DDesc *desc, const PSD3D11SubresourceData *init);
     int  (*create_tex3d)(void *u, PSHandleId id, const PSD3D11Tex3DDesc *desc, const PSD3D11SubresourceData *init);
     int  (*create_view)(void *u, PSHandleId id, PSObjKind kind, PSHandleId res_id, const PSD3D11ViewDesc *desc);
+    int  (*reuse_shader)(void *u, PSHandleId id, PSObjKind kind, uint64_t h1, uint64_t h2);
     int  (*create_shader)(void *u, PSHandleId id, PSObjKind kind, const void *dxbc, size_t len,
                           const char *msl, size_t msl_len, const PSDxbcShaderInfo *info);
     int  (*create_input_layout)(void *u, PSHandleId id, const PSD3D11InputLayoutDesc *desc);
@@ -505,29 +506,17 @@ typedef struct PSD3D11Stats {
 
 #ifdef __APPLE__
 static inline uint64_t PSD3D11DispatchTicks(void) {
-#if defined(__aarch64__)
-    uint64_t t;
-    __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(t));
-    return t;
-#else
     extern uint64_t mach_continuous_time(void);
     return mach_continuous_time();
-#endif
 }
 
 static inline double PSD3D11DispatchTickSeconds(void) {
-#if defined(__aarch64__)
-    uint64_t freq = 0;
-    __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(freq));
-    return freq ? (1.0 / (double)freq) : (1.0 / 24000000.0);
-#else
     typedef struct { uint32_t numer, denom; } PSD3D11MachTimebase;
     extern int mach_timebase_info(PSD3D11MachTimebase *info);
     PSD3D11MachTimebase tb = {1, 1};
     if (mach_timebase_info(&tb) == 0 && tb.denom)
         return ((double)tb.numer / (double)tb.denom) * 1e-9;
     return (125.0 / 3.0) * 1e-9;
-#endif
 }
 #endif
 

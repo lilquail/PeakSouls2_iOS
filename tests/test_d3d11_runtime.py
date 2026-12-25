@@ -45,6 +45,12 @@ typedef struct MockBackend {
     uint32_t last_query_flags;
     int      query_ready;
     uint64_t query_value;
+    uint64_t cached_shader_h1[8];
+    uint64_t cached_shader_h2[8];
+    uint8_t  cached_shader_stage[8];
+    uint32_t cached_shader_count;
+    uint32_t shader_translates;
+    uint32_t shader_reuses;
 } MockBackend;
 
 static int mk_create_buf(void *u, PSHandleId id, const PSD3D11BufferDesc *d, const PSD3D11SubresourceData *init) {
@@ -100,11 +106,41 @@ static int mk_create_view(void *u, PSHandleId id, PSObjKind kind, PSHandleId res
     return 1;
 }
 
+static int mk_reuse_shader(void *u, PSHandleId id, PSObjKind kind, uint64_t h1, uint64_t h2) {
+    MockBackend *m = (MockBackend *)u;
+    uint8_t stage = (kind == PS_OBJ_VS) ? PS_DXBC_VERTEX : PS_DXBC_PIXEL;
+    for (uint32_t i = 0; i < m->cached_shader_count; ++i) {
+        if (m->cached_shader_h1[i] == h1 && m->cached_shader_h2[i] == h2 && m->cached_shader_stage[i] == stage) {
+            if (id) {
+                MockSlot *s = &m->slots[id];
+                memset(s, 0, sizeof(*s));
+                s->kind = kind; s->alive = 1; s->msl_ok = 1;
+                m->shader_reuses++;
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int mk_create_shader(void *u, PSHandleId id, PSObjKind kind, const void *dxbc, size_t len,
                             const char *msl, size_t msl_len, const PSDxbcShaderInfo *info) {
-    (void)dxbc; (void)len; (void)info;
+    (void)info;
     MockBackend *m = (MockBackend *)u;
     assert(msl && msl_len > 32 && strstr(msl, "#include <metal_stdlib>") != NULL);
+    uint8_t stage = (kind == PS_OBJ_VS) ? PS_DXBC_VERTEX : PS_DXBC_PIXEL;
+    if (dxbc && len && m->cached_shader_count < 8) {
+        uint64_t h1 = 0, h2 = 0;
+        PSDxbcHash128(dxbc, len, stage, &h1, &h2);
+        char expected[24];
+        PSDxbcFormatEntry(stage, h1, expected);
+        assert(strstr(msl, expected) != NULL);
+        uint32_t idx = m->cached_shader_count++;
+        m->cached_shader_h1[idx] = h1;
+        m->cached_shader_h2[idx] = h2;
+        m->cached_shader_stage[idx] = stage;
+    }
+    m->shader_translates++;
     MockSlot *s = &m->slots[id];
     memset(s, 0, sizeof(*s));
     s->kind = kind; s->alive = 1; s->msl_ok = 1;
@@ -251,6 +287,23 @@ static void check_passes(void) {
     PSMetalTargets only14 = {.dsv = 14};
     assert(PSMetalExtractClears(&multi, &only14, &taken) == 1);
     assert(taken.depthCount == 1 && taken.depths[0].dsv == 14 && !PSMetalHasPendingClears(&multi));
+    // Verify widened deferred clear capacities (16 RTVs, 8 DSVs) prevent premature clear drains
+    for (unsigned i = 0; i < PS_METAL_MAX_RTV_CLEARS; ++i) assert(PSMetalQueueColor(&multi, 100 + i, c1));
+    for (unsigned i = 0; i < PS_METAL_MAX_DSV_CLEARS; ++i) assert(PSMetalQueueDepth(&multi, 200 + i, PS_D3D_CLEAR_DEPTH, 1.0f, 0));
+    assert(multi.count == 16 && multi.depthCount == 8);
+    // Retired storage can contain stale depth/stencil and color values.
+    // Reusing the lists must expose only the newly queued entries.
+    PSMetalResetClears(&multi);
+    assert(!PSMetalHasPendingClears(&multi));
+    assert(!PSMetalClearColor(&multi, 100) && !PSMetalClearDepth(&multi, 200));
+    assert(PSMetalQueueDepth(&multi, 200, PS_D3D_CLEAR_STENCIL, 0.0f, 9));
+    assert(PSMetalQueueColor(&multi, 100, c2));
+    PSMetalTargets fresh = {.rtv = {100}, .dsv = 200};
+    assert(PSMetalExtractClears(&multi, &fresh, &taken) == 2);
+    assert(taken.depthCount == 1 && taken.depths[0].flags == PS_D3D_CLEAR_STENCIL);
+    assert(taken.depths[0].depth == 1.0f && taken.depths[0].stencil == 9);
+    assert(taken.count == 1 && taken.colors[0].rgba[0] == 0.4f);
+    assert(!PSMetalExtractClears(&multi, &fresh, &taken) && !PSMetalHasPendingClears(&taken));
     // Compact handle table invariant (swapchain stored out-of-line)
     assert(sizeof(PSD3D11Object) <= 80);
 
@@ -368,6 +421,7 @@ int main(int argc, char **argv) {
     bk.create_tex2d = mk_create_t2;
     bk.create_tex3d = mk_create_t3;
     bk.create_view = mk_create_view;
+    bk.reuse_shader = mk_reuse_shader;
     bk.create_shader = mk_create_shader;
     bk.destroy_object = mk_destroy;
     bk.update_subresource = mk_update;
@@ -528,10 +582,17 @@ int main(int argc, char **argv) {
     assert(rt.stats.tex2d_created == 28);
 
     // 10. Create real DXBC shaders (translated to MSL inside Create*Shader), bind state, clear, draw, 5x Present
-    PSHandleId vs = 0, ps = 0;
+    PSHandleId vs = 0, ps = 0, vs_dup = 0, ps_dup = 0;
     assert(PSD3D11CreateVertexShader(&rt, dev, vs_dxbc, vs_len, &vs) == PS_S_OK);
     assert(PSD3D11CreatePixelShader(&rt, dev, ps_dxbc, ps_len, &ps) == PS_S_OK);
     assert(mb.slots[vs].msl_ok && mb.slots[ps].msl_ok);
+    assert(mb.shader_translates == 2 && mb.shader_reuses == 0);
+    // Duplicate Create*Shader hits reuse_shader without re-running PSDxbcToMsl!
+    assert(PSD3D11CreateVertexShader(&rt, dev, vs_dxbc, vs_len, &vs_dup) == PS_S_OK && vs_dup != vs);
+    assert(PSD3D11CreatePixelShader(&rt, dev, ps_dxbc, ps_len, &ps_dup) == PS_S_OK && ps_dup != ps);
+    assert(mb.shader_translates == 2 && mb.shader_reuses == 2 && rt.stats.shaders_created == 4);
+    PSD3D11Release(&rt, vs_dup);
+    PSD3D11Release(&rt, ps_dup);
 
     PSD3D11CtxOMSetRenderTargets(&rt, ctx, 1, &bb0_rtv, depth_dsv);
     float clear_col[4] = { 0.1f, 0.2f, 0.3f, 1.0f };

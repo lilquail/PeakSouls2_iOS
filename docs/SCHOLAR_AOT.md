@@ -14,6 +14,14 @@ Start in landscape. In **Options → Display**, choose a viewport and render res
 
 At **50%** each dimension is halved, so the renderer shades roughly a quarter as many pixels. On this display Wide β at 50% requests 1311 × 603. Try this first, then raise the scale if your phone sustains a comfortable frame rate.
 
+## Comparing battery life at 60 FPS
+
+Use the same route, brightness, render preset and starting thermal state for each run. Warm the shader cache first, let the phone cool, then play unplugged for 20 minutes. Record the battery percentage at both ends. Repeat the run to check whether a small change holds up.
+
+After stopping, check **Resolution** and **Thermal samples** in the startup report. The drawable should match the requested size throughout the session, including after an app switch. The mismatch count covers all submitted frames. Thermal state is sampled on the first frame and every 128 submissions. The first serious or critical sample is timed from the first submission and excludes background pauses.
+
+For a gameplay timing comparison, stop in the same scene each time. The FPS and display timing figures cover the last 240 display intervals, so waiting at the title screen can replace gameplay samples.
+
 ## Device results
 
 The following measurements came from one development session on iOS 27.3, Test 129 (`50722039`). This was the gameplay baseline for the source preview. A rebuild from the preview can have a different identifier.

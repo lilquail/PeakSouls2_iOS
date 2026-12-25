@@ -12,25 +12,19 @@ uint8_t *g_d3d_obj_mem;
 uint8_t *g_d3d_vtbl_mem;
 int g_d3d_com_mapped;
 
-static _Atomic uint32_t uiCenter, uiLeft, uiRight, uiBleed;
+uint8_t g_ps_ui_wide;
+uint32_t g_ps_ui_stats[4];
 
 PSUILayoutStats PSRecompUILayoutStats(void) {
-    return (PSUILayoutStats){atomic_load(&uiCenter), atomic_load(&uiLeft),
-                             atomic_load(&uiRight), atomic_load(&uiBleed)};
+    return (PSUILayoutStats){g_ps_ui_stats[0], g_ps_ui_stats[1],
+                             g_ps_ui_stats[2], g_ps_ui_stats[3]};
 }
 
 uint32_t PSRecompUIPlacement(uint32_t flags, uint64_t caller) {
     const PSD3D11Runtime *rt = g_d3d_rt_ptr;
     if (!rt || !PSUIWide(rt->display_width, rt->display_height)) return flags;
     if (caller) return PSUILayerFlags(caller, flags);
-    uint32_t layout = PSUIResolveFlags(flags);
-    switch (layout & 15u) {
-        case PS_UI_LEFT:   atomic_fetch_add_explicit(&uiLeft,1,memory_order_relaxed); break;
-        case PS_UI_RIGHT:  atomic_fetch_add_explicit(&uiRight,1,memory_order_relaxed); break;
-        case PS_UI_CENTER: atomic_fetch_add_explicit(&uiCenter,1,memory_order_relaxed); break;
-        case 0:            atomic_fetch_add_explicit(&uiBleed,1,memory_order_relaxed); break;
-    }
-    return layout;
+    return PSUIResolveInline(flags);
 }
 
 // Only called by the AOT query methods when the wrapper or its backend is
@@ -48,6 +42,27 @@ void PSRecompMissingQuery(CPU *c, int poll) {
 
 void PSRecompSetD3D11Runtime(void *ps_d3d11_runtime) {
     g_d3d_rt_ptr = ps_d3d11_runtime ? (PSD3D11Runtime *)ps_d3d11_runtime : g_d3d_rt_owned;
+    g_ps_ui_wide = (g_d3d_rt_ptr && PSUIWide(g_d3d_rt_ptr->display_width, g_d3d_rt_ptr->display_height)) ? 1u : 0u;
+}
+
+void PSRecompD3DBeginWait(void) {
+#ifdef __APPLE__
+    if (g_d3d_rt_ptr && g_d3d_rt_ptr->stats.dispatch_started_ticks) {
+        uint64_t now = PSD3D11DispatchTicks();
+        if (now > g_d3d_rt_ptr->stats.dispatch_started_ticks)
+            g_d3d_rt_ptr->stats.dispatch_ticks += now - g_d3d_rt_ptr->stats.dispatch_started_ticks;
+        g_d3d_rt_ptr->stats.dispatch_started_ticks = 0;
+    }
+#endif
+    ps_fast_unlock(&g_d3d_lock);
+}
+
+void PSRecompD3DEndWait(void) {
+    ps_fast_lock(&g_d3d_lock);
+#ifdef __APPLE__
+    if (g_d3d_rt_ptr)
+        g_d3d_rt_ptr->stats.dispatch_started_ticks = PSD3D11DispatchTicks();
+#endif
 }
 
 static void d3d_map_com_tables(void) {
@@ -87,7 +102,7 @@ int ps_recomp_d3d_unknown_call(CPU *c, uint64_t target) {
             PSRecompThreadState *ts = PSRecompThread(c);
             if (ts && !ts->qos_promoted) {
                 ts->qos_promoted = 1;
-                pthread_set_qos_class_self_np(0x21u, 0); // QOS_CLASS_USER_INTERACTIVE
+                pthread_set_qos_class_self_np(0x19u, 0); // QOS_CLASS_USER_INITIATED (P-core capable without max-turbo DVFS pinning)
             }
 #endif
         }
@@ -353,6 +368,8 @@ static int hl_present(void *u, PSHandleId sc, PSHandleId bb, uint32_t sync, uint
 
 void ps_recomp_d3d_reset(void) {
     g_d3d_com_mapped = 0;
+    g_ps_ui_wide = 0;
+    memset(g_ps_ui_stats, 0, sizeof g_ps_ui_stats);
     memset(&g_d3d_bridge, 0, sizeof g_d3d_bridge);
     free(g_d3d_obj_mem);
     free(g_d3d_vtbl_mem);
@@ -362,10 +379,7 @@ void ps_recomp_d3d_reset(void) {
 }
 
 void ps_recomp_d3d_init(void) {
-    atomic_store(&uiCenter, 0);
-    atomic_store(&uiLeft, 0);
-    atomic_store(&uiRight, 0);
-    atomic_store(&uiBleed, 0);
+    memset(g_ps_ui_stats, 0, sizeof g_ps_ui_stats);
 #ifndef __APPLE__
     if (!g_d3d_rt_ptr) {
         if (!g_d3d_rt_owned) g_d3d_rt_owned = (PSD3D11Runtime *)calloc(1, sizeof(*g_d3d_rt_owned));
@@ -393,6 +407,7 @@ void ps_recomp_d3d_init(void) {
     }
 #endif
     PSD3D11ComInit(&g_d3d_bridge, g_d3d_rt_ptr, NULL);
+    g_ps_ui_wide = (g_d3d_rt_ptr && PSUIWide(g_d3d_rt_ptr->display_width, g_d3d_rt_ptr->display_height)) ? 1u : 0u;
     g_d3d_bridge.clock_ns = host_monotonic_ns;
     g_d3d_bridge.direct_host_mem = 1;
     d3d_map_com_tables();

@@ -418,6 +418,24 @@ class DxbcMslTests(unittest.TestCase):
         self.assertIn("is_null_texture(t0)", msl)
         self.assertNotIn("is_null_texture(t3)", msl)
 
+        # 4. Multi-shader batched MTLLibrary concatenation (zero namespace isolation, single stdlib header):
+        #    verifies <fn_name>_In / <fn_name>_Out structs never collide across 24+ shaders in one library.
+        merged = ['#include <metal_stdlib>\nusing namespace metal;\n']
+        for name, (sh_msl, _) in zip((s[2] for s in specs), results):
+            self.assertIn(f"{name}_Out", sh_msl)
+            body = sh_msl.replace("#include <metal_stdlib>\nusing namespace metal;\n\n", "")
+            body = VEC_CTOR_RE.sub(r"_mk_\1\2(", ATTR_RE.sub("", body))
+            merged.append(body)
+        batch_cpp = self.tmp / "check_batched_library.cpp"
+        batch_cpp.write_text("\n".join(merged), encoding="ascii")
+        clangpp = self.clang.with_name("clang++.exe")
+        r = subprocess.run(
+            [str(clangpp), "-std=c++14", "-fsyntax-only", "-Wno-unused-variable",
+             "-I", str(self.tmp), str(batch_cpp)],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, f"Batched multi-shader MTLLibrary failed:\n{r.stderr}")
+
     def test_dead_ps_inputs_stripped(self):
         source = self.tmp / "dead_ps.hlsl"
         source.write_text("""

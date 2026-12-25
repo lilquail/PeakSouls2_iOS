@@ -31,8 +31,9 @@ typedef struct {
     PSFrameCost costs[PS_TIMING_WINDOW];
     PSHitch hitches[PS_HITCH_HISTORY]; // most recent burst first
     PSHitch scenePeak;
-    double lastSlow;
-    unsigned frame, recent, bursts;
+    double lastSlow, activeSeconds, firstSerious;
+    unsigned frame, recent, bursts, drawableMismatches;
+    unsigned thermalSamples[4];
 } PSFrameTiming;
 
 typedef struct {
@@ -51,6 +52,15 @@ static inline void PSTimingTick(PSTimingSeries *s, double now) {
     if (!(now > s->previous)) return;
     if (s->previous > 0) PSTimingAdd(s, now - s->previous);
     s->previous = now;
+}
+
+// Sample at the compiler's existing cadence. Frame gaps exclude app pauses,
+// so switching away from the game doesn't inflate time to thermal pressure.
+static inline void PSTimingThermal(PSFrameTiming *t, unsigned state) {
+    if (state >= 4) return;
+    if (state >= 2 && !t->thermalSamples[2] && !t->thermalSamples[3])
+        t->firstSerious = t->activeSeconds;
+    ++t->thermalSamples[state];
 }
 
 // One loading burst can stall several consecutive frames. Retain its worst
@@ -91,6 +101,7 @@ static inline void PSTimingSubmit(PSFrameTiming *t, double now, PSFrameCost cost
     if (!(now > s->previous)) return;
     ++t->frame;
     if (s->previous > 0) {
+        t->activeSeconds += now - s->previous;
         PSTimingHitch(t, now, cost);
         t->costs[s->next] = cost;
         if (t->recent < PS_TIMING_WINDOW) ++t->recent;

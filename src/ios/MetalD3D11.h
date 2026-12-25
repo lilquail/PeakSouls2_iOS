@@ -3,16 +3,12 @@
 #import "Platform.h"
 #include "d3d11_runtime.h"
 
-@protocol PSDrawableSource
-- (id<CAMetalDrawable>)nextDrawable;
-@end
-
 @interface PSMetalD3D11 : NSObject
 - (instancetype)initWithDevice:(id<MTLDevice>)device width:(uint32_t)width height:(uint32_t)height;
 - (PSD3D11Runtime *)runtime;
 - (BOOL)supportsBC;
 - (uint32_t)cachedPipelineCount;
-- (BOOL)attachOutput:(id<PSDrawableSource>)output;
+- (BOOL)attachOutput:(CAMetalLayer *)output;
 - (NSString *)failure;
 - (NSString *)displayReport;
 - (NSString *)timingReport;

@@ -19,6 +19,8 @@ static inline int PSUIWide(uint32_t w, uint32_t h) {
 typedef struct {
     uint32_t centered, left, right, bleed;
 } PSUILayoutStats;
+extern uint8_t g_ps_ui_wide;
+extern uint32_t g_ps_ui_stats[4];
 PSUILayoutStats PSRecompUILayoutStats(void);
 uint32_t PSRecompUIPlacement(uint32_t flags, uint64_t caller);
 
@@ -48,5 +50,17 @@ static inline uint32_t PSUIResolveFlags(uint32_t flags) {
         case PS_UI_BLEED: return flags & ~15u;
         default: return flags;
     }
+}
+
+static inline uint32_t PSUIResolveInline(uint32_t flags) {
+    if (!__builtin_expect(g_ps_ui_wide, 0)) return flags;
+    uint32_t layout = PSUIResolveFlags(flags);
+    switch (layout & 15u) {
+        case PS_UI_CENTER: ++g_ps_ui_stats[0]; break;
+        case PS_UI_LEFT:   ++g_ps_ui_stats[1]; break;
+        case PS_UI_RIGHT:  ++g_ps_ui_stats[2]; break;
+        case 0:            ++g_ps_ui_stats[3]; break;
+    }
+    return layout;
 }
 #endif

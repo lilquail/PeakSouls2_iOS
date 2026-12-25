@@ -195,7 +195,9 @@ static int vorbis_init_decoder(PsAudioDecoder *dec) {
     cmt_pkt[15] = 0x01;                           // framing bit
 
     size_t hdr_cap = 256 + 256 + setup_size + 512;
-    uint8_t *hdr_buf = (uint8_t *)malloc(hdr_cap);
+    size_t scratch_cap = PS_DEC_VORB_PKT_MAX + (PS_DEC_VORB_PKT_MAX + 512);
+    uint8_t *hdr_buf = (dec->vorb_pkt && hdr_cap <= scratch_cap)
+        ? dec->vorb_pkt : (uint8_t *)malloc(hdr_cap);
     if (!hdr_buf) return 0;
 
     const uint32_t serial = 0x50534653u; // "PSFS"
@@ -204,13 +206,13 @@ static int vorbis_init_decoder(PsAudioDecoder *dec) {
     size_t p1 = p0 ? ogg_write_page(hdr_buf + p0, hdr_cap - p0, 0x00, 0, serial, 1,
                                     cmt_pkt, sizeof(cmt_pkt), setup, setup_size) : 0;
     if (!p0 || !p1) {
-        free(hdr_buf);
+        if (hdr_buf != dec->vorb_pkt) free(hdr_buf);
         return 0;
     }
 
     int consumed = 0, err = 0;
     stb_vorbis *v = stb_vorbis_open_pushdata(hdr_buf, (int)(p0 + p1), &consumed, &err, NULL);
-    free(hdr_buf);
+    if (hdr_buf != dec->vorb_pkt) free(hdr_buf);
     if (!v) return 0;
 
     if (dec->vorb) stb_vorbis_close(dec->vorb);
@@ -469,34 +471,36 @@ PsAudioDecoder *ps_dec_open(Fsb5Bank *bank, uint32_t sample_index) {
     const Fsb5Sample *s = fsb5_get_sample(bank, sample_index);
     if (!s || s->channels < 1 || s->channels > 2) return NULL;
 
-    PsAudioDecoder *dec = (PsAudioDecoder *)calloc(1, sizeof(PsAudioDecoder));
+    uint32_t mode = fsb5_mode(bank);
+    size_t extra = 0;
+    if (mode == FSB5_MODE_VORBIS) extra = PS_DEC_VORB_PKT_MAX + (PS_DEC_VORB_PKT_MAX + 512);
+    else if (mode == FSB5_MODE_MPEG) extra = PS_DEC_MP3_BUF_CAP;
+    else if (mode != FSB5_MODE_PCM8 && mode != FSB5_MODE_PCM16 &&
+             mode != FSB5_MODE_PCMFLOAT && mode != FSB5_MODE_IMAADPCM) {
+        return NULL;
+    }
+
+    PsAudioDecoder *dec = (PsAudioDecoder *)calloc(1, sizeof(PsAudioDecoder) + extra);
     if (!dec) return NULL;
 
     dec->bank = fsb5_retain(bank);
     dec->sample_index = sample_index;
     dec->info = *s;
     dec->info.vorbis_seek = NULL; // owned by bank->samples[sample_index]
-    dec->mode = fsb5_mode(bank);
+    dec->mode = mode;
     dec->channels = s->channels;
 
-    if (dec->mode == FSB5_MODE_VORBIS) {
-        dec->vorb_pkt = (uint8_t *)malloc(PS_DEC_VORB_PKT_MAX);
-        dec->ogg_page = (uint8_t *)malloc(PS_DEC_VORB_PKT_MAX + 512);
-        if (!dec->vorb_pkt || !dec->ogg_page || !vorbis_init_decoder(dec)) {
+    uint8_t *tail = (uint8_t *)(dec + 1);
+    if (mode == FSB5_MODE_VORBIS) {
+        dec->vorb_pkt = tail;
+        dec->ogg_page = tail + PS_DEC_VORB_PKT_MAX;
+        if (!vorbis_init_decoder(dec)) {
             ps_dec_close(dec);
             return NULL;
         }
-    } else if (dec->mode == FSB5_MODE_MPEG) {
-        dec->mp3_buf = (uint8_t *)malloc(PS_DEC_MP3_BUF_CAP);
-        if (!dec->mp3_buf) {
-            ps_dec_close(dec);
-            return NULL;
-        }
+    } else if (mode == FSB5_MODE_MPEG) {
+        dec->mp3_buf = tail;
         mp3dec_init(&dec->mp3);
-    } else if (dec->mode != FSB5_MODE_PCM8 && dec->mode != FSB5_MODE_PCM16 &&
-               dec->mode != FSB5_MODE_PCMFLOAT && dec->mode != FSB5_MODE_IMAADPCM) {
-        ps_dec_close(dec);
-        return NULL;
     }
 
     return dec;
@@ -505,9 +509,6 @@ PsAudioDecoder *ps_dec_open(Fsb5Bank *bank, uint32_t sample_index) {
 void ps_dec_close(PsAudioDecoder *dec) {
     if (!dec) return;
     if (dec->vorb) stb_vorbis_close(dec->vorb);
-    free(dec->vorb_pkt);
-    free(dec->ogg_page);
-    free(dec->mp3_buf);
     fsb5_release(dec->bank);
     free(dec);
 }

@@ -73,7 +73,7 @@ enum {
     FM_PRELOADS = 256,
     FM_CATEGORIES = 32,
     FM_CHGROUPS = 32,
-    FM_STREAM_LRU = 24,
+    FM_STREAM_LRU = 64,
     FM_LOOSE_FILES_MAX = 256,
 
     // FMOD_MODE flags

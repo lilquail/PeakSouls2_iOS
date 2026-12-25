@@ -91,19 +91,94 @@ GuestHandle *ps_get_handle_locked(uint64_t h) {
 
 // ---------------- Heap tracking (exact HeapSize + clean session reset) ----------------
 
+static const uint64_t HEAP_MAGIC = 0x50534850414c4c4fULL;
+
+#ifdef __APPLE__
+// Back guest HeapAlloc with a dedicated Darwin malloc_zone_t: zero global lock,
+// zero global linked-list cache-line bouncing, 16-byte aligned header (half of
+// 32B), native per-CPU magazine caching, and O(1) malloc_destroy_zone teardown.
+typedef struct _malloc_zone_t ps_malloc_zone_t;
+extern ps_malloc_zone_t *malloc_create_zone(size_t start_size, unsigned flags);
+extern void malloc_destroy_zone(ps_malloc_zone_t *zone);
+extern void *malloc_zone_malloc(ps_malloc_zone_t *zone, size_t size);
+extern void *malloc_zone_calloc(ps_malloc_zone_t *zone, size_t num_items, size_t size);
+extern void *malloc_zone_realloc(ps_malloc_zone_t *zone, void *ptr, size_t size);
+extern void malloc_zone_free(ps_malloc_zone_t *zone, void *ptr);
+
+typedef struct {
+    uint64_t magic;
+    uint64_t size;
+} HeapHdr;
+_Static_assert(sizeof(HeapHdr) == 16, "HeapHdr must preserve 16-byte alignment");
+
+static _Atomic(ps_malloc_zone_t *) g_guest_zone;
+static ps_unfair_lock_t g_zone_init_lock = {0};
+
+static inline ps_malloc_zone_t *guest_zone(void) {
+    ps_malloc_zone_t *z = atomic_load_explicit(&g_guest_zone, memory_order_acquire);
+    if (__builtin_expect(z != NULL, 1)) return z;
+    os_unfair_lock_lock(&g_zone_init_lock);
+    z = atomic_load_explicit(&g_guest_zone, memory_order_relaxed);
+    if (!z) {
+        z = malloc_create_zone(0, 0);
+        atomic_store_explicit(&g_guest_zone, z, memory_order_release);
+    }
+    os_unfair_lock_unlock(&g_zone_init_lock);
+    return z;
+}
+
+uint64_t ps_heap_alloc(size_t sz, int zero) {
+    ps_malloc_zone_t *z = guest_zone();
+    if (!z) return 0;
+    size_t total = sizeof(HeapHdr) + (sz ? sz : 16);
+    HeapHdr *h = (HeapHdr *)(zero ? malloc_zone_calloc(z, 1, total) : malloc_zone_malloc(z, total));
+    if (!h) return 0;
+    h->magic = HEAP_MAGIC;
+    h->size = sz;
+    return (uint64_t)(uintptr_t)(h + 1);
+}
+
+int ps_heap_free(uint64_t ptr) {
+    if (!ptr) return 1;
+    ps_malloc_zone_t *z = atomic_load_explicit(&g_guest_zone, memory_order_acquire);
+    if (!z) return 1;
+    HeapHdr *h = ((HeapHdr *)(uintptr_t)ptr) - 1;
+    if (h->magic == HEAP_MAGIC) {
+        h->magic = 0;
+        malloc_zone_free(z, h);
+    }
+    return 1;
+}
+
+static uint64_t heap_realloc_impl(uint64_t ptr, size_t sz, int zero) {
+    if (!ptr) return ps_heap_alloc(sz, zero);
+    ps_malloc_zone_t *z = guest_zone();
+    if (!z) return 0;
+    HeapHdr *old = ((HeapHdr *)(uintptr_t)ptr) - 1;
+    if (old->magic != HEAP_MAGIC) return ps_heap_alloc(sz, zero);
+    size_t old_sz = (size_t)old->size;
+    size_t total = sizeof(HeapHdr) + (sz ? sz : 16);
+    HeapHdr *nh = (HeapHdr *)malloc_zone_realloc(z, old, total);
+    if (!nh) return 0;
+    nh->size = sz;
+    if (zero && sz > old_sz) memset((uint8_t *)(nh + 1) + old_sz, 0, sz - old_sz);
+    return (uint64_t)(uintptr_t)(nh + 1);
+}
+
+static size_t heap_size_impl(uint64_t ptr) {
+    if (!ptr) return 0;
+    HeapHdr *h = ((HeapHdr *)(uintptr_t)ptr) - 1;
+    return (h->magic == HEAP_MAGIC) ? (size_t)h->size : 0;
+}
+#else
 typedef struct HeapHdr {
     uint64_t magic;
     uint64_t size;
     struct HeapHdr *prev;
     struct HeapHdr *next;
 } HeapHdr;
-static const uint64_t HEAP_MAGIC = 0x50534850414c4c4fULL;
 static HeapHdr *g_heap_head;
-#ifdef __APPLE__
-static ps_unfair_lock_t g_heap_guard = {0};
-static inline void heap_lock(void) { os_unfair_lock_lock(&g_heap_guard); }
-static inline void heap_unlock(void) { os_unfair_lock_unlock(&g_heap_guard); }
-#elif defined(_WIN32)
+#if defined(_WIN32)
 static SRWLOCK g_heap_guard = SRWLOCK_INIT;
 static inline void heap_lock(void) { AcquireSRWLockExclusive(&g_heap_guard); }
 static inline void heap_unlock(void) { ReleaseSRWLockExclusive(&g_heap_guard); }
@@ -188,6 +263,7 @@ static size_t heap_size_impl(uint64_t ptr) {
     HeapHdr *h = ((HeapHdr *)(uintptr_t)ptr) - 1;
     return (h->magic == HEAP_MAGIC) ? (size_t)h->size : 0;
 }
+#endif
 
 // ---------------- Real Critical Section Table ----------------
 
@@ -635,42 +711,74 @@ void I_kernel32_dll_FileTimeToSystemTime(CPU *c) {
     c->rax=c->rcx && system_time(rd64(c->rcx),c->rdx);
 }
 
+#ifndef _WIN32
+static inline void ps_coop_yield(PSRecompThreadState *ts) {
+    if (!ts) {
+        sched_yield();
+        return;
+    }
+    uint16_t s = ++ts->yield_streak;
+    if (s < 4u) {
+        sched_yield();
+    } else if (s < 12u) {
+        usleep(100);
+    } else if (s < 24u) {
+        usleep(250);
+    } else {
+        // Cap spin-poll backoff at 500 us (~2 kHz max) so idle workers let CPU
+        // clusters reach deep C-states instead of waking 20,000x/sec.
+        usleep(500);
+    }
+}
+#endif
+
 void I_kernel32_dll_Sleep(CPU *c) {
     ps_exit_if_cancelled(c);
-    ps_sync_thread_qos(PSRecompThread(c));
+    PSRecompThreadState *ts = PSRecompThread(c);
+    ps_sync_thread_qos(ts);
     uint32_t ms = (uint32_t)c->rcx;
     if (ms == 0) {
 #ifdef _WIN32
         Sleep(0);
 #else
-        sched_yield();
+        ps_coop_yield(ts);
 #endif
         return;
     }
+    if (ts) ts->yield_streak = 0;
     uint32_t tid = cur_tid(c);
-    uint64_t t0 = (tid == atomic_load_explicit(&g_perf_focus_tid, memory_order_relaxed)) ? host_monotonic_ns() : 0;
+    int is_focus = (tid == atomic_load_explicit(&g_perf_focus_tid, memory_order_relaxed));
+    uint64_t t0 = 0;
 #ifdef _WIN32
+    if (is_focus) t0 = host_monotonic_ns();
     Sleep(ms);
 #else
+    uint64_t now = host_monotonic_ns();
+    if (is_focus) t0 = now;
     if (g_win32_locks_inited) {
-        uint64_t deadline = host_monotonic_ns() + (uint64_t)ms * 1000000ULL;
+        uint64_t deadline = now + (uint64_t)ms * 1000000ULL;
         ps_mutex_lock(&g_sleep_lock);
         for (;;) {
 #ifdef __APPLE__
             if (PSAOTCancelled()) break;
 #endif
-            uint64_t now = host_monotonic_ns();
             if (now >= deadline) break;
-            uint32_t rem_ms = (uint32_t)((deadline - now + 999999ULL) / 1000000ULL);
-            ps_cond_wait_ms(&g_sleep_cond, &g_sleep_lock, rem_ms);
+            ps_cond_wait_ns(&g_sleep_cond, &g_sleep_lock, deadline - now);
+            now = host_monotonic_ns();
         }
         ps_mutex_unlock(&g_sleep_lock);
     } else {
         usleep(ms * 1000u);
+        if (is_focus) now = host_monotonic_ns();
     }
 #endif
     if (t0) {
-        atomic_fetch_add_explicit(&g_perf_main_wait_ns, host_monotonic_ns() - t0, memory_order_relaxed);
+#ifdef _WIN32
+        uint64_t end = host_monotonic_ns();
+#else
+        uint64_t end = now;
+#endif
+        atomic_fetch_add_explicit(&g_perf_main_wait_ns, end - t0, memory_order_relaxed);
         atomic_fetch_add_explicit(&g_perf_main_wait_calls, 1u, memory_order_relaxed);
     }
     ps_exit_if_cancelled(c);
@@ -686,7 +794,7 @@ void I_kernel32_dll_SwitchToThread(CPU *c) {
 #ifdef _WIN32
     c->rax = SwitchToThread() ? 1 : 0;
 #else
-    sched_yield();
+    ps_coop_yield(PSRecompThread(c));
     c->rax = 1;
 #endif
 }
@@ -972,6 +1080,7 @@ static void handle_acquire_locked(GuestHandle *gh, uint32_t tid) {
 // A pulse must complete eligible waits before the event is reset.
 typedef struct PendingWait {
     struct PendingWait *next;
+    struct PendingWait **prev;
     const uint64_t *handles;
     uint32_t count, tid, result;
     int all;
@@ -998,32 +1107,45 @@ static int try_wait_locked(PendingWait *w) {
     return 1;
 }
 
-// Reserve the signaled resource under the same lock as the wait list. This
-// also handles a SetEvent followed immediately by ResetEvent. A wait-all
-// consumes nothing until every handle is ready. Walk in arrival order.
-void ps_notify_handle_locked(uint64_t handle) {
+// Reserve the signaled resource under the same lock as the wait list, collecting
+// woken condition variables so callers signal them AFTER releasing g_sync_lock
+// (eliminating wait-morph lock bounce across worker wakeups).
+unsigned ps_notify_handle_collect_locked(uint64_t handle, PSCond *out[PS_WAKE_BATCH_MAX]) {
+    unsigned n = 0;
     for (PendingWait *w = pending_waits; w; w = w->next) {
         if (w->result != 0x102u) continue;
         for (uint32_t i = 0; i < w->count; ++i) {
             if (w->handles[i] != handle) continue;
-            if (try_wait_locked(w)) ps_cond_signal(w->ready);
+            if (try_wait_locked(w)) {
+                if (out && n < PS_WAKE_BATCH_MAX) out[n++] = w->ready;
+                else ps_cond_signal(w->ready);
+            }
             break;
         }
     }
+    return n;
+}
+
+void ps_notify_handle_locked(uint64_t handle) {
+    (void)ps_notify_handle_collect_locked(handle, NULL);
 }
 
 static uint32_t wait_handles_impl(uint32_t count, const uint64_t *hs, int wait_all, uint32_t timeout_ms,
                                   PSRecompThreadState *ts, uint32_t tid, uint64_t fn) {
-    ps_sync_thread_qos(ts);
     if (count == 0 || count > 64) return 0xffffffffu;
-    uint64_t deadline = timeout_ms && timeout_ms != 0xffffffffu
-        ? host_monotonic_ns() + (uint64_t)timeout_ms * 1000000ULL : 0;
     PendingWait w = {.handles=hs, .count=count, .tid=tid, .result=0x102u, .all=wait_all};
     uint64_t wait_t0 = 0;
+    uint64_t last_now = 0;
     ps_mutex_lock(&g_sync_lock);
     if (!try_wait_locked(&w) && timeout_ms) {
-        if (tid == atomic_load_explicit(&g_perf_focus_tid, memory_order_relaxed)) {
-            wait_t0 = host_monotonic_ns();
+        ps_sync_thread_qos(ts);
+        if (ts) ts->yield_streak = 0;
+        int timed = (timeout_ms != 0xffffffffu);
+        int is_focus = (tid == atomic_load_explicit(&g_perf_focus_tid, memory_order_relaxed));
+        if (timed || is_focus) last_now = host_monotonic_ns();
+        uint64_t deadline = timed ? (last_now + (uint64_t)timeout_ms * 1000000ULL) : 0;
+        if (is_focus) {
+            wait_t0 = last_now;
             ps_focus_blocked(wait_t0, fn, WAIT_HANDLES);
         }
         PSCond stack_cv;
@@ -1043,31 +1165,32 @@ static uint32_t wait_handles_impl(uint32_t count, const uint64_t *hs, int wait_a
             w.ready = &stack_cv;
             own_cv = 1;
         }
+        w.prev = wait_tail;
         *wait_tail = &w;
         wait_tail = &w.next;
         for (;;) {
 #ifdef __APPLE__
             if (PSAOTCancelled()) break;
 #endif
-            uint32_t rem_ms = 0xffffffffu;
+            uint64_t rem_ns = UINT64_MAX;
             if (deadline) {
-                uint64_t now = host_monotonic_ns();
-                if (now >= deadline) break;
-                rem_ms = (uint32_t)((deadline - now + 999999ULL) / 1000000ULL);
+                if (last_now >= deadline) break;
+                rem_ns = deadline - last_now;
             }
-            ps_cond_wait_ms(w.ready, &g_sync_lock, rem_ms);
+            ps_cond_wait_ns(w.ready, &g_sync_lock, rem_ns);
             if (w.result != 0x102u) break;
+            if (deadline) last_now = host_monotonic_ns();
         }
-        PendingWait **link = &pending_waits;
-        while (*link != &w) link = &(*link)->next;
-        *link = w.next;
-        if (!w.next) wait_tail = link;
+        *w.prev = w.next;
+        if (w.next) w.next->prev = w.prev;
+        else wait_tail = w.prev;
         if (own_cv) ps_cond_destroy(&stack_cv);
     }
     ps_mutex_unlock(&g_sync_lock);
     if (wait_t0) {
         ps_focus_resumed(wait_t0);
-        atomic_fetch_add_explicit(&g_perf_main_wait_ns, host_monotonic_ns() - wait_t0, memory_order_relaxed);
+        uint64_t end = host_monotonic_ns();
+        atomic_fetch_add_explicit(&g_perf_main_wait_ns, end - wait_t0, memory_order_relaxed);
         atomic_fetch_add_explicit(&g_perf_main_wait_calls, 1u, memory_order_relaxed);
     }
     return w.result;
@@ -1082,14 +1205,17 @@ void I_kernel32_dll_CreateEventW(CPU *c) {
     c->rax = h;
 }
 void I_kernel32_dll_SetEvent(CPU *c) {
+    PSCond *woken[PS_WAKE_BATCH_MAX];
+    unsigned nwoken = 0;
     ps_mutex_lock(&g_sync_lock);
     GuestHandle *gh = ps_get_handle_locked(c->rcx);
     if (gh && gh->kind == H_EVENT) {
         gh->signaled = 1;
-        ps_notify_handle_locked(c->rcx);
+        nwoken = ps_notify_handle_collect_locked(c->rcx, woken);
         c->rax = 1;
     } else c->rax = 0;
     ps_mutex_unlock(&g_sync_lock);
+    ps_signal_collected(woken, nwoken);
 }
 void I_kernel32_dll_ResetEvent(CPU *c) {
     ps_mutex_lock(&g_sync_lock);
@@ -1099,15 +1225,18 @@ void I_kernel32_dll_ResetEvent(CPU *c) {
     ps_mutex_unlock(&g_sync_lock);
 }
 void I_kernel32_dll_PulseEvent(CPU *c) {
+    PSCond *woken[PS_WAKE_BATCH_MAX];
+    unsigned nwoken = 0;
     ps_mutex_lock(&g_sync_lock);
     GuestHandle *gh = ps_get_handle_locked(c->rcx);
     if (gh && gh->kind == H_EVENT) {
         gh->signaled = 1;
-        ps_notify_handle_locked(c->rcx);
+        nwoken = ps_notify_handle_collect_locked(c->rcx, woken);
         gh->signaled = 0;
         c->rax = 1;
     } else c->rax = 0;
     ps_mutex_unlock(&g_sync_lock);
+    ps_signal_collected(woken, nwoken);
 }
 void I_kernel32_dll_CreateMutexW(CPU *c) {
     ps_mutex_lock(&g_sync_lock);
@@ -1121,17 +1250,20 @@ void I_kernel32_dll_CreateMutexW(CPU *c) {
     c->rax = h;
 }
 void I_kernel32_dll_ReleaseMutex(CPU *c) {
+    PSCond *woken[PS_WAKE_BATCH_MAX];
+    unsigned nwoken = 0;
     ps_mutex_lock(&g_sync_lock);
     GuestHandle *gh = ps_get_handle_locked(c->rcx);
     if (gh && gh->kind == H_MUTEX && gh->mutex_count > 0) {
         gh->mutex_count--;
         if (gh->mutex_count == 0) {
             gh->mutex_owner = 0;
-            ps_notify_handle_locked(c->rcx);
+            nwoken = ps_notify_handle_collect_locked(c->rcx, woken);
         }
         c->rax = 1;
     } else c->rax = 0;
     ps_mutex_unlock(&g_sync_lock);
+    ps_signal_collected(woken, nwoken);
 }
 void I_kernel32_dll_CreateSemaphoreW(CPU *c) {
     ps_mutex_lock(&g_sync_lock);
@@ -1142,16 +1274,19 @@ void I_kernel32_dll_CreateSemaphoreW(CPU *c) {
     c->rax = h;
 }
 void I_kernel32_dll_ReleaseSemaphore(CPU *c) {
+    PSCond *woken[PS_WAKE_BATCH_MAX];
+    unsigned nwoken = 0;
     ps_mutex_lock(&g_sync_lock);
     GuestHandle *gh = ps_get_handle_locked(c->rcx);
     if (gh && gh->kind == H_SEMA) {
         if (c->r8) wr32(c->r8, (uint32_t)gh->sema_count);
         gh->sema_count += (int)c->rdx;
         if (gh->sema_max > 0 && gh->sema_count > gh->sema_max) gh->sema_count = gh->sema_max;
-        ps_notify_handle_locked(c->rcx);
+        nwoken = ps_notify_handle_collect_locked(c->rcx, woken);
         c->rax = 1;
     } else c->rax = 0;
     ps_mutex_unlock(&g_sync_lock);
+    ps_signal_collected(woken, nwoken);
 }
 void I_kernel32_dll_WaitForSingleObject(CPU *c) {
     ps_exit_if_cancelled(c);
@@ -1818,6 +1953,12 @@ void PSRecompWin32Reset(void) {
     if (atomic_load(&g_active_workers) != 0) return;
 
     // 1. Free all tracked guest HeapAlloc blocks.
+#ifdef __APPLE__
+    os_unfair_lock_lock(&g_zone_init_lock);
+    ps_malloc_zone_t *z = atomic_exchange_explicit(&g_guest_zone, NULL, memory_order_acq_rel);
+    os_unfair_lock_unlock(&g_zone_init_lock);
+    if (z) malloc_destroy_zone(z);
+#else
     heap_lock();
     HeapHdr *h = g_heap_head;
     g_heap_head = NULL;
@@ -1828,6 +1969,7 @@ void PSRecompWin32Reset(void) {
         free(h);
         h = next;
     }
+#endif
 
     // 2. Release all VirtualAlloc mappings.
 #ifndef _WIN32
@@ -1910,6 +2052,9 @@ void PSRecompWin32Init(void) {
         ps_fast_init(&g_d3d_lock);
         g_win32_locks_inited = 1;
     }
+#ifdef __APPLE__
+    (void)guest_zone();
+#endif
     ps_recomp_input_init();
     ps_recomp_steam_init();
     ps_recomp_d3d_init();

@@ -9,6 +9,7 @@
 #include "../src/graphics/metal_blend.h"
 #include "../src/graphics/frame_timing.h"
 #include "../src/graphics/metal_cache.h"
+#include "../src/graphics/metal_pass.h"
 #include "../src/ios/render_size.h"
 #include <assert.h>
 
@@ -52,6 +53,18 @@ static void test_shared_return(void) {
     c.ret_target=gfuncs[0].addr;
     call_ind_tail(&c);
     assert(c.rax==5 && c.resume_at==gfuncs[1].addr);
+
+    // Per-thread L1 return-site cache in rt_arxan_ret_tail caches verified call-return VAs (0xdead0001 sentinel).
+    static PSRecompThreadState ts;
+    memset(&ts, 0, sizeof ts);
+    c.thread = &ts;
+    c.resume_at = 0;
+    c.ret_target = 0xdead0001ULL;
+    rt_arxan_ret_tail(&c);
+    uint32_t rslot = ((uint32_t)(0xdead0001ULL >> 1) ^ (uint32_t)(0xdead0001ULL >> 12)) & (PS_RET_CACHE_SIZE - 1u);
+    assert(ts.ret_ok_cache[rslot] == 0xdead0001ULL && c.rax == 5);
+    rt_arxan_ret_tail(&c);
+    assert(c.rax == 5);
 }
 
 typedef struct { uint64_t hs[2]; unsigned count,all; } WaitArgs;
@@ -175,7 +188,6 @@ static void test_metal_cache(void) {
     assert(PSPsoBucket(&other)==PSPsoBucket(&k) && !PSPsoFind(&c, &other));
     unsigned collision = PSPsoInsert(&c, &other);
     assert(PSPsoFind(&c, &k)==512 && PSPsoFind(&c, &other)==collision);
-    assert(PSPsoUses(&c.slots[512], 2) && !PSPsoUses(&c.slots[512], 99));
     PSPsoRemove(&c, 512);
     assert(!PSPsoFind(&c, &k) && PSPsoFind(&c, &other)==collision);
     assert(PSPsoInsert(&c, &k)==512);
@@ -194,11 +206,65 @@ static void test_metal_cache(void) {
     for (unsigned i=1; i<=c.used; ++i) PSPsoRemove(&c, i);
     assert(!c.count && !c.newest && !c.oldest && !PSPsoFind(&c, &k));
 
+    // Canonical content deduplication for input layouts, blend states, active VS streams & stencil attachment
+    static PSLayoutCache lc;
+    static PSBlendCache bc;
+    PSD3D11InputLayoutDesc il1 = {.Count = 2, .Elements = {
+        {.SemanticName = "POSITION", .SemanticIndex = 0, .Format = 2, .InputSlot = 0},
+        {.SemanticName = "TEXCOORD", .SemanticIndex = 0, .Format = 16, .InputSlot = 2},
+    }};
+    PSD3D11InputLayoutDesc il1_dup = il1;
+    PSD3D11InputLayoutDesc il2 = il1;
+    il2.Elements[1].InputSlot = 1;
+    uint32_t lid1 = PSLayoutIntern(&lc, &il1);
+    assert(lid1 == 1 && PSLayoutIntern(&lc, &il1_dup) == lid1);
+    assert(PSLayoutIntern(&lc, &il2) == 2 && lc.count == 2);
+
+    PSDxbcShaderInfo depthOnlyVs = {.vs_input_count = 1, .vs_inputs = {{.name = "position", .semantic_index = 0}}};
+    PSDxbcShaderInfo texturedVs = {.vs_input_count = 2, .vs_inputs = {{.name = "Position"}, {.name = "texcoord"}}};
+    PSVertexStreams depthStreams = {0}, texturedStreams = {0};
+    assert(PSPsoActiveInputMask(&depthStreams, &lc, lid1, &depthOnlyVs) == 1u);
+    assert(PSPsoActiveInputMask(&texturedStreams, &lc, lid1, &texturedVs) == 5u);
+    assert(PSPsoActiveInputMask(&depthStreams, &lc, lid1, &depthOnlyVs) == 1u);
+    // Keep shader matches across stride changes, then switch the same VS to a different layout.
+    PSPsoKey vertexKey = {0};
+    strides[2] = 48;
+    PSPsoSetInputs(&vertexKey, lid1, PSPsoActiveInputMask(&texturedStreams, &lc, lid1, &texturedVs), strides);
+    assert(vertexKey.strides[0] == 32 && !vertexKey.strides[1] && vertexKey.strides[2] == 48);
+    PSPsoSetInputs(&vertexKey, 2, PSPsoActiveInputMask(&texturedStreams, &lc, 2, &texturedVs), strides);
+    assert(vertexKey.strides[1] == 128 && !vertexKey.strides[2]);
+    assert(!PSPsoActiveInputMask(&texturedStreams, &lc, 0, &texturedVs));
+    assert(!PSPsoActiveInputMask(&texturedStreams, &lc, lc.count + 1, &texturedVs));
+    assert(PSPsoActiveInputMask(&texturedStreams, &lc, lid1, &texturedVs) == 5u);
+
+    PSD3D11BlendDesc bd1 = {.IndependentBlendEnable = 0, .RenderTarget = {{.BlendEnable = 1, .RenderTargetWriteMask = 15}}};
+    PSD3D11BlendDesc bd1_noise = bd1;
+    bd1_noise.RenderTarget[3].BlendEnable = 1; // ignored when IndependentBlendEnable == 0
+    uint32_t bid1 = PSBlendIntern(&bc, &bd1);
+    assert(bid1 == 1 && PSBlendIntern(&bc, &bd1_noise) == bid1 && bc.count == 1);
+
+    PSPsoKey depthOnlyKey = {.vs = 1, .ps = 2, .dsv_fmt = 260, .stencil_fmt = 0};
+    PSPsoKey stencilKey = depthOnlyKey;
+    stencilKey.stencil_fmt = 260;
+    assert(PSPsoBucket(&depthOnlyKey) != PSPsoBucket(&stencilKey));
+
+    // Odd-sized uploads must leave the next constant snapshot aligned.
+    // A failed allocation leaves both the cursor and the last offset intact.
+    uint32_t used=0, offset=123;
+    assert(PSStageReserve(&used, 17, &offset) && !offset && used==32);
+    assert(PSStageReserve(&used, 64, &offset) && offset==32 && used==96);
+    assert(!PSStageReserve(&used, PS_STAGE_SLAB_BYTES-95, &offset) && used==96 && offset==32);
+    assert(PSStageReserve(&used, PS_STAGE_SLAB_BYTES-96, &offset) && offset==96);
+    assert(used==PS_STAGE_SLAB_BYTES && !PSStageReserve(&used, 1, &offset));
+    used=0;
+    assert(!PSStageReserve(&used, UINT32_MAX, &offset) && !PSStageReserve(&used, 0, &offset));
+    assert(PSStageReserve(&used, 16, &offset) && !offset && used==16);
+
     PSBufferPool p={0};
     assert(!PSBufferReturn(&p,0) && !PSBufferReturn(&p,PS_BUF_SINGLE_MAX+1));
-    for (unsigned i=1; i<=PS_BUF_POOL_MAX; ++i) assert(PSBufferReturn(&p, ((i & 511u) + 1u) * 16u)==i);
+    for (unsigned i=1; i<=PS_BUF_POOL_MAX; ++i) assert(PSBufferReturn(&p, ((i & 63u) + 1u) * 16u)==i);
     assert(!PSBufferReturn(&p, 16) && !PSBufferTake(&p, 15));
-    for (unsigned i=1; i<=PS_BUF_POOL_MAX; ++i) assert(PSBufferTake(&p, ((i & 511u) + 1u) * 16u)!=0);
+    for (unsigned i=1; i<=PS_BUF_POOL_MAX; ++i) assert(PSBufferTake(&p, ((i & 63u) + 1u) * 16u)!=0);
     assert(!p.bytes && !PSBufferTake(&p, 16));
     for (unsigned i=0; i<PS_BUF_POOL_BYTES/PS_BUF_SINGLE_MAX; ++i)
         assert(PSBufferReturn(&p, PS_BUF_SINGLE_MAX));
@@ -210,8 +276,26 @@ static void test_metal_cache(void) {
     assert(PSBindChanged(&b,&b.cb[1][1],2)); // other shader stage
     assert(PSBindChanged(&b,&b.cb[0][1],3)); // renamed storage
     assert(PSBindChanged(&b,&b.cb[0][1],1)); // restore default
-    assert(PSVertexBindChanged(&b,0,9,16) && !PSVertexBindChanged(&b,0,9,16));
-    assert(PSVertexBindChanged(&b,0,9,32) && b.skipped==2);
+    assert(PSCbBindChanged(&b,0,2,10,0x1000u,64)==PS_BIND_BUFFER);
+    assert(PSCbBindChanged(&b,0,2,10,0x1000u,64)==PS_BIND_UNCHANGED);
+    assert(PSCbBindChanged(&b,0,2,11,0x1000u,128)==PS_BIND_OFFSET);
+    assert(PSCbBindChanged(&b,0,2,12,0x2000u,0)==PS_BIND_BUFFER);
+    assert(PSVertexBindChanged(&b,0,9,16)==PS_BIND_BUFFER);
+    assert(PSVertexBindChanged(&b,0,9,16)==PS_BIND_UNCHANGED);
+    assert(PSVertexBindChanged(&b,0,9,32)==PS_BIND_OFFSET && b.skipped==3);
+    assert(PSVertexBindChanged(&b,0,10,64)==PS_BIND_BUFFER); // renamed on discard
+    b.vb[0]=0; // unbound
+    assert(PSVertexBindChanged(&b,0,10,128)==PS_BIND_BUFFER);
+
+    // Inline Wide UI layout resolution & stats
+    g_ps_ui_wide = 0;
+    assert(PSUIResolveInline(0) == 0 && PSRecompUILayoutStats().centered == 0);
+    g_ps_ui_wide = 1;
+    assert(PSUIResolveInline(0) == PS_UI_CENTER);
+    assert(PSUIResolveInline(PS_UI_LEFT) == PS_UI_LEFT);
+    assert(PSUIResolveInline(PS_UI_BLEED) == 0);
+    assert(PSRecompUILayoutStats().centered == 1 && PSRecompUILayoutStats().left == 1 && PSRecompUILayoutStats().bleed == 1);
+    g_ps_ui_wide = 0;
 }
 
 static void test_frame_timing(void) {
@@ -230,16 +314,28 @@ static void test_frame_timing(void) {
 
     PSFrameTiming frames={0};
     PSTimingSubmit(&frames, 1, (PSFrameCost){.draws=1});
+    PSTimingThermal(&frames, 0);
     PSTimingSubmit(&frames, 1.5, (PSFrameCost){.draws=800});
     PSTimingSubmit(&frames, 1.5, (PSFrameCost){.draws=5});
     assert(frames.submitted.count==1 && PSTimingWorst(&frames).draws==800);
     frames.submitted.previous=0;
     PSTimingSubmit(&frames, 30, (PSFrameCost){.draws=999});
+    PSTimingThermal(&frames, 2);
+    assert(frames.activeSeconds == 0.5 && frames.firstSerious == 0.5);
     assert(frames.submitted.count==1 && PSTimingWorst(&frames).draws==800);
     for (unsigned i=1; i<=PS_TIMING_WINDOW; ++i)
         PSTimingSubmit(&frames, 30+i*0.016+(i>=20 ? 0.1 : 0), (PSFrameCost){.draws=i});
     assert(PSTimingWorst(&frames).draws==20);
     assert(frames.bursts==2 && frames.hitches[1].peak.draws==800);
+    PSTimingThermal(&frames, 3);
+    PSTimingThermal(&frames, 4);
+    assert(frames.thermalSamples[0]==1 && !frames.thermalSamples[1]);
+    assert(frames.thermalSamples[2]==1 && frames.thermalSamples[3]==1 && frames.firstSerious==0.5);
+    PSFrameTiming hotStart={0};
+    PSTimingThermal(&hotStart, 3);
+    hotStart.activeSeconds=10;
+    PSTimingThermal(&hotStart, 2);
+    assert(hotStart.firstSerious==0);
 
     // Let a streaming burst straddle the ring wrap. Its longest frame has
     // no reads itself, but follows archive traffic and texture creation.
@@ -313,6 +409,11 @@ static void test_render_size(void) {
     assert(fit.width == 2144 && fit.height == 1206);
     assert(wide.width == 2622 && wide.height == 1206);
     assert(half.width == 1311 && half.height == 603);
+    // Wide at 50% must retain odd physical pixel sizes after a view resize.
+    assert(!PSMetalDrawableMatches(half.width, half.height, 2850, 1311));
+    assert(!PSMetalDrawableMatches(half.width, half.height, 1312, 603));
+    assert(!PSMetalDrawableMatches(half.width, half.height, 1311, 604));
+    assert(PSMetalDrawableMatches(half.width, half.height, 1311, 603));
     assert(fill.width == 2622 && fill.height == 1475);
     assert(portrait.mode == PS_FIT && portrait.width == 800 && portrait.height == 450);
     assert(PSChooseRenderSize(1206,2622,1,PS_FIT,PS_TWO_THIRDS).height == 804);

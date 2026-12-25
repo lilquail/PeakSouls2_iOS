@@ -400,9 +400,15 @@ void rt_arxan_ret(CPU *c, uint64_t target) {
 void rt_arxan_ret_tail(CPU *c) {
     uint64_t target = c->ret_target;
     if (resumes_native_caller(c, target)) return;
+    PSRecompThreadState *ts = PSRecompThread(c);
+    uint32_t rslot = ((uint32_t)(target >> 1) ^ (uint32_t)(target >> 12)) & (PS_RET_CACHE_SIZE - 1u);
+    if (__builtin_expect(ts && ts->ret_ok_cache[rslot] == target, 1)) return;
     gfn fn = find_guest_func(target);
     if (__builtin_expect(!fn, 1)) {
-        if (__builtin_expect(is_call_return_site(target), 1)) return;
+        if (__builtin_expect(is_call_return_site(target), 1)) {
+            if (ts && target) ts->ret_ok_cache[rslot] = target;
+            return;
+        }
         fn = resolve_trampoline(target);
         if (!fn) return;
     }

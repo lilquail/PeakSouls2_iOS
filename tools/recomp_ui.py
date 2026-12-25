@@ -42,7 +42,7 @@ def specialize(body: str, fn: str) -> str:
             raise ValueError(f"Scholar UI selector {bit} changed in F_{fn}")
         after = before.replace(reg, "ps_ui_x")
         if bit == 1:
-            after = f"    const uint32_t ps_ui_x = PSRecompUIPlacement((uint8_t){reg}, 0);\n" + after
+            after = f"    const uint32_t ps_ui_x = PSUIResolveInline((uint8_t){reg});\n" + after
         body = body.replace(before, after)
     return body
 
@@ -61,7 +61,7 @@ def stage(gen: Path, dest: Path) -> dict[Path, Path]:
             start = text.index(f"void F_{fn}(CPU *c) {{")
             end = text.index("\n}", start)
             text = text[:start] + specialize(text[start:end], fn) + text[end:]
-        text = '#include <stdint.h>\nextern uint32_t PSRecompUIPlacement(uint32_t, uint64_t);\n' + text
+        text = '#include "scholar_ui.h"\n' + text
         target = dest / source.name
         if not target.is_file() or target.read_text(encoding="utf-8") != text:
             target.write_text(text, encoding="utf-8", newline="\n")

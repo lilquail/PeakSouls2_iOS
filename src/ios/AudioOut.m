@@ -66,8 +66,7 @@ _Static_assert(__builtin_offsetof(AudioQueueBuffer, mAudioDataByteSize) == 16, "
 
 enum {
     PS_AQ_BUFFERS = 3,
-    PS_AQ_FRAMES  = 1024,
-    PS_AQ_BYTES   = PS_AQ_FRAMES * 2 * 4, // stereo float32
+    PS_AQ_BYTES   = PS_AQ_FRAMES * 2 * 4, // stereo float32 (~42.7 ms/buffer -> 23.4 Hz RT wakeups)
 };
 
 static AudioQueueRef g_aq = NULL;

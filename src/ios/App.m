@@ -9,6 +9,7 @@
 #ifdef PS_AOT
 #import "Gamepad.h"
 #import "AudioOut.h"
+#include "metal_pass.h"
 #include "Prologue.h"
 #include "recomp_ios.h"
 #endif
@@ -49,6 +50,16 @@ static NSString *mib(unsigned long long bytes) {
 #import "UITheme.h"
 #import "DS2UI.h"
 
+#ifdef PS_AOT
+// The guest drives presentation. UIKit owns the viewport in points and the
+// session owns the pixel dimensions, even across rotation and app switches.
+@interface PSGameView : UIView
+@end
+@implementation PSGameView
++ (Class)layerClass { return [CAMetalLayer class]; }
+@end
+#endif
+
 @interface PSController : UIViewController <UIDocumentPickerDelegate, PSSteamObserver, PSSettingsSheetDelegate, PSDiagnosticsDelegate, PSInstallObserver> {
     PSLaunchView *launcher;
     __weak PSDiagnosticsSheet *diagSheet;
@@ -64,8 +75,7 @@ static NSString *mib(unsigned long long bytes) {
     BOOL reading, picking, pickingClient, sceneActive, showLaunchResult, showRecoveredCrash;
 #ifdef PS_AOT
     UIView *gameSurface;
-    MTKView *gameView;
-    CADisplayLink *displayPulse;
+    PSGameView *gameView;
     PSRenderSize renderSize;
     UIView *hudContainer;
     UIButton *stopGame;
@@ -296,6 +306,14 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     [super viewDidLayoutSubviews];
     [self layoutPages];
 }
+#ifdef PS_AOT
+- (void)syncGameDrawable {
+    CAMetalLayer *layer = (CAMetalLayer *)gameView.layer;
+    CGSize current = layer.drawableSize;
+    if (!PSMetalDrawableMatches(renderSize.width, renderSize.height, current.width, current.height))
+        layer.drawableSize = (CGSize){renderSize.width, renderSize.height};
+}
+#endif
 - (void)layoutPages {
     CGRect rect=self.view.bounds;
     UIEdgeInsets safe=self.view.safeAreaInsets;
@@ -324,6 +342,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     double y = (rect.size.height - height) * 0.5;
     if (gamepad && gamepad.touchControlsVisible && !landscape && y > topBar) y = topBar;
     gameView.frame=(CGRect){{(rect.size.width - width) * 0.5, y}, {width, height}};
+    [self syncGameDrawable];
     [gamepad layoutForBounds:rect safe:safe];
 
     // Centered top Liquid Glass HUD pill cluster (Stop · Pad · Fit/Fill).
@@ -399,6 +418,10 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     [self logGameEvent:"memory warning"];
     unsigned bytes = [launching->renderer discardReusableBuffers];
     PSAOTLogLine("released buffers",mib(bytes).UTF8String);
+    if (launching->renderer) {
+        lastStartupReport = [self formatLiveReport:@"Memory warning" attempt:launching];
+        [[NSUserDefaults standardUserDefaults] setObject:lastStartupReport forKey:PSStartupReportKey];
+    }
 }
 - (NSString *)formatLiveReport:(NSString *)status attempt:(PSGameFolder *)attempt {
     char perf[1024] = {0};
@@ -422,14 +445,10 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
         [self performSelector:@selector(sampleGameMemory:) withObject:attempt afterDelay:1.0];
         return;
     }
-    // Steady state: poll every 5 s, log every 15 s, checkpoint NSUserDefaults every 60 s.
+    // Steady state: poll every 5 s, log every 15 s (persist NSUserDefaults only on lifecycle/stop events).
     unsigned tick = gameSamples++;
     if (!(tick % 3)) [self logGameEvent:"sample"];
     else sampleFootprint(&gameMemory);
-    if (!(tick % 12)) {
-        lastStartupReport = [self formatLiveReport:@"Reached the compiled entry. Last sample" attempt:attempt];
-        [[NSUserDefaults standardUserDefaults] setObject:lastStartupReport forKey:PSStartupReportKey];
-    }
     [self performSelector:@selector(sampleGameMemory:) withObject:attempt afterDelay:5.0];
 }
 - (void)prepareGameDisplay:(PSGameFolder *)attempt {
@@ -448,17 +467,12 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     PSAOTLogLine("before Metal",mib(gameMemory.current).UTF8String);
     id<MTLDevice> displayDevice=MTLCreateSystemDefaultDevice();
     if (!displayDevice) return;
-    gameView=[[MTKView alloc] initWithFrame:self.view.bounds device:displayDevice];
-    gameView.paused=1;
-    gameView.autoResizeDrawable=0;
-    gameView.framebufferOnly=1;
+    gameView = [[PSGameView alloc] initWithFrame:self.view.bounds];
+    if (!gameView) return;
     gameView.opaque=1;
-    gameView.colorPixelFormat=MTLPixelFormatBGRA8Unorm;
     renderSize = PSSelectedRenderSize(self.view);
-    [gameView setDrawableSize:(CGSize){renderSize.width,renderSize.height}];
     attempt->renderer=[[PSMetalD3D11 alloc] initWithDevice:displayDevice width:renderSize.width height:renderSize.height];
-    if (!gameView) { attempt->renderer=nil; return; }
-    if (![attempt->renderer attachOutput:(id<PSDrawableSource>)gameView.layer]) return;
+    if (![attempt->renderer attachOutput:(CAMetalLayer *)gameView.layer]) return;
     gameSurface=[UIView new];
     gameSurface.backgroundColor=[UIColor colorWithRed:0 green:0 blue:0 alpha:1];
     gameSurface.clipsToBounds=1;
@@ -481,11 +495,6 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     [hudContainer addSubview:aspectToggle];
 
     [gamepad startPolling];
-    if (self.view.window.windowScene.screen.maximumFramesPerSecond > 60) {
-        displayPulse = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayPulse:)];
-        displayPulse.preferredFrameRateRange = (CAFrameRateRange){60.0f, 60.0f, 60.0f};
-        [displayPulse addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-    }
     g_activeController = self;
     PSAOTSetKeyboardHandler(psShowKeyboardCallback);
     PSAudioOutStart();
@@ -499,7 +508,6 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     [self layoutPages];
     PSAOTLogLine("ui", "prepareGameDisplay done");
 }
-- (void)onDisplayPulse:(id)link { (void)link; }
 - (void)confirmStopGame {
     if (!launching || self.presentedViewController) return;
     PSAOTLogLine("ui", "confirmStopGame");
@@ -584,7 +592,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
 #ifdef PS_AOT
     NSThread *thread=[[NSThread alloc] initWithTarget:self selector:@selector(runDirectLaunch:) object:nil];
     thread.stackSize=16u<<20;
-    thread.qualityOfService=33; // NSQualityOfServiceUserInteractive
+    thread.qualityOfService=25; // NSQualityOfServiceUserInitiated
     [thread start];
 #else
     [self performSelectorInBackground:@selector(runDirectLaunch:) withObject:nil];
@@ -778,8 +786,6 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
         else PSAudioOutStopOutputOnly();
         [login setGameRunning:0];
         PSAOTLogLine("ui", "removeSurface");
-        [displayPulse invalidate];
-        displayPulse=nil;
         [gameSurface removeFromSuperview];
         gameSurface=nil;
         gameView=nil;
@@ -944,10 +950,13 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     [gamepad stopPolling];
     if (gameSurface && launching) {
         [self logGameEvent:"background"];
-        displayPulse.paused=1;
         [launching->renderer setPaused:1];
         PSAudioOutSetPaused(1);
         [launching->renderer discardReusableBuffers];
+        if (launching->renderer) {
+            lastStartupReport = [self formatLiveReport:@"Backgrounded" attempt:launching];
+            [[NSUserDefaults standardUserDefaults] setObject:lastStartupReport forKey:PSStartupReportKey];
+        }
         [self logGameEvent:"background ready"];
     }
 #endif
@@ -956,8 +965,6 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     [installer pause];
 #ifdef PS_AOT
     [gamepad stopPolling];
-    [displayPulse invalidate];
-    displayPulse = nil;
     [self logGameEvent:"disconnect"];
 #endif
     [launching cancelLaunch];
@@ -985,10 +992,10 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
         [self logGameEvent:isActive ? "resuming" : "pausing"];
         [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(sampleGameMemory:) object:launching];
         if (isActive) {
+            [self syncGameDrawable];
             resumeFrame = launching->renderer.displayedFrames;
             awaitingFrame = 1;
         }
-        displayPulse.paused=!isActive;
         [launching->renderer setPaused:!isActive];
         PSAudioOutSetPaused(!isActive);
         [self logGameEvent:isActive ? "active" : "inactive"];

@@ -33,7 +33,7 @@ The queue holds up to eight transitions. A rapid double tap has a visible releas
 ## 4. Graphics Translation (`src/graphics/`, `src/ios/MetalD3D11.{h,m}`)
 - `dxbc_msl.{c,h}`: freestanding C11 DXBC SM5.0 bytecode -> Metal Shading Language (MSL) translator (`4,844 / 4,844` installed Scholar vertex and pixel shaders translate cleanly).
 - `d3d11_runtime.{c,h}` & `d3d11_com_bridge.{c,h}`: freestanding D3D11.0 / DXGI 1.0 object/state tracker and heap-backed Win64 COM vtable bridge.
-- `src/ios/MetalD3D11.{h,m}`, `src/graphics/metal_pass.h`, `src/graphics/metal_blend.h`, and `src/graphics/texture_bc.h`: Metal backend implementing buffers, 1D/2D/3D/cube textures, native BC1–3 (Apple9+) with software decode fallback, batched render/depth-stencil passes, pipeline state caching, and `MTKView` presentation.
+- `src/ios/MetalD3D11.{h,m}`, `src/graphics/metal_pass.h`, `src/graphics/metal_blend.h`, and `src/graphics/texture_bc.h`: Metal backend implementing buffers, 1D/2D/3D/cube textures, native BC1–3 (Apple9+) with software decode fallback, batched render/depth-stencil passes, pipeline state caching, and fixed-resolution `CAMetalLayer` presentation.
 
 ## 5. Audio Pipeline (`src/audio/`, `src/ios/AudioOut.{h,m}`)
 - `fsb5.{c,h}`: FSB5 v1 parser supporting both `FMOD_OPENMEMORY` copies and thread-safe disk-backed streaming (`pread` / locked `ReadFile`) with an 8-slot LRU cache for loose `Game/sound/*.fsb` banks.

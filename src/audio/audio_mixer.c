@@ -27,9 +27,10 @@ enum {
     PS_AUDIO_CATS = 32,
     PS_RING_FRAMES = 16384,     // power-of-two per-stream SPSC ring (~341 ms @ 48 kHz)
     PS_RING_MASK = PS_RING_FRAMES - 1,
-    PS_RING_PREFILL = 4096,     // synchronous prefill on ps_audio_play() (~85 ms)
-    PS_RING_HIGH_WATER = 12288, // feeder fills active streams up to ~256 ms
+    PS_RING_PREFILL = 4096,     // synchronous prefill on ps_audio_play() (~85 ms = 2 AQ buffers)
+    PS_RING_HIGH_WATER = 14336, // feeder fills active streams up to ~299 ms
     PS_RING_LOW_WATER = 8192,   // mixer flags feeder when buffered frames drop below half
+    PS_FEED_POLL_MS = 180,      // E-core feeder poll (~5.5 Hz while active; >120 ms below high water)
     PS_MAX_STREAMS = 128,       // active + pending-reap streams
     PS_STREAM_POOL_MAX = 32,    // reusable 128 KiB MixStream buffers
 };
@@ -327,7 +328,7 @@ static DWORD WINAPI feeder_thread_fn(LPVOID arg) {
         if (!atomic_load_explicit(&g_feed_needed, memory_order_acquire)) {
             int idle = (active_work == 0) ||
                        atomic_load_explicit(&g_output_paused, memory_order_acquire);
-            WaitForSingleObject(g_feed_ev, idle ? INFINITE : 75);
+            WaitForSingleObject(g_feed_ev, idle ? INFINITE : PS_FEED_POLL_MS);
         }
     }
     feeder_pump_once();
@@ -362,14 +363,14 @@ static void *feeder_thread_fn(void *arg) {
                     pthread_cond_wait(&g_feed_cv, &g_feed_mu);
                 } else {
 #ifdef __APPLE__
-                    struct timespec rel = {0, 75000000L}; // 75 ms relative (~13 Hz)
+                    struct timespec rel = {0, (long)PS_FEED_POLL_MS * 1000000L};
                     pthread_cond_timedwait_relative_np(&g_feed_cv, &g_feed_mu, &rel);
 #else
                     struct timeval tv;
                     gettimeofday(&tv, NULL);
                     struct timespec ts;
                     ts.tv_sec = tv.tv_sec;
-                    ts.tv_nsec = (long)tv.tv_usec * 1000L + 75000000L;
+                    ts.tv_nsec = (long)tv.tv_usec * 1000L + (long)PS_FEED_POLL_MS * 1000000L;
                     if (ts.tv_nsec >= 1000000000L) {
                         ts.tv_sec += 1;
                         ts.tv_nsec -= 1000000000L;
@@ -712,6 +713,8 @@ uint32_t ps_audio_play(Fsb5Bank *bank, uint32_t sample_index, const PsAudioPlayP
             stream_destroy(stream);
             return 0;
         }
+        atomic_store_explicit(&g_feed_needed, 1, memory_order_release);
+        feed_signal_nonrt();
     }
 
     MixStream *evicted = NULL;
@@ -1021,7 +1024,22 @@ void ps_audio_mix(float *out_lr, uint32_t frames) {
                 if (!silent) {
                     any_mixed = 1;
                     float *dst = out_lr + (size_t)f * 2u;
-                    if (ch == 1) {
+                    if (dgl == 0.0f && dgr == 0.0f) {
+                        if (ch == 1) {
+                            const float *src = s->ring + pos;
+                            for (uint32_t k = 0; k < n; ++k) {
+                                float sample = src[k];
+                                dst[k * 2]     += sample * gl;
+                                dst[k * 2 + 1] += sample * gr;
+                            }
+                        } else {
+                            const float *src = s->ring + (size_t)pos * 2u;
+                            for (uint32_t k = 0; k < n; ++k) {
+                                dst[k * 2]     += src[k * 2]     * gl;
+                                dst[k * 2 + 1] += src[k * 2 + 1] * gr;
+                            }
+                        }
+                    } else if (ch == 1) {
                         const float *src = s->ring + pos;
                         for (uint32_t k = 0; k < n; ++k) {
                             float sample = src[k];
@@ -1131,8 +1149,16 @@ void ps_audio_mix(float *out_lr, uint32_t frames) {
     for (int i = 0; i < finished_n; ++i) stream_retire(finished_streams[i], realtime, 0);
 
     if (any_mixed) {
-        for (uint32_t i = 0; i < frames * 2u; ++i) {
-            out_lr[i] = soft_limit(out_lr[i]);
+        uint32_t total = frames * 2u;
+        float peak = 0.0f;
+        for (uint32_t i = 0; i < total; ++i) {
+            float a = fabsf(out_lr[i]);
+            if (a > peak) peak = a;
+        }
+        if (peak > 0.90f) {
+            for (uint32_t i = 0; i < total; ++i) {
+                out_lr[i] = soft_limit(out_lr[i]);
+            }
         }
     }
     atomic_fetch_add_explicit(&g_mixed_frames, frames, memory_order_relaxed);

@@ -580,9 +580,26 @@ static uint32_t create_shader_common(PSD3D11Runtime *rt, PSHandleId dev, PSObjKi
     if (!d || d->kind != PS_OBJ_DEVICE || !dxbc || len < 32 || !out_sh) return PS_E_INVALIDARG;
     *out_sh = 0;
 
+    uint8_t stage = (kind == PS_OBJ_VS) ? PS_DXBC_VERTEX : PS_DXBC_PIXEL;
+    uint64_t h1 = 0, h2 = 0;
+    PSDxbcHash128(dxbc, len, stage, &h1, &h2);
+    if (rt->backend.reuse_shader &&
+        rt->backend.reuse_shader(rt->backend.user, 0, kind, h1, h2) > 0) {
+        PSHandleId id = obj_alloc(rt, kind, 0);
+        if (!id) return PS_E_OUTOFMEMORY;
+        if (!rt->backend.reuse_shader(rt->backend.user, id, kind, h1, h2)) {
+            PSD3D11Release(rt, id);
+            return PS_E_FAIL;
+        }
+        rt->stats.shaders_created++;
+        *out_sh = id;
+        return PS_S_OK;
+    }
+
+    char entry[24];
+    PSDxbcFormatEntry(stage, h1, entry);
     size_t msl_len = 0;
     PSDxbcShaderInfo info;
-    const char *entry = (kind == PS_OBJ_VS) ? "vsMain" : "psMain";
     int rc = PSDxbcToMsl(dxbc, len, entry, rt->msl_scratch, sizeof(rt->msl_scratch),
                          &msl_len, &info, rt->last_error, sizeof(rt->last_error));
     if (rc != 0 || (kind == PS_OBJ_VS && info.stage != PS_DXBC_VERTEX) ||

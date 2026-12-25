@@ -13,7 +13,6 @@ enum { CLOCK_REALTIME=0 };
 #if __has_include(<UIKit/UIKit.h>)
 #import <UIKit/UIKit.h>
 #import <Metal/Metal.h>
-#import <MetalKit/MetalKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <fcntl.h>
@@ -28,7 +27,6 @@ typedef struct { double width, height; } CGSize;
 typedef struct { CGPoint origin; CGSize size; } CGRect;
 typedef struct { double top, left, bottom, right; } UIEdgeInsets;
 typedef struct { NSUInteger location, length; } NSRange;
-typedef struct { float minimum, maximum, preferred; } CAFrameRateRange;
 
 extern int open(const char *, int, ...), close(int);
 extern long read(int, void *, unsigned long), write(int, const void *, unsigned long);
@@ -90,6 +88,7 @@ extern Class NSClassFromString(NSString *aClassName);
 @end
 @interface NSMutableString : NSString
 + (instancetype)stringWithCapacity:(NSUInteger)n;
+- (void)appendString:(NSString *)aString;
 - (void)appendFormat:(NSString *)format, ... __attribute__((format(__NSString__,1,2)));
 @end
 @interface NSError : NSObject
@@ -109,6 +108,7 @@ extern Class NSClassFromString(NSString *aClassName);
 @interface NSProcessInfo : NSObject
 + (instancetype)processInfo;
 @property(readonly) NSInteger thermalState;
+@property(readonly) NSUInteger activeProcessorCount;
 @end
 enum { NSOperationQueuePriorityVeryHigh = 8 };
 @interface NSOperation : NSObject
@@ -133,17 +133,6 @@ enum { NSOperationQueuePriorityVeryHigh = 8 };
 @property NSUInteger stackSize;
 @property NSInteger qualityOfService;
 - (void)start;
-@end
-@interface NSRunLoop : NSObject
-+ (NSRunLoop *)mainRunLoop;
-@end
-extern NSString *const NSRunLoopCommonModes;
-@interface CADisplayLink : NSObject
-+ (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)sel;
-@property CAFrameRateRange preferredFrameRateRange;
-@property(getter=isPaused) BOOL paused;
-- (void)addToRunLoop:(NSRunLoop *)runloop forMode:(NSString *)mode;
-- (void)invalidate;
 @end
 extern NSString *const UIApplicationUserDidTakeScreenshotNotification;
 extern NSString *const UIApplicationDidReceiveMemoryWarningNotification;
@@ -236,6 +225,7 @@ enum { NSDocumentDirectory=9, NSApplicationSupportDirectory=14, NSUserDomainMask
 @interface NSMutableData : NSData
 + (instancetype)dataWithLength:(NSUInteger)length;
 @property(readonly) void *mutableBytes;
+- (void)appendBytes:(const void *)bytes length:(NSUInteger)length;
 @end
 @interface UIDevice : NSObject
 + (instancetype)currentDevice;
@@ -296,7 +286,6 @@ extern void CGContextSetShouldAntialias(CGContextRef,_Bool);
 @class UIWindow, UIWindowScene;
 @interface UIScreen : NSObject
 @property(readonly) CGRect nativeBounds;
-@property(readonly) NSInteger maximumFramesPerSecond;
 @end
 @interface UIWindowScene : NSObject
 @property(readonly) UIScreen *screen;
@@ -305,6 +294,7 @@ extern void CGContextSetShouldAntialias(CGContextRef,_Bool);
 @end
 @interface UIResponder : NSObject @end
 @interface UIView : UIResponder
++ (Class)layerClass;
 - (instancetype)initWithFrame:(CGRect)frame;
 @property CGRect frame;
 @property(readonly) CGRect bounds;
@@ -543,6 +533,7 @@ enum {
     MTLLoadActionClear                   = 2,
     MTLStoreActionDontCare               = 0,
     MTLStoreActionStore                  = 1,
+    MTLStoreActionUnknown                = 4,
     MTLCommandBufferStatusCompleted      = 4,
     MTLCommandBufferStatusError          = 5,
     MTLPrimitiveTypeTriangle             = 3,
@@ -700,6 +691,10 @@ enum {
 @interface MTLBinaryArchiveDescriptor : NSObject
 @property(copy) NSURL *url;
 @end
+@interface MTLCompileOptions : NSObject
+@property NSInteger optimizationLevel;
+@property NSInteger mathMode;
+@end
 @protocol MTLBinaryArchive
 - (BOOL)addRenderPipelineFunctionsWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error;
 - (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error;
@@ -752,7 +747,9 @@ enum {
 @end
 @protocol MTLRenderCommandEncoder
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index;
+- (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index;
 - (void)setFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index;
+- (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index;
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)state;
 - (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index;
 - (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index;
@@ -768,6 +765,9 @@ enum {
 - (void)setStencilReferenceValue:(uint32_t)ref;
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a;
 - (void)setVisibilityResultMode:(NSUInteger)mode offset:(NSUInteger)offset;
+- (void)setColorStoreAction:(NSUInteger)action atIndex:(NSUInteger)index;
+- (void)setDepthStoreAction:(NSUInteger)action;
+- (void)setStencilStoreAction:(NSUInteger)action;
 - (void)drawIndexedPrimitives:(NSUInteger)type indexCount:(NSUInteger)count indexType:(NSUInteger)indexType
                   indexBuffer:(id<MTLBuffer>)indices indexBufferOffset:(NSUInteger)offset
                 instanceCount:(NSUInteger)instances baseVertex:(NSInteger)base baseInstance:(NSUInteger)first;
@@ -793,6 +793,7 @@ enum {
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder;
 - (void)commit;
 - (void)presentDrawable:(id<MTLDrawable>)drawable;
+- (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(double)duration;
 - (void)addCompletedHandler:(void (^)(id<MTLCommandBuffer>))handler;
 - (void)waitUntilScheduled;
 - (void)waitUntilCompleted;
@@ -823,12 +824,11 @@ enum {
 @end
 extern id<MTLDevice> MTLCreateSystemDefaultDevice(void) __attribute__((ns_returns_retained));
 extern double CACurrentMediaTime(void);
-@interface MTKView : UIView
-- (instancetype)initWithFrame:(CGRect)frame device:(id<MTLDevice>)device;
-@property(getter=isPaused) BOOL paused;
-@property BOOL autoResizeDrawable;
+@interface CAMetalLayer : CALayer
+@property(strong) id<MTLDevice> device;
 @property BOOL framebufferOnly;
-@property NSUInteger colorPixelFormat;
+@property NSUInteger pixelFormat;
 @property CGSize drawableSize;
+- (id<CAMetalDrawable>)nextDrawable;
 @end
 #endif

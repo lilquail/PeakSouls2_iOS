@@ -2,27 +2,130 @@
 #define PEAKSOULS_METAL_CACHE_H
 #include "d3d11_runtime.h"
 
-// For small, CPU-written uniform data (up to Metal's 4 KiB inline limit),
-// let Metal snapshot the bytes at encode time. Never use this for vertex/index buffers.
+// Small, CPU-written uniforms are snapshotted into the current command
+// buffer's shared staging slab. Never use this for vertex/index buffers.
 static inline int PSInlineConstants(const PSD3D11BufferDesc *d) {
     return d->BindFlags == PS_D3D_BIND_CB && d->ByteWidth && d->ByteWidth <= 4096 &&
            (d->ByteWidth & 15u) == 0 && !d->MiscFlags &&
            (d->Usage == PS_D3D_USAGE_DEFAULT || d->Usage == PS_D3D_USAGE_DYNAMIC);
 }
 
+enum { PS_STAGE_SLAB_BYTES = 4u << 20 };
+
+// Texture uploads and constant snapshots can share a slab. Keep the next
+// offset vector-aligned even when an upload ends on an odd byte.
+static inline int PSStageReserve(uint32_t *used, uint32_t bytes, uint32_t *offset) {
+    if (!bytes || bytes > PS_STAGE_SLAB_BYTES - *used) return 0;
+    *offset = *used;
+    *used += (bytes + 15u) & ~15u;
+    return 1;
+}
+
 // Metal objects live in parallel ARC arrays. All links are one-based, so
 // zero-initialized tables are empty and slot zero is never a cache hit.
-enum { PS_PSO_CACHE_MAX = 2048, PS_PSO_BUCKETS = 4096 };
+// PSPsoKey uses canonical session-lifetime content IDs for vs, ps, layout, and
+// blend rather than ephemeral D3D handles, so area reloads never evict or rebuild PSOs.
+enum {
+    PS_PSO_CACHE_MAX = 2048,
+    PS_PSO_BUCKETS = 4096,
+    PS_CANON_LAYOUT_MAX = 256,
+    PS_CANON_BLEND_MAX = 256,
+};
 typedef struct {
     PSHandleId vs, ps, layout, blend;
-    uint32_t strides[15], rtv_fmt[PS_D3D11_MAX_RTV], dsv_fmt;
+    uint32_t strides[15], rtv_fmt[PS_D3D11_MAX_RTV], dsv_fmt, stencil_fmt;
 } PSPsoKey;
+
+static inline int PSSemanticEq(const char *a, const char *b) {
+    for (unsigned i = 0; i < 32; ++i) {
+        char x = a[i], y = b[i];
+        if (x >= 'a' && x <= 'z') x -= 32;
+        if (y >= 'a' && y <= 'z') y -= 32;
+        if (x != y) return 0;
+        if (!x) return 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    PSD3D11InputLayoutDesc items[PS_CANON_LAYOUT_MAX];
+    unsigned count;
+} PSLayoutCache;
+
+// Each immutable vertex shader remembers its last canonical layout. Consecutive
+// draws can change strides and buffers without repeating semantic matching.
+typedef struct {
+    uint32_t layout, mask;
+} PSVertexStreams;
+
+static inline unsigned PSPsoActiveInputMask(PSVertexStreams *streams, const PSLayoutCache *layouts,
+                                            uint32_t layoutId,
+                                            const PSDxbcShaderInfo *vs) {
+    if (!layoutId || layoutId > layouts->count || !vs->vs_input_count) return 0;
+    if (streams->layout == layoutId) return streams->mask;
+    const PSD3D11InputLayoutDesc *layout = &layouts->items[layoutId - 1u];
+    unsigned mask = 0;
+    for (unsigned i = 0; i < layout->Count; ++i) {
+        const PSD3D11InputElement *e = &layout->Elements[i];
+        if (e->InputSlot >= 15) continue;
+        for (unsigned j = 0; j < vs->vs_input_count; ++j) {
+            const PSDxbcInputAttr *attr = &vs->vs_inputs[j];
+            if (e->SemanticIndex == attr->semantic_index &&
+                PSSemanticEq(e->SemanticName, attr->name)) {
+                mask |= (1u << e->InputSlot);
+                break;
+            }
+        }
+    }
+    *streams = (PSVertexStreams){layoutId, mask};
+    return mask;
+}
 
 static inline void PSPsoSetInputs(PSPsoKey *key, PSHandleId layout, unsigned mask,
                                   const uint32_t *strides) {
     key->layout = layout;
-    for (unsigned i = 0; i < 15; ++i)
-        key->strides[i] = mask & (1u << i) ? strides[i] : 0;
+    __builtin_memset(key->strides, 0, sizeof key->strides);
+    for (mask &= 0x7fffu; mask; mask &= mask - 1u) {
+        unsigned i = (unsigned)__builtin_ctz(mask);
+        key->strides[i] = strides[i];
+    }
+}
+
+static inline uint32_t PSLayoutIntern(PSLayoutCache *c, const PSD3D11InputLayoutDesc *d) {
+    if (!d || !d->Count) return 0;
+    size_t elemBytes = (size_t)(d->Count <= 16 ? d->Count : 16) * sizeof(PSD3D11InputElement);
+    for (unsigned i = 0; i < c->count; ++i) {
+        if (c->items[i].Count == d->Count &&
+            __builtin_memcmp(c->items[i].Elements, d->Elements, elemBytes) == 0)
+            return i + 1u;
+    }
+    if (c->count >= PS_CANON_LAYOUT_MAX) return 0;
+    PSD3D11InputLayoutDesc *dst = &c->items[c->count];
+    __builtin_memset(dst, 0, sizeof(*dst));
+    dst->Count = d->Count <= 16 ? d->Count : 16;
+    __builtin_memcpy(dst->Elements, d->Elements, elemBytes);
+    return ++c->count;
+}
+
+typedef struct {
+    PSD3D11BlendDesc items[PS_CANON_BLEND_MAX];
+    unsigned count;
+} PSBlendCache;
+
+static inline uint32_t PSBlendIntern(PSBlendCache *c, const PSD3D11BlendDesc *d) {
+    if (!d) return 0;
+    PSD3D11BlendDesc norm = {0};
+    norm.AlphaToCoverageEnable = d->AlphaToCoverageEnable ? 1u : 0u;
+    norm.IndependentBlendEnable = d->IndependentBlendEnable ? 1u : 0u;
+    unsigned n = norm.IndependentBlendEnable ? PS_D3D11_MAX_RTV : 1u;
+    for (unsigned i = 0; i < n; ++i) norm.RenderTarget[i] = d->RenderTarget[i];
+    for (unsigned i = 0; i < c->count; ++i) {
+        if (__builtin_memcmp(&c->items[i], &norm, sizeof(norm)) == 0)
+            return i + 1u;
+    }
+    if (c->count >= PS_CANON_BLEND_MAX) return 0;
+    c->items[c->count] = norm;
+    return ++c->count;
 }
 
 typedef struct {
@@ -39,6 +142,7 @@ typedef struct {
 static inline unsigned PSPsoBucket(const PSPsoKey *k) {
     uint32_t h = (k->vs * 16777619u ^ k->ps) * 16777619u ^ k->layout;
     h = (h * 16777619u ^ k->blend) * 16777619u ^ k->dsv_fmt;
+    h = (h * 16777619u) ^ k->stencil_fmt;
     for (unsigned i = 0; i < 15; ++i)
         if (k->strides[i]) h = (h * 16777619u) ^ (k->strides[i] + (i << 16));
     for (unsigned i = 0; i < PS_D3D11_MAX_RTV; ++i)
@@ -88,11 +192,6 @@ static inline void PSPsoRemove(PSPsoCache *c, unsigned i) {
     --c->count;
 }
 
-static inline int PSPsoUses(const PSPsoSlot *s, PSHandleId id) {
-    const PSPsoKey *k = &s->key;
-    return k->vs && (k->vs == id || k->ps == id || k->layout == id || k->blend == id);
-}
-
 // Called only after a miss and successful pipeline creation.
 static inline unsigned PSPsoInsert(PSPsoCache *c, const PSPsoKey *key) {
     if (c->count == PS_PSO_CACHE_MAX) {
@@ -115,7 +214,7 @@ static inline unsigned PSPsoInsert(PSPsoCache *c, const PSPsoKey *key) {
 // Exact sizes preserve buffer copy bounds. Only completed command buffers
 // may return storage. Bound both the number of objects and their byte sizes.
 enum { PS_BUF_POOL_MAX = 12288, PS_BUF_BUCKETS = 1024,
-       PS_BUF_POOL_BYTES = 64u << 20, PS_BUF_SINGLE_MAX = 2u << 20 };
+       PS_BUF_POOL_BYTES = 24u << 20, PS_BUF_SINGLE_MAX = 2u << 20 };
 typedef struct {
     unsigned heads[PS_BUF_BUCKETS], next[PS_BUF_POOL_MAX + 1], size[PS_BUF_POOL_MAX + 1];
     unsigned used, freeHead, bytes;
@@ -160,6 +259,8 @@ static inline unsigned PSBufferTake(PSBufferPool *p, unsigned size) {
 typedef struct {
     uint64_t cb[2][PS_D3D11_MAX_CB], textures[2][PS_D3D11_MAX_SRV];
     uint64_t samplers[2][PS_D3D11_MAX_SAMPLER], vb[15];
+    uintptr_t cbBuf[2][PS_D3D11_MAX_CB];
+    uint32_t cbOff[2][PS_D3D11_MAX_CB];
     uint32_t offsets[15];
     uintptr_t pso, depth;
     uint64_t rsStamp;
@@ -180,12 +281,34 @@ static inline int PSBindChanged(PSEncoderBindings *b, uint64_t *slot, uint64_t s
     return 1;
 }
 
+enum { PS_BIND_UNCHANGED, PS_BIND_OFFSET, PS_BIND_BUFFER };
+
+static inline int PSCbBindChanged(PSEncoderBindings *b, unsigned stage, unsigned i,
+                                  uint64_t stamp, uintptr_t bufPtr, uint32_t off) {
+    if (b->cb[stage][i] == stamp && b->cbBuf[stage][i] == bufPtr && b->cbOff[stage][i] == off) {
+        ++b->skipped;
+        return PS_BIND_UNCHANGED;
+    }
+    b->cb[stage][i] = stamp;
+    b->cbOff[stage][i] = off;
+    if (bufPtr && b->cbBuf[stage][i] == bufPtr) {
+        return PS_BIND_OFFSET;
+    }
+    b->cbBuf[stage][i] = bufPtr;
+    return PS_BIND_BUFFER;
+}
+
 static inline int PSVertexBindChanged(PSEncoderBindings *b, unsigned i, uint64_t stamp, uint32_t offset) {
+    if (b->vb[i] != stamp) {
+        b->vb[i] = stamp;
+        b->offsets[i] = offset;
+        return PS_BIND_BUFFER;
+    }
     if (b->offsets[i] != offset) {
         b->offsets[i] = offset;
-        b->vb[i] = stamp;
-        return 1;
+        return PS_BIND_OFFSET;
     }
-    return PSBindChanged(b, &b->vb[i], stamp);
+    ++b->skipped;
+    return PS_BIND_UNCHANGED;
 }
 #endif

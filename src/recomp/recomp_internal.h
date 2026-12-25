@@ -127,6 +127,10 @@ static inline void ps_cond_init(PSCond *cv) { InitializeConditionVariable(cv); }
 static inline void ps_cond_destroy(PSCond *cv) { (void)cv; }
 static inline void ps_cond_signal(PSCond *cv) { WakeConditionVariable(cv); }
 static inline void ps_cond_broadcast(PSCond *cv) { WakeAllConditionVariable(cv); }
+static inline int ps_cond_wait_ns(PSCond *cv, PSMutex *m, uint64_t ns) {
+    DWORD ms = (ns == UINT64_MAX) ? INFINITE : (DWORD)((ns + 999999ULL) / 1000000ULL);
+    return SleepConditionVariableCS(cv, m, ms) != 0;
+}
 static inline int ps_cond_wait_ms(PSCond *cv, PSMutex *m, uint32_t ms) {
     return SleepConditionVariableCS(cv, m, ms == 0xffffffffu ? INFINITE : ms) != 0;
 }
@@ -142,25 +146,28 @@ static inline void ps_cond_init(PSCond *cv) { pthread_cond_init(cv, NULL); }
 static inline void ps_cond_destroy(PSCond *cv) { pthread_cond_destroy(cv); }
 static inline void ps_cond_signal(PSCond *cv) { pthread_cond_signal(cv); }
 static inline void ps_cond_broadcast(PSCond *cv) { pthread_cond_broadcast(cv); }
-static inline int ps_cond_wait_ms(PSCond *cv, PSMutex *m, uint32_t ms) {
-    if (ms == 0xffffffffu) {
+static inline int ps_cond_wait_ns(PSCond *cv, PSMutex *m, uint64_t ns) {
+    if (ns == UINT64_MAX) {
         pthread_cond_wait(cv, m);
         return 1;
     }
 #ifdef __APPLE__
     struct timespec rel;
-    rel.tv_sec = (time_t)(ms / 1000u);
-    rel.tv_nsec = (long)((ms % 1000u) * 1000000u);
+    rel.tv_sec = (time_t)(ns / 1000000000ULL);
+    rel.tv_nsec = (long)(ns % 1000000000ULL);
     return pthread_cond_timedwait_relative_np(cv, m, &rel) == 0;
 #else
     struct timeval tv;
     gettimeofday(&tv, NULL);
-    uint64_t ns = (uint64_t)tv.tv_sec * 1000000000ULL + (uint64_t)tv.tv_usec * 1000ULL + (uint64_t)ms * 1000000ULL;
+    uint64_t abs_ns = (uint64_t)tv.tv_sec * 1000000000ULL + (uint64_t)tv.tv_usec * 1000ULL + ns;
     struct timespec ts;
-    ts.tv_sec = (time_t)(ns / 1000000000ULL);
-    ts.tv_nsec = (long)(ns % 1000000000ULL);
+    ts.tv_sec = (time_t)(abs_ns / 1000000000ULL);
+    ts.tv_nsec = (long)(abs_ns % 1000000000ULL);
     return pthread_cond_timedwait(cv, m, &ts) == 0;
 #endif
+}
+static inline int ps_cond_wait_ms(PSCond *cv, PSMutex *m, uint32_t ms) {
+    return ps_cond_wait_ns(cv, m, ms == 0xffffffffu ? UINT64_MAX : (uint64_t)ms * 1000000ULL);
 }
 #endif
 
@@ -172,11 +179,14 @@ static inline int  ps_fast_trylock(PSFastLock *l) { return os_unfair_lock_tryloc
 static inline void ps_fast_unlock(PSFastLock *l) { os_unfair_lock_unlock(l); }
 
 static inline void ps_apply_win32_priority(int prio) {
+    // Cap guest threads at USER_INITIATED (0x19) so XNU schedules on P-cores
+    // without forcing max-voltage CLPC UI-animation turbo boost, and keep
+    // BELOW_NORMAL (-1) workers at DEFAULT so asset decompression isn't exiled
+    // to E-cores while the main thread blocks on their events.
     unsigned int qos = 0x15u;
-    if (prio >= 2) qos = 0x21u;
-    else if (prio == 1) qos = 0x19u;
-    else if (prio == 0) qos = 0x15u;
-    else if (prio >= -2) qos = 0x11u;
+    if (prio >= 1) qos = 0x19u;
+    else if (prio >= -1) qos = 0x15u;
+    else if (prio == -2) qos = 0x11u;
     else qos = 0x09u;
     pthread_set_qos_class_self_np(qos, 0);
 }
@@ -287,6 +297,11 @@ void ps_focus_resumed(uint64_t start);
 uint64_t ps_alloc_handle_locked(int kind);
 GuestHandle *ps_get_handle_locked(uint64_t h);
 void ps_notify_handle_locked(uint64_t handle);
+enum { PS_WAKE_BATCH_MAX = 16 };
+unsigned ps_notify_handle_collect_locked(uint64_t handle, PSCond *out[PS_WAKE_BATCH_MAX]);
+static inline void ps_signal_collected(PSCond *const *list, unsigned n) {
+    for (unsigned i = 0; i < n; ++i) ps_cond_signal(list[i]);
+}
 
 #define FILETIME_EPOCH 116444736000000000ULL
 

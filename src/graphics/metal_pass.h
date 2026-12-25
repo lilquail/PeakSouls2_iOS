@@ -3,6 +3,12 @@
 #define PEAKSOULS_METAL_PASS_H
 #include "d3d11_runtime.h"
 
+// Both the layer's CGSize and acquired textures are measured in pixels.
+// Rotation, crop and the screen scale only affect the enclosing view.
+static inline int PSMetalDrawableMatches(uint32_t width, uint32_t height, double dw, double dh) {
+    return dw == width && dh == height;
+}
+
 typedef struct PSMetalTargets {
     PSHandleId rtv[PS_D3D11_MAX_RTV], dsv;
 } PSMetalTargets;
@@ -12,7 +18,8 @@ typedef struct PSMetalClear {
     float rgba[4];
 } PSMetalClear;
 
-#define PS_METAL_MAX_DSV_CLEARS 4u
+#define PS_METAL_MAX_RTV_CLEARS 16u
+#define PS_METAL_MAX_DSV_CLEARS 8u
 
 typedef struct PSMetalDepthClear {
     PSHandleId dsv;
@@ -22,11 +29,17 @@ typedef struct PSMetalDepthClear {
 } PSMetalDepthClear;
 
 typedef struct PSMetalClears {
-    PSMetalClear colors[PS_D3D11_MAX_RTV];
+    PSMetalClear colors[PS_METAL_MAX_RTV_CLEARS];
     unsigned count;
     PSMetalDepthClear depths[PS_METAL_MAX_DSV_CLEARS];
     unsigned depthCount;
 } PSMetalClears;
+
+// Only the prefixes covered by the counts are live. Each queued clear writes
+// its complete entry, so resetting a list never needs to touch the arrays.
+static inline void PSMetalResetClears(PSMetalClears *pending) {
+    pending->count = pending->depthCount = 0;
+}
 
 static inline int PSMetalHasPendingClears(const PSMetalClears *pending) {
     return pending->count != 0 || pending->depthCount != 0;
@@ -73,7 +86,7 @@ static inline int PSMetalQueueColor(PSMetalClears *pending, PSHandleId view, con
             return 1;
         }
     }
-    if (pending->count >= PS_D3D11_MAX_RTV) return 0;
+    if (pending->count >= PS_METAL_MAX_RTV_CLEARS) return 0;
     PSMetalClear *item = &pending->colors[pending->count++];
     item->view = view;
     for (unsigned c = 0; c < 4; c++) item->rgba[c] = rgba[c];
@@ -101,7 +114,7 @@ static inline int PSMetalQueueDepth(PSMetalClears *pending, PSHandleId view,
 
 static inline unsigned PSMetalExtractClears(PSMetalClears *pending, const PSMetalTargets *targets,
                                             PSMetalClears *out) {
-    *out = (PSMetalClears){0};
+    PSMetalResetClears(out);
     unsigned folded = 0;
     unsigned keepDepth = 0;
     for (unsigned i = 0; i < pending->depthCount; i++) {

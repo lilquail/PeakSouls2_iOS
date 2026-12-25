@@ -56,6 +56,7 @@ LIBS = {
         "___memcpy_chk ___memset_chk ___stderrp ___strcpy_chk ___tolower _abort _calloc _CC_SHA256_Final "
         "_CC_SHA256_Init _CC_SHA256_Update _closedir _dirfd _fclose _fflush _fileno _fopen _fread "
         "_CCCrypt _CC_SHA1 _pwrite _free _fseek _fseeko _fstat _fstatat _ftello _ftruncate _fwrite _ldexp _longjmp _lstat _malloc "
+        "_malloc_create_zone _malloc_destroy_zone _malloc_zone_malloc _malloc_zone_calloc _malloc_zone_realloc _malloc_zone_free "
         "_mkdir _mmap _mprotect _munmap _opendir _pthread_attr_destroy _pthread_attr_init "
         "_pthread_attr_setdetachstate _pthread_attr_setstacksize _pthread_cond_broadcast _pthread_cond_init "
         "_pthread_cond_destroy _pthread_cond_signal "
@@ -112,7 +113,6 @@ LIBS = {
         "_OBJC_CLASS_$_NSOperation _OBJC_METACLASS_$_NSOperation _OBJC_CLASS_$_NSProcessInfo "
         "_OBJC_CLASS_$_NSURLSessionConfiguration _OBJC_CLASS_$_NSURLSessionWebSocketMessage "
         "_OBJC_CLASS_$_NSArray _OBJC_CLASS_$_NSURL _OBJC_CLASS_$_NSFileCoordinator _OBJC_CLASS_$_NSUserDefaults "
-        "_OBJC_CLASS_$_NSRunLoop _NSRunLoopCommonModes "
         "_OBJC_CLASS_$_NSNumber _OBJC_CLASS_$_NSAttributedString _NSURLIsExcludedFromBackupKey _NSURLVolumeAvailableCapacityForImportantUsageKey",
     ),
     "UniformTypeIdentifiers": (None, "_OBJC_CLASS_$_UTType"),
@@ -129,15 +129,14 @@ LIBS = {
         None,
         "_OBJC_CLASS_$_AVAudioSession _AVAudioSessionCategoryPlayback",
     ),
-    "MetalKit": (None, "_OBJC_CLASS_$_MTKView"),
-    "QuartzCore": (None, "_CACurrentMediaTime _OBJC_CLASS_$_CADisplayLink"),
+    "QuartzCore": (None, "_CACurrentMediaTime _OBJC_CLASS_$_CAMetalLayer"),
     "Metal": (
         None,
         "_MTLCreateSystemDefaultDevice _OBJC_CLASS_$_MTLRenderPassDescriptor "
         "_OBJC_CLASS_$_MTLTextureDescriptor _OBJC_CLASS_$_MTLRenderPipelineDescriptor "
         "_OBJC_CLASS_$_MTLSamplerDescriptor _OBJC_CLASS_$_MTLStencilDescriptor "
         "_OBJC_CLASS_$_MTLVertexDescriptor _OBJC_CLASS_$_MTLDepthStencilDescriptor "
-        "_OBJC_CLASS_$_MTLBinaryArchiveDescriptor",
+        "_OBJC_CLASS_$_MTLBinaryArchiveDescriptor _OBJC_CLASS_$_MTLCompileOptions",
     ),
     "CoreGraphics": (
         None,
@@ -528,6 +527,8 @@ def main() -> int:
                 "-isystem", str(darwin_hdrs),
                 "-std=gnu11",
                 "-O2",
+                "-fno-math-errno",
+                "-flto=thin",
                 f"-I{GRAPHICS}",
                 f"-I{RECOMP}",
                 f"-I{fw_rt}",
@@ -545,6 +546,7 @@ def main() -> int:
                 "-isystem", str(darwin_hdrs),
                 "-std=gnu11",
                 "-O3",
+                "-fno-math-errno",
                 "-DNDEBUG",
                 f"-I{AUDIO}",
             ]
@@ -572,16 +574,16 @@ def main() -> int:
                 jobs.append((obj, [str(clang), "-target", TARGET, "-mcpu=apple-a12",
                              "-DRT_RELAX_FP", "-ffreestanding", "-std=gnu11", "-O2",
                              "-include", str(prefix), f"-I{archive_path.parent / 'headers'}",
-                             f"-I{fw_rt}", f"-I{config.GEN_DIR}", "-c", str(source), "-o", obj]))
+                             f"-I{fw_rt}", f"-I{config.GEN_DIR}", f"-I{RECOMP}", "-c", str(source), "-o", obj]))
                 link_extra.append(obj)
             for src in gfx_srcs:
                 obj = f"{src.stem}.o"
-                jobs.append((obj, [*base_flags, "-O2", "-c", str(src), "-o", obj]))
+                jobs.append((obj, [*base_flags, "-O2", "-fno-math-errno", "-flto=thin", "-c", str(src), "-o", obj]))
                 link_extra.append(obj)
             for msrc in (metal_src, audio_out_src):
                 assert msrc is not None
                 m_obj = f"{msrc.stem}.o"
-                jobs.append((m_obj, [*base_flags, "-O2", "-fobjc-arc", "-c", str(msrc), "-o", m_obj]))
+                jobs.append((m_obj, [*base_flags, "-O2", "-fno-math-errno", "-flto=thin", "-fobjc-arc", "-c", str(msrc), "-o", m_obj]))
                 link_extra.append(m_obj)
             # Keep local symbols for crash symbolication without bloating dyld's export trie.
             link_extra.extend(("-unexported_symbol", "_PSAOT_F_*", str(archive_path)))

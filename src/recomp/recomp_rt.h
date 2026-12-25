@@ -29,9 +29,12 @@ extern "C" {
 #define PS_LONGJMP(jb, v) siglongjmp((jb), (v))
 #endif
 
+#define PS_RET_CACHE_SIZE 1024u
+
 typedef struct PSRecompThreadState {
     uint8_t    teb[0x2000];
     uint8_t    peb[0x1000];
+    uint64_t   ret_ok_cache[PS_RET_CACHE_SIZE];
     uint32_t   tid;
     uint32_t   last_error, wsa_error;
     char       ipv4[16];
@@ -47,6 +50,7 @@ typedef struct PSRecompThreadState {
     void      *wait_cond;
     int32_t    desired_prio;
     int32_t    applied_prio;
+    uint16_t   yield_streak;
     uint8_t    qos_promoted;
 } PSRecompThreadState;
 

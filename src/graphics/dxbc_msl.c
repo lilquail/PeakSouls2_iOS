@@ -853,18 +853,21 @@ int PSDxbcToMsl(
     sb_puts(&sb, "#include <metal_stdlib>\nusing namespace metal;\n\n");
     if (uses_bfi) {
         sb_puts(&sb,
+            "#ifndef PS_BFI_DEFINED\n"
+            "#define PS_BFI_DEFINED\n"
             "static inline uint ps_bfi(uint width, uint offset, uint ins, uint base) {\n"
             "    uint w = width & 31u;\n"
             "    uint o = offset & 31u;\n"
             "    if (w == 0u) return base;\n"
             "    uint mask = ((1u << w) - 1u) << o;\n"
             "    return ((ins << o) & mask) | (base & ~mask);\n"
-            "}\n\n");
+            "}\n"
+            "#endif\n\n");
     }
 
     if (stage == PS_DXBC_VERTEX) {
         if (info.vs_input_count > 0) {
-            sb_puts(&sb, "struct VSIn {\n");
+            sb_appendf(&sb, "struct %s_In {\n", fn_name);
             for (uint32_t i = 0; i < info.vs_input_count; ++i) {
                 const PSDxbcInputAttr *a = &info.vs_inputs[i];
                 const char *t = (a->comp_type == PS_DXBC_COMP_UINT32) ? "uint4" :
@@ -873,7 +876,7 @@ int PSDxbcToMsl(
             }
             sb_puts(&sb, "};\n\n");
         }
-        sb_puts(&sb, "struct VSOut {\n");
+        sb_appendf(&sb, "struct %s_Out {\n", fn_name);
         for (uint32_t r = 0; r < 32; ++r) {
             if (!(out_reg_mask & (1u << r))) continue;
             if ((int)r == pos_out_reg) {
@@ -888,7 +891,7 @@ int PSDxbcToMsl(
     } else {
         int has_stage_in = (in_reg_mask != 0) || (pos_in_reg >= 0);
         if (has_stage_in) {
-            sb_puts(&sb, "struct PSIn {\n");
+            sb_appendf(&sb, "struct %s_In {\n", fn_name);
             if (pos_in_reg >= 0) {
                 sb_appendf(&sb, "    float4 v%d [[position]];\n", pos_in_reg);
             }
@@ -908,7 +911,7 @@ int PSDxbcToMsl(
             }
             sb_puts(&sb, "};\n\n");
         }
-        sb_puts(&sb, "struct PSOut {\n");
+        sb_appendf(&sb, "struct %s_Out {\n", fn_name);
         for (uint32_t r = 0; r < 8; ++r) {
             if (info.rtv_mask & (1u << r)) {
                 sb_appendf(&sb, "    float4 o%u [[color(%u)]];\n", r, r);
@@ -920,14 +923,14 @@ int PSDxbcToMsl(
         sb_puts(&sb, "};\n\n");
     }
 
-    sb_appendf(&sb, "%s %s %s(",
+    sb_appendf(&sb, "%s %s_Out %s(",
                stage == PS_DXBC_VERTEX ? "vertex" : "fragment",
-               stage == PS_DXBC_VERTEX ? "VSOut" : "PSOut",
+               fn_name,
                fn_name);
     int arg_n = 0;
     if (stage == PS_DXBC_VERTEX) {
         if (info.vs_input_count > 0) {
-            sb_puts(&sb, "\n    VSIn stage [[stage_in]]");
+            sb_appendf(&sb, "\n    %s_In stage [[stage_in]]", fn_name);
             arg_n++;
         }
         if (info.uses_vertex_id) {
@@ -936,7 +939,7 @@ int PSDxbcToMsl(
         }
     } else {
         if (in_reg_mask != 0 || pos_in_reg >= 0) {
-            sb_puts(&sb, "\n    PSIn stage [[stage_in]]");
+            sb_appendf(&sb, "\n    %s_In stage [[stage_in]]", fn_name);
             arg_n++;
         }
         if (info.uses_front_face) {
@@ -1047,7 +1050,7 @@ int PSDxbcToMsl(
         switch (op) {
             case OP_RET: {
                 if (stage == PS_DXBC_VERTEX) {
-                    fmt_indent(&sb, indent); sb_puts(&sb, "VSOut _res;\n");
+                    fmt_indent(&sb, indent); sb_appendf(&sb, "%s_Out _res;\n", fn_name);
                     for (uint32_t r = 0; r < 32; ++r) {
                         if (!(out_reg_mask & (1u << r))) continue;
                         fmt_indent(&sb, indent);
@@ -1060,7 +1063,7 @@ int PSDxbcToMsl(
                     }
                     fmt_indent(&sb, indent); sb_puts(&sb, "return _res;\n");
                 } else {
-                    fmt_indent(&sb, indent); sb_puts(&sb, "PSOut _res;\n");
+                    fmt_indent(&sb, indent); sb_appendf(&sb, "%s_Out _res;\n", fn_name);
                     for (uint32_t r = 0; r < 8; ++r) {
                         if (info.rtv_mask & (1u << r)) {
                             fmt_indent(&sb, indent);
