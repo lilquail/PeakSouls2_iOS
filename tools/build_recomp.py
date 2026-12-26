@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools import config, recomp_camera, recomp_stage, recomp_ui
+from tools import config, recomp_camera, recomp_input, recomp_stage, recomp_ui
 
 
 def ensure_ios_headers(hdr_dir: Path) -> None:
@@ -134,7 +134,8 @@ def main() -> int:
 
     if args.target == "windows":
         staged_specs = recomp_stage.stage_all(
-            config.GEN_DIR, out_root, (("ui", recomp_ui.stage), ("cam", recomp_camera.stage))
+            config.GEN_DIR, out_root,
+            (("ui", recomp_ui.stage), ("cam", recomp_camera.stage), ("input", recomp_input.stage)),
         )
         staged: dict[Path, Path] = {}
         staged_prefix: dict[Path, str] = {}

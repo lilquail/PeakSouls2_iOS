@@ -155,12 +155,12 @@
     UIScrollView *_scroll;
     PSDS2SectionHeader *_secDisplay, *_secControls, *_secAccount;
     PSDS2Panel *_cardDisplay, *_cardControls;
-    UILabel *_lblOrient, *_lblAspect, *_lblAutoHide, *_lblHaptics;
-    PSDS2SegmentedControl *_segOrient, *_segAspect;
+    UILabel *_lblOrient, *_lblAspect, *_lblAutoHide, *_lblHaptics, *_lblDeadzone;
+    PSDS2SegmentedControl *_segOrient, *_segAspect, *_segDeadzone;
     PSRenderScaleControl *_scale;
     UILabel *_lblScale, *_resolution, *_lblTemporal, *_scaleHint;
     PSDS2Switch *_swTemporal, *_swAutoHide, *_swHaptics;
-    PSDS2Rule *_sepDisplay, *_sepControls, *_sepScale, *_sepTemporal;
+    PSDS2Rule *_sepDisplay, *_sepControls, *_sepDeadzone, *_sepScale, *_sepTemporal;
     PSDS2Button *_btnSteam, *_btnReport, *_btnGameDir, *_btnSteamDir, *_btnDownload, *_btnDiscard;
 }
 
@@ -259,6 +259,14 @@
     [_swHaptics addTarget:self action:@selector(hapticsChanged:) forControlEvents:UIControlEventValueChanged];
     [_cardControls addSubview:_swHaptics];
 
+    _sepDeadzone = [self separatorInCard:_cardControls];
+
+    _lblDeadzone = [self rowLabel:@"Stick Deadzone (Radial)" inCard:_cardControls];
+    _segDeadzone = [[PSDS2SegmentedControl alloc] initWithItems:@[@"12%", @"20%", @"36%", @"Stock"]];
+    _segDeadzone.selectedSegmentIndex = PSPrefStickDeadzone();
+    [_segDeadzone addTarget:self action:@selector(deadzoneChanged:) forControlEvents:UIControlEventValueChanged];
+    [_cardControls addSubview:_segDeadzone];
+
     // Steam & Files section
     _secAccount = [PSDS2SectionHeader headerWithTitle:@"STEAM & FILES"];
     [_scroll addSubview:_secAccount];
@@ -345,13 +353,17 @@
     // Controls
     _secControls.frame = PSBox(x, y, w, 24.0);
     y += 28.0;
-    _cardControls.frame = PSBox(x, y, w, rowH * 2.0 + 4.0);
+    double controlsH = rowH * 2.0 + 82.0;
+    _cardControls.frame = PSBox(x, y, w, controlsH);
     _lblAutoHide.frame = PSBox(14.0, 2.0, w - swW - 28.0, rowH);
     _swAutoHide.frame = PSBox(w - swW - 14.0, 2.0 + (rowH - swH) * 0.5, swW, swH);
     _sepControls.frame = PSBox(14.0, rowH + 2.0, w - 28.0, 2.0);
     _lblHaptics.frame = PSBox(14.0, rowH + 2.0, w - swW - 28.0, rowH);
     _swHaptics.frame = PSBox(w - swW - 14.0, rowH + 2.0 + (rowH - swH) * 0.5, swW, swH);
-    y += rowH * 2.0 + 26.0;
+    _sepDeadzone.frame = PSBox(14.0, rowH * 2.0 + 2.0, w - 28.0, 2.0);
+    _lblDeadzone.frame = PSBox(14.0, rowH * 2.0 + 8.0, w - 28.0, 24.0);
+    _segDeadzone.frame = PSBox(14.0, rowH * 2.0 + 37.0, w - 28.0, 34.0);
+    y += controlsH + 22.0;
 
     // Steam & Files
     _secAccount.frame = PSBox(x, y, w, 24.0);
@@ -407,6 +419,12 @@
 - (void)hapticsChanged:(PSDS2Switch *)sw {
     PSPrefSetBool(@"PSPrefHaptics", sw.on);
     if (sw.on) PSHapticImpact(PSImpactLight);
+    [self notifyChanged];
+}
+
+- (void)deadzoneChanged:(PSDS2SegmentedControl *)seg {
+    PSSaveStickDeadzone((unsigned)seg.selectedSegmentIndex);
+    PSHapticImpact(PSImpactLight);
     [self notifyChanged];
 }
 

@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools import build_movie, config, depot_codec, recomp_camera, recomp_stage, recomp_ui, winmodule
+from tools import build_movie, config, depot_codec, recomp_camera, recomp_input, recomp_stage, recomp_ui, winmodule
 
 CACHE_SCHEMA = "v2"
 DEVICE_TEST = 130
@@ -174,6 +174,7 @@ _REQUIRED_IOS_SYMS = (
 _REQUIRED_AOT_SYMS = (
     "_PSAOTRun",
     "_PSRecompUIPlacement",
+    "_PSRecompFilterRawAxes", "_PSRecompFilterMappedAxes",
     "_movie_start", "_movie_finished", "_movie_skip", "_movie_release", "_movie_abort",
     "_PSMovieDecode", "_PSMoviePresent", "_PSMovieMix",
     "_PSAOT_call_ind_slow",
@@ -412,7 +413,9 @@ def _prepare_aot_context(out: Path, archive_path: Path) -> AOTContext:
         raise RuntimeError("New Game controller call sites changed. Check movie_calls.h.")
 
     staged_specs = recomp_stage.stage_all(
-        config.GEN_DIR, out, (("ui", recomp_ui.stage), ("cam", recomp_camera.stage)), exclude=(controller,)
+        config.GEN_DIR, out,
+        (("ui", recomp_ui.stage), ("cam", recomp_camera.stage), ("input", recomp_input.stage)),
+        exclude=(controller,),
     )
     movie_srcs = (config.SRC_IOS / "Prologue.c", config.SRC_IOS / "PrologueDecode.c")
     return AOTContext(archive_path, prefix, darwin_hdrs, controller, movie_srcs, staged_specs)
@@ -453,6 +456,7 @@ def _compute_revision(out: Path, aot_ctx: AOTContext | None, notices: dict[str, 
             Path(recomp_stage.__file__),
             Path(recomp_ui.__file__),
             Path(recomp_camera.__file__),
+            Path(recomp_input.__file__),
             *[src for units in aot_ctx.staged_specs.values() for src in units.values()],
             aot_ctx.controller, *aot_ctx.movie_srcs, *build_movie.LIBRARIES, Path(build_movie.__file__),
             *config.RECOMP_IOS_SRCS, *sorted(config.SRC_RECOMP.glob("*.h")),

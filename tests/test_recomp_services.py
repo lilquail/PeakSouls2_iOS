@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 from tests import _build
-from tools import config
+from tools import config, recomp_camera, recomp_input, recomp_ui
 
 TESTS_DIR = config.ROOT / "tests"
 RECOMP_SERVICE_TESTS = tuple(
@@ -85,3 +85,23 @@ class RecompServices(unittest.TestCase):
                 extra=("-Wl,/opt:ref",),
             )
             subprocess.run([exe], cwd=folder, check=True, timeout=15)
+
+    def test_recomp_input_staging_and_drift_guard(self):
+        with self.assertRaises(ValueError):
+            recomp_input.specialize("void F_140f18b20(CPU *c) { }", "140f18b20")
+        if not (config.GEN_DIR / "funcs.h").is_file():
+            self.skipTest("Generated Scholar tree not present")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            ui = recomp_ui.stage(config.GEN_DIR, root / "ui")
+            cam = recomp_camera.stage(config.GEN_DIR, root / "cam")
+            inp = recomp_input.stage(config.GEN_DIR, root / "input")
+            self.assertEqual(len(inp), 1)
+            self.assertFalse(set(inp) & set(ui))
+            self.assertFalse(set(inp) & set(cam))
+            text = next(iter(inp.values())).read_text(encoding="utf-8")
+            self.assertIn('#include "scholar_input.h"', text)
+            self.assertIn("PSRecompFilterRawAxes(0,", text)
+            self.assertIn("PSRecompFilterRawAxes(1,", text)
+            self.assertIn("PSRecompFilterMappedAxes(0,", text)
+            self.assertIn("PSRecompFilterMappedAxes(1,", text)

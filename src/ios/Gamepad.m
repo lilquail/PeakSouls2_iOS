@@ -1,4 +1,6 @@
 #import "Gamepad.h"
+#import "GamepadLayout.h"
+#import "DS2UIPrivate.h"
 #import "UITheme.h"
 #include <stdint.h>
 #ifdef PS_AOT
@@ -65,6 +67,18 @@ enum {
     PS_PAD_Y      = 0x8000,
 };
 
+typedef enum {
+    PSPadShapeCircle = 0,
+    PSPadShapeShoulderL,
+    PSPadShapeShoulderR,
+    PSPadShapeDpadUp,
+    PSPadShapeDpadDown,
+    PSPadShapeDpadLeft,
+    PSPadShapeDpadRight,
+    PSPadShapePillBack,
+    PSPadShapePillStart,
+} PSPadShape;
+
 enum {
     PS_BTN_UP = 0, PS_BTN_DOWN, PS_BTN_LEFT, PS_BTN_RIGHT,
     PS_BTN_A, PS_BTN_B, PS_BTN_X, PS_BTN_Y,
@@ -76,30 +90,106 @@ enum {
 
 static const struct {
     const char *label;
-    const char *symbol;
+    PSPadShape shape;
     uint16_t mask;
     uint8_t trigger; // 1 = LT, 2 = RT
 } kPadButtons[PS_BTN_COUNT] = {
-    { 0,       "chevron.up",    PS_PAD_UP,    0 },
-    { 0,       "chevron.down",  PS_PAD_DOWN,  0 },
-    { 0,       "chevron.left",  PS_PAD_LEFT,  0 },
-    { 0,       "chevron.right", PS_PAD_RIGHT, 0 },
-    { "A",     0,               PS_PAD_A,     0 },
-    { "B",     0,               PS_PAD_B,     0 },
-    { "X",     0,               PS_PAD_X,     0 },
-    { "Y",     0,               PS_PAD_Y,     0 },
-    { "LB",    0,               PS_PAD_LB,    0 },
-    { "RB",    0,               PS_PAD_RB,    0 },
-    { "LT",    0,               0,            1 },
-    { "RT",    0,               0,            2 },
-    { "BACK",  0,               PS_PAD_BACK,  0 },
-    { "START", 0,               PS_PAD_START, 0 },
-    { "L3",    0,               PS_PAD_L3,    0 },
-    { "R3",    0,               PS_PAD_R3,    0 },
+    { 0,     PSPadShapeDpadUp,    PS_PAD_UP,    0 },
+    { 0,     PSPadShapeDpadDown,  PS_PAD_DOWN,  0 },
+    { 0,     PSPadShapeDpadLeft,  PS_PAD_LEFT,  0 },
+    { 0,     PSPadShapeDpadRight, PS_PAD_RIGHT, 0 },
+    { "A",   PSPadShapeCircle,    PS_PAD_A,     0 },
+    { "B",   PSPadShapeCircle,    PS_PAD_B,     0 },
+    { "X",   PSPadShapeCircle,    PS_PAD_X,     0 },
+    { "Y",   PSPadShapeCircle,    PS_PAD_Y,     0 },
+    { "LB",  PSPadShapeShoulderL, PS_PAD_LB,    0 },
+    { "RB",  PSPadShapeShoulderR, PS_PAD_RB,    0 },
+    { "LT",  PSPadShapeShoulderL, 0,            1 },
+    { "RT",  PSPadShapeShoulderR, 0,            2 },
+    { 0,     PSPadShapePillBack,  PS_PAD_BACK,  0 },
+    { 0,     PSPadShapePillStart, PS_PAD_START, 0 },
+    { "L3",  PSPadShapeCircle,    PS_PAD_L3,    0 },
+    { "R3",  PSPadShapeCircle,    PS_PAD_R3,    0 },
 };
 
 static CGRect psExpandRect(CGRect r, double pad) {
     return pad ? PSBox(r.origin.x - pad, r.origin.y - pad, r.size.width + 2.0 * pad, r.size.height + 2.0 * pad) : r;
+}
+
+static void padFillRGB(CGContextRef c, unsigned rgb, double alpha) {
+    CGContextSetRGBFillColor(c, ((rgb >> 16) & 255) / 255.0,
+                             ((rgb >> 8) & 255) / 255.0, (rgb & 255) / 255.0, alpha);
+}
+
+static void padStrokeRGB(CGContextRef c, unsigned rgb, double alpha) {
+    CGContextSetRGBStrokeColor(c, ((rgb >> 16) & 255) / 255.0,
+                               ((rgb >> 8) & 255) / 255.0, (rgb & 255) / 255.0, alpha);
+}
+
+static void padRoundedRectPath(CGContextRef c, double x, double y, double w, double h, double r) {
+    if (r > w * 0.5) r = w * 0.5;
+    if (r > h * 0.5) r = h * 0.5;
+    const double pi = 3.14159265358979;
+    CGContextMoveToPoint(c, x + r, y);
+    CGContextAddArc(c, x + w - r, y + r, r, -pi * 0.5, 0.0, 0);
+    CGContextAddArc(c, x + w - r, y + h - r, r, 0.0, pi * 0.5, 0);
+    CGContextAddArc(c, x + r, y + h - r, r, pi * 0.5, pi, 0);
+    CGContextAddArc(c, x + r, y + r, r, pi, pi * 1.5, 0);
+    CGContextClosePath(c);
+}
+
+static void padShoulderPath(CGContextRef c, double w, double h, BOOL rightSide) {
+    double m = 1.25;
+    double slant = h * 0.24;
+    if (!rightSide) {
+        CGContextMoveToPoint(c, m + 4.0, m);
+        CGContextAddLineToPoint(c, w - m - 3.0, m);
+        CGContextAddLineToPoint(c, w - m, m + 4.0);
+        CGContextAddLineToPoint(c, w - m - slant, h - m);
+        CGContextAddLineToPoint(c, m + 4.0, h - m);
+        CGContextAddLineToPoint(c, m, h - m - 4.0);
+        CGContextAddLineToPoint(c, m, m + 4.0);
+    } else {
+        CGContextMoveToPoint(c, m + 3.0, m);
+        CGContextAddLineToPoint(c, w - m - 4.0, m);
+        CGContextAddLineToPoint(c, w - m, m + 4.0);
+        CGContextAddLineToPoint(c, w - m, h - m - 4.0);
+        CGContextAddLineToPoint(c, w - m - 4.0, h - m);
+        CGContextAddLineToPoint(c, m + slant, h - m);
+        CGContextAddLineToPoint(c, m, m + 4.0);
+    }
+    CGContextClosePath(c);
+}
+
+static void padDpadArmPath(CGContextRef c, double w, double h, PSPadShape dir) {
+    double m = 1.5;
+    double tip = (w < h ? w : h) * 0.26;
+    if (dir == PSPadShapeDpadUp) {
+        CGContextMoveToPoint(c, m + 3.0, m);
+        CGContextAddLineToPoint(c, w - m - 3.0, m);
+        CGContextAddLineToPoint(c, w - m, h - tip);
+        CGContextAddLineToPoint(c, w * 0.5, h - m);
+        CGContextAddLineToPoint(c, m, h - tip);
+    } else if (dir == PSPadShapeDpadDown) {
+        CGContextMoveToPoint(c, w * 0.5, m);
+        CGContextAddLineToPoint(c, w - m, tip);
+        CGContextAddLineToPoint(c, w - m - 3.0, h - m);
+        CGContextAddLineToPoint(c, m + 3.0, h - m);
+        CGContextAddLineToPoint(c, m, tip);
+    } else if (dir == PSPadShapeDpadLeft) {
+        CGContextMoveToPoint(c, m, m + 3.0);
+        CGContextAddLineToPoint(c, w - tip, m);
+        CGContextAddLineToPoint(c, w - m, h * 0.5);
+        CGContextAddLineToPoint(c, w - tip, h - m);
+        CGContextAddLineToPoint(c, m, h - m - 3.0);
+    } else {
+        CGContextMoveToPoint(c, m, h * 0.5);
+        CGContextAddLineToPoint(c, tip, m);
+        CGContextAddLineToPoint(c, w - m, m + 3.0);
+        CGContextAddLineToPoint(c, w - m, h - m - 3.0);
+        CGContextAddLineToPoint(c, tip, h - m);
+    }
+    CGContextClosePath(c);
 }
 
 #ifdef PS_AOT
@@ -130,21 +220,200 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
 }
 #endif
 
+// Lightweight translucent overlay button drawn once on resize or highlight change
+// (zero per-frame blur or UIButton overhead over the live Metal viewport).
+@interface PSPadButtonView : UIView {
+    PSPadShape _shape;
+    UILabel *_label;
+    BOOL _highlighted;
+}
+- (instancetype)initWithLabel:(const char *)text shape:(PSPadShape)shape;
+@property(nonatomic) BOOL highlighted;
+@end
+
+@implementation PSPadButtonView
+
+- (instancetype)initWithLabel:(const char *)text shape:(PSPadShape)shape {
+    self = [super initWithFrame:PSBox(0, 0, 44, 44)];
+    if (!self) return nil;
+    _shape = shape;
+    self.opaque = 0;
+    self.backgroundColor = [UIColor clearColor];
+    self.userInteractionEnabled = 0;
+    self.contentMode = 3;
+    if (text) {
+        _label = [UILabel new];
+        _label.text = [NSString stringWithUTF8String:text];
+        _label.font = [UIFont systemFontOfSize:(shape == PSPadShapeCircle ? 14.5 : 13.5) weight:0.56];
+        _label.textColor = PSInkAlpha(PS_COLOR_BRIGHT, 0.88);
+        _label.textAlignment = NSTextAlignmentCenter;
+        _label.adjustsFontSizeToFitWidth = 1;
+        _label.minimumScaleFactor = 0.72;
+        _label.userInteractionEnabled = 0;
+        PSApplyTextShadow(_label, 0.75);
+        [self addSubview:_label];
+    }
+    return self;
+}
+
+- (BOOL)highlighted { return _highlighted; }
+- (void)setHighlighted:(BOOL)h {
+    if (_highlighted == h) return;
+    _highlighted = h;
+    if (_label) _label.textColor = h ? PSInk(PS_COLOR_GOLD_HI) : PSInkAlpha(PS_COLOR_BRIGHT, 0.88);
+    [self setNeedsDisplay];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    if (_label) _label.frame = self.bounds;
+}
+
+- (void)drawRect:(CGRect)area {
+    (void)area;
+    CGContextRef c = UIGraphicsGetCurrentContext();
+    double w = self.bounds.size.width, h = self.bounds.size.height;
+    if (!c || w < 6.0 || h < 6.0) return;
+
+    CGContextSaveGState(c);
+    CGContextSetShouldAntialias(c, 1);
+    CGContextSetLineCap(c, 1);
+    CGContextSetLineJoin(c, 1);
+
+    unsigned fillCol = _highlighted ? PS_COLOR_CRIMSON : 0x0d0d0c;
+    double fillAlpha = _highlighted ? 0.56 : 0.36;
+    unsigned rimCol  = _highlighted ? PS_COLOR_GOLD_HI : 0xdcd6c8;
+    double rimAlpha  = _highlighted ? 0.88 : 0.30;
+
+    if (_shape == PSPadShapeCircle) {
+        double r = (w < h ? w : h) * 0.5 - 1.25;
+        double cx = w * 0.5, cy = h * 0.5;
+        padFillRGB(c, fillCol, fillAlpha);
+        CGContextAddArc(c, cx, cy, r, 0, 6.2831853, 0);
+        CGContextFillPath(c);
+        padStrokeRGB(c, rimCol, rimAlpha);
+        CGContextSetLineWidth(c, _highlighted ? 1.5 : 1.05);
+        CGContextAddArc(c, cx, cy, r, 0, 6.2831853, 0);
+        CGContextStrokePath(c);
+    } else if (_shape == PSPadShapeShoulderL || _shape == PSPadShapeShoulderR) {
+        BOOL rightSide = _shape == PSPadShapeShoulderR;
+        padFillRGB(c, fillCol, fillAlpha);
+        padShoulderPath(c, w, h, rightSide);
+        CGContextFillPath(c);
+        padStrokeRGB(c, rimCol, rimAlpha);
+        CGContextSetLineWidth(c, _highlighted ? 1.5 : 1.05);
+        padShoulderPath(c, w, h, rightSide);
+        CGContextStrokePath(c);
+    } else if (_shape == PSPadShapePillBack || _shape == PSPadShapePillStart) {
+        double rad = h * 0.42;
+        padFillRGB(c, fillCol, _highlighted ? 0.58 : 0.40);
+        padRoundedRectPath(c, 1.25, 1.25, w - 2.5, h - 2.5, rad);
+        CGContextFillPath(c);
+        padStrokeRGB(c, rimCol, _highlighted ? 0.88 : 0.34);
+        CGContextSetLineWidth(c, _highlighted ? 1.4 : 1.0);
+        padRoundedRectPath(c, 1.25, 1.25, w - 2.5, h - 2.5, rad);
+        CGContextStrokePath(c);
+
+        double cx = w * 0.5, cy = h * 0.5;
+        padStrokeRGB(c, _highlighted ? PS_COLOR_GOLD_HI : PS_COLOR_BRIGHT, _highlighted ? 0.96 : 0.82);
+        CGContextSetLineWidth(c, 1.45);
+        if (_shape == PSPadShapePillBack) {
+            CGContextStrokeRect(c, PSBox(cx - 6.5, cy - 5.5, 8.5, 7.0));
+            CGContextStrokeRect(c, PSBox(cx - 2.0, cy - 1.5, 8.5, 7.0));
+        } else {
+            for (int i = -1; i <= 1; ++i) {
+                double ly = cy + i * 4.2;
+                CGContextMoveToPoint(c, cx - 7.5, ly);
+                CGContextAddLineToPoint(c, cx + 7.5, ly);
+                CGContextStrokePath(c);
+            }
+        }
+    } else {
+        padFillRGB(c, fillCol, _highlighted ? 0.54 : 0.24);
+        padDpadArmPath(c, w, h, _shape);
+        CGContextFillPath(c);
+        padStrokeRGB(c, rimCol, _highlighted ? 0.86 : 0.26);
+        CGContextSetLineWidth(c, _highlighted ? 1.4 : 0.95);
+        padDpadArmPath(c, w, h, _shape);
+        CGContextStrokePath(c);
+
+        double cx = w * 0.5, cy = h * 0.5, a = (w < h ? w : h) * 0.16;
+        padStrokeRGB(c, _highlighted ? PS_COLOR_GOLD_HI : PS_COLOR_BRIGHT, _highlighted ? 0.95 : 0.45);
+        CGContextSetLineWidth(c, 1.35);
+        if (_shape == PSPadShapeDpadUp) {
+            CGContextMoveToPoint(c, cx - a, cy + a * 0.35);
+            CGContextAddLineToPoint(c, cx, cy - a * 0.65);
+            CGContextAddLineToPoint(c, cx + a, cy + a * 0.35);
+        } else if (_shape == PSPadShapeDpadDown) {
+            CGContextMoveToPoint(c, cx - a, cy - a * 0.35);
+            CGContextAddLineToPoint(c, cx, cy + a * 0.65);
+            CGContextAddLineToPoint(c, cx + a, cy - a * 0.35);
+        } else if (_shape == PSPadShapeDpadLeft) {
+            CGContextMoveToPoint(c, cx + a * 0.35, cy - a);
+            CGContextAddLineToPoint(c, cx - a * 0.65, cy);
+            CGContextAddLineToPoint(c, cx + a * 0.35, cy + a);
+        } else {
+            CGContextMoveToPoint(c, cx - a * 0.35, cy - a);
+            CGContextAddLineToPoint(c, cx + a * 0.65, cy);
+            CGContextAddLineToPoint(c, cx - a * 0.35, cy + a);
+        }
+        CGContextStrokePath(c);
+    }
+    CGContextRestoreGState(c);
+}
+@end
+
 @protocol PSThumbstickDelegate
 - (void)stickDidChange;
 @end
 
+@interface PSStickWellView : UIView @end
+@implementation PSStickWellView
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.opaque = 0;
+        self.backgroundColor = [UIColor clearColor];
+        self.userInteractionEnabled = 0;
+        self.contentMode = 3;
+    }
+    return self;
+}
+- (void)drawRect:(CGRect)area {
+    (void)area;
+    CGContextRef c = UIGraphicsGetCurrentContext();
+    double w = self.bounds.size.width, h = self.bounds.size.height;
+    if (!c || w < 12.0 || h < 12.0) return;
+    double r = (w < h ? w : h) * 0.5 - 1.25;
+    double cx = w * 0.5, cy = h * 0.5;
+    CGContextSaveGState(c);
+    CGContextSetShouldAntialias(c, 1);
+    const CGFloat cols[] = {
+        0.08, 0.08, 0.07, 0.16,
+        0.14, 0.14, 0.13, 0.28,
+        0.86, 0.84, 0.78, 0.22,
+    };
+    const CGFloat stops[] = {0.0, 0.76, 1.0};
+    PSDS2RadialGradient(c, (CGPoint){cx, cy}, r, cols, stops, 3);
+
+    padStrokeRGB(c, 0xdedad0, 0.30);
+    CGContextSetLineWidth(c, 1.05);
+    CGContextAddArc(c, cx, cy, r, 0, 6.2831853, 0);
+    CGContextStrokePath(c);
+    CGContextRestoreGState(c);
+}
+@end
+
 // Virtual circular flat translucent thumbstick tracking a single UITouch independently.
 @interface PSThumbstickView : UIView {
-    UIView *_well;
+    PSStickWellView *_well;
     UIView *_knob;
-    UILabel *_tag;
     UITouch *_activeTouch;
     __weak id<PSThumbstickDelegate> _owner;
     float _axisX;
     float _axisY;
 }
-- (instancetype)initWithTag:(const char *)label owner:(id<PSThumbstickDelegate>)owner;
+- (instancetype)initWithOwner:(id<PSThumbstickDelegate>)owner;
 - (float)axisX;
 - (float)axisY;
 - (void)resetStick;
@@ -153,28 +422,18 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
 
 @implementation PSThumbstickView
 
-- (instancetype)initWithTag:(const char *)label owner:(id<PSThumbstickDelegate>)owner {
+- (instancetype)initWithOwner:(id<PSThumbstickDelegate>)owner {
     self = [super initWithFrame:(CGRect){{0, 0}, {100, 100}}];
     if (!self) return nil;
     _owner = owner;
     self.multipleTouchEnabled = 0;
     self.backgroundColor = [UIColor clearColor];
 
-    _well = [UIView new];
-    _well.backgroundColor = PSInkAlpha(0x141920, 0.42);
-    _well.userInteractionEnabled = 0;
+    _well = [PSStickWellView new];
     [self addSubview:_well];
 
-    _tag = [UILabel new];
-    _tag.text = [NSString stringWithUTF8String:label];
-    _tag.textColor = PSInkAlpha(PS_COLOR_BRIGHT, 0.55);
-    _tag.font = [UIFont systemFontOfSize:13 weight:0.6];
-    _tag.textAlignment = NSTextAlignmentCenter;
-    _tag.userInteractionEnabled = 0;
-    [_well addSubview:_tag];
-
     _knob = [UIView new];
-    _knob.backgroundColor = PSInkAlpha(PS_COLOR_BRIGHT, 0.30);
+    _knob.backgroundColor = PSInkAlpha(PS_COLOR_BRIGHT, 0.34);
     _knob.userInteractionEnabled = 0;
     [self addSubview:_knob];
     return self;
@@ -186,7 +445,7 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
 - (void)positionKnob {
     CGRect b = self.bounds;
     double size = b.size.width < b.size.height ? b.size.width : b.size.height;
-    double knobSize = size * 0.44;
+    double knobSize = size * 0.42;
     double maxR = (size - knobSize) * 0.5;
     if (maxR < 1.0) maxR = 1.0;
     double cx = b.size.width * 0.5 + (double)_axisX * maxR;
@@ -198,10 +457,7 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
 
 - (void)layoutStick:(CGRect)rect {
     self.frame = rect;
-    double size = rect.size.width < rect.size.height ? rect.size.width : rect.size.height;
     _well.frame = (CGRect){{0, 0}, rect.size};
-    PSSetCapsuleCorners(_well, size * 0.5);
-    _tag.frame = (CGRect){{0, (rect.size.height - 18.0) * 0.5}, {rect.size.width, 18.0}};
     [self positionKnob];
 }
 
@@ -217,7 +473,7 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
     double maxR = size * 0.36;
     if (maxR < 8.0) maxR = 8.0;
     double dx = (pt.x - b.size.width * 0.5) / maxR;
-    double dy = -(pt.y - b.size.height * 0.5) / maxR; // negate for XInput +Y = up
+    double dy = -(pt.y - b.size.height * 0.5) / maxR;
     double len = __builtin_sqrt(dx * dx + dy * dy);
     if (len > 1.0) {
         dx /= len;
@@ -234,7 +490,7 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
     _activeTouch = nil;
     _axisX = 0.0f;
     _axisY = 0.0f;
-    _knob.backgroundColor = PSInkAlpha(PS_COLOR_BRIGHT, 0.30);
+    _knob.backgroundColor = PSInkAlpha(PS_COLOR_BRIGHT, 0.34);
     [self positionKnob];
     if (wasActive) [self notifyOwner];
 }
@@ -245,7 +501,7 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
     UITouch *t = [touches anyObject];
     if (!t) return;
     _activeTouch = t;
-    _knob.backgroundColor = PSInkAlpha(PS_COLOR_GOLD, 0.65);
+    _knob.backgroundColor = PSInkAlpha(PS_COLOR_GOLD, 0.68);
     [self updateFromTouch:t];
 }
 
@@ -274,7 +530,7 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
 
 @implementation PSGamepadOverlay {
     UIView *_touchLayer;
-    UIButton *_btns[PS_BTN_COUNT];
+    PSPadButtonView *_btns[PS_BTN_COUNT];
     PSThumbstickView *_leftStick;
     PSThumbstickView *_rightStick;
     UITouch *_touchIds[PS_MAX_TOUCHES];
@@ -303,20 +559,14 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
     _touchLayer.backgroundColor = [UIColor clearColor];
     [self addSubview:_touchLayer];
 
-    UIColor *fg = PSInk(PS_COLOR_BRIGHT);
-    UIColor *bg = PSInkAlpha(0x141920, 0.52);
     for (unsigned i = 0; i < PS_BTN_COUNT; i++) {
-        NSString *title = kPadButtons[i].label ? [NSString stringWithUTF8String:kPadButtons[i].label] : nil;
-        NSString *sym = kPadButtons[i].symbol ? [NSString stringWithUTF8String:kPadButtons[i].symbol] : nil;
-        UIButton *b = PSMakeOverlayButton(title, sym, bg, fg, nil, (SEL)0);
-        // Handle all button touches directly on PSGamepadOverlay so thumb-rolling across
-        // D-pad / face buttons, slide-off release, and multi-finger holds have zero UIButton lag.
-        b.userInteractionEnabled = 0;
+        PSPadButtonView *b = [[PSPadButtonView alloc] initWithLabel:kPadButtons[i].label
+                                                              shape:kPadButtons[i].shape];
         [_touchLayer addSubview:b];
         _btns[i] = b;
     }
-    _leftStick = [[PSThumbstickView alloc] initWithTag:"L" owner:self];
-    _rightStick = [[PSThumbstickView alloc] initWithTag:"R" owner:self];
+    _leftStick = [[PSThumbstickView alloc] initWithOwner:self];
+    _rightStick = [[PSThumbstickView alloc] initWithOwner:self];
     [_touchLayer addSubview:_leftStick];
     [_touchLayer addSubview:_rightStick];
 
@@ -359,8 +609,6 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
     GCExtendedGamepad *gp = controller.extendedGamepad;
     if (!gp) return;
 
-    // Same slots as kPadButtons. Use the callback's actual press/pressure
-    // values, even if a newer report is already available on the profile.
     GCControllerButtonInput *inputs[PS_BTN_COUNT] = {
         gp.dpad.up, gp.dpad.down, gp.dpad.left, gp.dpad.right,
         gp.buttonA, gp.buttonB, gp.buttonX, gp.buttonY,
@@ -394,15 +642,15 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
-- (int)closestButtonToPoint:(CGPoint)pt pad:(double)pad {
+- (int)closestButtonAtPoint:(CGPoint)pt pad:(double)pad {
     int best = -1;
     double bestDist2 = 1e18;
     for (int i = 0; i < PS_BTN_COUNT; i++) {
         CGRect f = _btns[i].frame;
         if (!PSPointInRect(pt, psExpandRect(f, pad))) continue;
-        double dx = pt.x - (f.origin.x + f.size.width * 0.5);
-        double dy = pt.y - (f.origin.y + f.size.height * 0.5);
-        double d2 = dx * dx + dy * dy;
+        double cx = f.origin.x + f.size.width * 0.5;
+        double cy = f.origin.y + f.size.height * 0.5;
+        double d2 = (pt.x - cx) * (pt.x - cx) + (pt.y - cy) * (pt.y - cy);
         if (d2 < bestDist2) { bestDist2 = d2; best = i; }
     }
     return best;
@@ -410,17 +658,11 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
 
 - (int)buttonIndexAtPoint:(CGPoint)pt current:(int)curIdx {
     if (_touchLayer.hidden) return -1;
-    // 1) Check exact button rects first (closest center wins if touching a seam).
-    int best = [self closestButtonToPoint:pt pad:0.0];
-    if (best >= 0) return best;
-
-    // 2) Small hysteresis margin for the currently held button so thumb wobble during
-    //    a sprint/block hold doesn't drop the press unless the thumb genuinely leaves.
-    if (curIdx >= 0 && curIdx < PS_BTN_COUNT && PSPointInRect(pt, psExpandRect(_btns[curIdx].frame, 10.0)))
+    int hit = [self closestButtonAtPoint:pt pad:0.0];
+    if (hit >= 0) return hit;
+    if (curIdx >= 0 && curIdx < PS_BTN_COUNT && PSPointInRect(pt, psExpandRect(_btns[curIdx].frame, 7.0)))
         return curIdx;
-
-    // 3) Modest outer touch slop for initial/rolled presses near a button edge.
-    return [self closestButtonToPoint:pt pad:6.0];
+    return [self closestButtonAtPoint:pt pad:2.5];
 }
 
 // Pass touches on empty regions through to any underlying views instead of swallowing them.
@@ -455,53 +697,59 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
     }
 }
 
-- (void)forEachTouch:(NSSet *)touches perform:(void (^)(UITouch *t))body {
-    NSArray *list = [touches allObjects];
-    for (NSUInteger k = 0; k < list.count; k++) body(list[k]);
-    [self syncTouchButtons];
-}
-
 - (void)touchesBegan:(NSSet *)touches withEvent:(id)event {
     (void)event;
-    [self forEachTouch:touches perform:^(UITouch *t) {
-        int idx = [self buttonIndexAtPoint:[t locationInView:self->_touchLayer] current:-1];
-        if (idx < 0) return;
+    NSArray *list = [touches allObjects];
+    NSUInteger count = list.count;
+    for (NSUInteger k = 0; k < count; k++) {
+        UITouch *t = list[k];
+        int idx = [self buttonIndexAtPoint:[t locationInView:_touchLayer] current:-1];
+        if (idx < 0) continue;
         for (unsigned s = 0; s < PS_MAX_TOUCHES; s++) {
-            if (!self->_touchIds[s]) {
-                self->_touchIds[s] = t;
-                self->_touchBtn[s] = (int8_t)idx;
+            if (!_touchIds[s]) {
+                _touchIds[s] = t;
+                _touchBtn[s] = (int8_t)idx;
                 PSHapticImpact(idx >= PS_BTN_LB ? PSImpactMedium : PSImpactLight);
                 break;
             }
         }
-    }];
+    }
+    [self syncTouchButtons];
 }
 
 - (void)touchesMoved:(NSSet *)touches withEvent:(id)event {
     (void)event;
-    [self forEachTouch:touches perform:^(UITouch *t) {
+    NSArray *list = [touches allObjects];
+    NSUInteger count = list.count;
+    for (NSUInteger k = 0; k < count; k++) {
+        UITouch *t = list[k];
         for (unsigned s = 0; s < PS_MAX_TOUCHES; s++) {
-            if (self->_touchIds[s] != t) continue;
-            int prev = self->_touchBtn[s];
-            int next = [self buttonIndexAtPoint:[t locationInView:self->_touchLayer] current:prev];
+            if (_touchIds[s] != t) continue;
+            int prev = _touchBtn[s];
+            int next = [self buttonIndexAtPoint:[t locationInView:_touchLayer] current:prev];
             if (next != prev) {
-                self->_touchBtn[s] = (int8_t)next;
+                _touchBtn[s] = (int8_t)next;
                 if (next >= 0) PSHapticImpact(next >= PS_BTN_LB ? PSImpactMedium : PSImpactLight);
             }
             break;
         }
-    }];
+    }
+    [self syncTouchButtons];
 }
 
 - (void)finishTouches:(NSSet *)touches {
-    [self forEachTouch:touches perform:^(UITouch *t) {
+    NSArray *list = [touches allObjects];
+    NSUInteger count = list.count;
+    for (NSUInteger k = 0; k < count; k++) {
+        UITouch *t = list[k];
         for (unsigned s = 0; s < PS_MAX_TOUCHES; s++) {
-            if (self->_touchIds[s] == t) {
-                self->_touchIds[s] = nil;
-                self->_touchBtn[s] = -1;
+            if (_touchIds[s] == t) {
+                _touchIds[s] = nil;
+                _touchBtn[s] = -1;
             }
         }
-    }];
+    }
+    [self syncTouchButtons];
 }
 
 - (void)touchesEnded:(NSSet *)touches withEvent:(id)event {
@@ -534,7 +782,6 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
 }
 
 - (void)setMenuOpen:(BOOL)open {
-    // Keep XInput connected but neutral while the display menu owns input.
     self.hidden = open;
     if (open) [self resetTouchInputs];
     else [self publishState];
@@ -563,7 +810,6 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
     GCController *controller = [self availableController];
     if (_active && controller != _boundController) {
 #ifdef PS_AOT
-        // Discard pending taps from the previous device.
         PSAOTSetGamepad(0, 0, 0, 0, 0, 0, 0, 0);
 #endif
         [self bindHardwareController:controller];
@@ -576,122 +822,19 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
     if (_active) [self publishState];
 }
 
-static void layoutDiamond(UIButton *top, UIButton *bot, UIButton *left, UIButton *right,
-                          double cx, double cy, double step, double sz) {
-    double h = sz * 0.5;
-    top.frame   = (CGRect){{cx - h, cy - step - h}, {sz, sz}};
-    bot.frame   = (CGRect){{cx - h, cy + step - h}, {sz, sz}};
-    left.frame  = (CGRect){{cx - step - h, cy - h}, {sz, sz}};
-    right.frame = (CGRect){{cx + step - h, cy - h}, {sz, sz}};
-}
-
 - (void)layoutForBounds:(CGRect)bounds safe:(UIEdgeInsets)safe {
     self.frame = bounds;
     _touchLayer.frame = self.bounds;
     double w = bounds.size.width, h = bounds.size.height;
-    if (w < 240 || h < 200) return;
+    if (w < 240.0 || h < 200.0) return;
 
-    double pad = 12.0;
-    double left = safe.left + pad;
-    double right = w - safe.right - pad;
-    double bottom = h - safe.bottom - 10.0;
-    double gap = 6.0;
-
-    if (h >= w) {
-        // Portrait layout: game 16:9 viewport sits above; controller occupies the lower area.
-        double stick = w < 380 ? 104.0 : 118.0;
-        double fs = w < 380 ? 44.0 : 48.0;
-        double ds = w < 380 ? 38.0 : 42.0;
-        double shH = 36.0;
-        double rowGap = 14.0;
-
-        double row2H = stick > (3.0 * ds + 2.0 * gap) ? stick : (3.0 * ds + 2.0 * gap);
-        double row1H = (3.0 * fs + 2.0 * gap) > stick ? (3.0 * fs + 2.0 * gap) : stick;
-
-        double row2Top = bottom - row2H;
-        double row1Top = row2Top - rowGap - row1H;
-        double row0Top = row1Top - rowGap - shH;
-        double minTop = safe.top + 54.0 + (w * 9.0 / 16.0) + 6.0;
-        if (row0Top < minTop) {
-            double shift = minTop - row0Top;
-            row0Top += shift;
-            row1Top += shift * 0.5;
-        }
-
-        // Row 0: LB, LT | BACK, START | RT, RB
-        double shW = w < 380 ? 50.0 : 56.0;
-        double midW = w < 380 ? 58.0 : 64.0;
-        _btns[PS_BTN_LB].frame    = PSBox(left, row0Top, shW, shH);
-        _btns[PS_BTN_LT].frame    = PSBox(left + shW + gap, row0Top, shW, shH);
-        _btns[PS_BTN_BACK].frame  = PSBox(w * 0.5 - midW - 4.0, row0Top, midW, shH);
-        _btns[PS_BTN_START].frame = PSBox(w * 0.5 + 4.0, row0Top, midW, shH);
-        _btns[PS_BTN_RT].frame    = PSBox(right - 2.0 * shW - gap, row0Top, shW, shH);
-        _btns[PS_BTN_RB].frame    = PSBox(right - shW, row0Top, shW, shH);
-
-        // Row 1: Left Analog Stick (movement) on left, Face Buttons (A/B/X/Y) on right
-        double lStickY = row1Top + (row1H - stick) * 0.5;
-        [_leftStick layoutStick:PSBox(left + 4.0, lStickY, stick, stick)];
-
-        double step = fs * 0.90;
-        double fcx = right - step - fs * 0.5 - 4.0;
-        double fcy = row1Top + row1H * 0.5;
-        layoutDiamond(_btns[PS_BTN_Y], _btns[PS_BTN_A], _btns[PS_BTN_X], _btns[PS_BTN_B], fcx, fcy, step, fs);
-
-        // Row 2: D-pad on left, L3/R3 center, Right Analog Stick (camera) on right
-        double dstep = ds * 0.96;
-        double dcx = left + dstep + ds * 0.5 + 2.0;
-        double dcy = row2Top + row2H * 0.5;
-        layoutDiamond(_btns[PS_BTN_UP], _btns[PS_BTN_DOWN], _btns[PS_BTN_LEFT], _btns[PS_BTN_RIGHT], dcx, dcy, dstep, ds);
-
-        double rStickY = row2Top + (row2H - stick) * 0.5;
-        [_rightStick layoutStick:PSBox(right - stick - 4.0, rStickY, stick, stick)];
-
-        double lrW = 50.0, lrH = 34.0;
-        double midX = (dcx + dstep + ds * 0.5 + right - stick - 4.0) * 0.5;
-        double midY = row2Top + row2H * 0.5;
-        _btns[PS_BTN_L3].frame = PSBox(midX - lrW * 0.5, midY - lrH - 6.0, lrW, lrH);
-        _btns[PS_BTN_R3].frame = PSBox(midX - lrW * 0.5, midY + 6.0, lrW, lrH);
-    } else {
-        // Landscape layout: zero-overlap thumb zones on both flanks, unobstructed 16:9 center.
-        BOOL compactH = h < 390.0;
-        double stick  = compactH ? 92.0 : 102.0;
-        double rstick = compactH ? 86.0 : 94.0;
-        double fs     = compactH ? 40.0 : 44.0;
-        double ds     = compactH ? 32.0 : 36.0;
-        double shW    = 58.0, shH = 34.0;
-        double shY    = safe.top + 12.0;
-
-        // Top shoulders & triggers
-        _btns[PS_BTN_LB].frame = PSBox(left, shY, shW, shH);
-        _btns[PS_BTN_LT].frame = PSBox(left + shW + gap, shY, shW, shH);
-        _btns[PS_BTN_RB].frame = PSBox(right - shW, shY, shW, shH);
-        _btns[PS_BTN_RT].frame = PSBox(right - 2.0 * shW - gap, shY, shW, shH);
-
-        // Left flank: D-pad upper-left, Left Analog Stick (movement) lower-left
-        double dstep = ds * 0.94;
-        double dcx = left + dstep + ds * 0.5 + 2.0;
-        double dcy = shY + shH + 12.0 + dstep + ds * 0.5;
-        layoutDiamond(_btns[PS_BTN_UP], _btns[PS_BTN_DOWN], _btns[PS_BTN_LEFT], _btns[PS_BTN_RIGHT], dcx, dcy, dstep, ds);
-
-        [_leftStick layoutStick:PSBox(left + 4.0, bottom - stick - 8.0, stick, stick)];
-
-        // Right flank: Face Diamond (A/B/X/Y) upper-right, Right Analog Stick (camera) lower-right
-        double fstep = fs * 0.86;
-        double fcx = right - fstep - fs * 0.5 - 4.0;
-        double fcy = shY + shH + 10.0 + fstep + fs * 0.5;
-        layoutDiamond(_btns[PS_BTN_Y], _btns[PS_BTN_A], _btns[PS_BTN_X], _btns[PS_BTN_B], fcx, fcy, fstep, fs);
-
-        [_rightStick layoutStick:PSBox(right - rstick - 6.0, bottom - rstick - 6.0, rstick, rstick)];
-
-        // Bottom center pill row: L3, BACK, START, R3
-        double midW = 54.0, midH = 30.0, midY = bottom - midH;
-        double span = 4.0 * midW + 3.0 * 8.0;
-        double mx = (w - span) * 0.5;
-        _btns[PS_BTN_L3].frame    = PSBox(mx, midY, midW, midH);
-        _btns[PS_BTN_BACK].frame  = PSBox(mx + midW + 8.0, midY, midW, midH);
-        _btns[PS_BTN_START].frame = PSBox(mx + 2.0 * (midW + 8.0), midY, midW, midH);
-        _btns[PS_BTN_R3].frame    = PSBox(mx + 3.0 * (midW + 8.0), midY, midW, midH);
+    PSPadLayout l = PSPadMeasure(w, h, safe.left, safe.top, safe.right, safe.bottom);
+    for (unsigned i = 0; i < PS_BTN_COUNT; ++i) {
+        PSPadRect r = l.btn[i];
+        _btns[i].frame = PSBox(r.x, r.y, r.w, r.h);
     }
+    [_leftStick layoutStick:PSBox(l.leftStick.x, l.leftStick.y, l.leftStick.w, l.leftStick.h)];
+    [_rightStick layoutStick:PSBox(l.rightStick.x, l.rightStick.y, l.rightStick.w, l.rightStick.h)];
 }
 
 - (void)stickDidChange {

@@ -402,6 +402,7 @@ static void psUncaughtException(NSException *exc) {
     [gameSurface addSubview:gameView];
     gamepad=[[PSGamepadOverlay alloc] initWithFrame:self.view.bounds];
     [gameSurface addSubview:gamepad];
+    PSAOTSetStickDeadzone(PSPrefStickDeadzone());
 
     hudContainer = [UIView new];
     hudContainer.backgroundColor = PSInkAlpha(PS_COLOR_PAPER, 0.58);
@@ -799,6 +800,7 @@ static void psUncaughtException(NSException *exc) {
 - (void)settingsDidChangePreferences {
     [launcher updateDisplayChoice];
 #ifdef PS_AOT
+    PSAOTSetStickDeadzone(PSPrefStickDeadzone());
     if (gamepad) [gamepad refreshVisibility];
     if (gameSurface) {
         [self refreshHudIcons];

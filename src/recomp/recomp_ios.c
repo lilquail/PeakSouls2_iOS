@@ -1,5 +1,6 @@
 // Thread entry for the compiled game. The UI owns both the renderer and cancel flag.
 #include "recomp_ios.h"
+#include "scholar_input.h"
 #include "recomp_rt.h"
 #include "../graphics/ps_lock.h"
 #include "../ios/Prologue.h"
@@ -424,6 +425,9 @@ void PSAOTSetGamepad(uint8_t connected, uint16_t buttons, uint8_t lt, uint8_t rt
     pad.thumb_rx = rx;
     pad.thumb_ry = ry;
     PSRecompSetGamepad(&pad);
+}
+void PSAOTSetStickDeadzone(unsigned mode) {
+    PSRecompSetStickDeadzone(mode);
 }
 
 int PSAOTRun(const char *game, const char *saves, const char *work, uint64_t user, unsigned app,

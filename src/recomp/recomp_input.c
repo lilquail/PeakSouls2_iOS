@@ -513,3 +513,272 @@ void I_dinput8_dll_DirectInput8Create(CPU *c) {
     c->rax = 0; // DI_OK
 }
 
+// ---------------- Scholar Radial Stick Deadzone ----------------
+// Scholar runs two axis filters in code_0217.c:
+//   1. F_140f18b20 / F_140f18ec0: raw hardware axis deadzone/rescale/clamp.
+//   2. F_140f18ca0 / F_140f19040: logical paired-axis deadzone + offset/clamp.
+// Both apply per-axis checks (and F_140f18ca0's pass-2 offset zeroes each axis
+// independently), causing DS2's notorious axial cross-deadzone snapping.
+// Replacing paired 2D sticks with a radial circle preserves true 360-degree
+// movement and camera control while keeping triggers, mouse, and Stock mode intact.
+
+static const uint64_t PS_GAMEPAD_VTABLE = 0x141271aa8ull;
+static _Atomic uint32_t g_ps_stick_deadzone = PS_DEADZONE_CLASSIC;
+static uint8_t g_ps_raw_stick_dz[2];
+
+void PSRecompSetStickDeadzone(unsigned mode) {
+    if (mode >= PS_DEADZONE_COUNT) mode = PS_DEADZONE_CLASSIC;
+    atomic_store_explicit(&g_ps_stick_deadzone, (uint32_t)mode, memory_order_relaxed);
+}
+
+unsigned PSRecompGetStickDeadzone(void) {
+    return (unsigned)atomic_load_explicit(&g_ps_stick_deadzone, memory_order_relaxed);
+}
+
+static inline float ps_absf(float v) { return v < 0.0f ? -v : v; }
+static inline float ps_maxf(float a, float b) { return a > b ? a : b; }
+static inline float ps_clamp_sym(float v, float lim) {
+    if (v > lim) return lim;
+    if (v < -lim) return -lim;
+    return v;
+}
+
+static void ps_eval_radial_stick(float x, float y, float dz,
+                                 float full_x, float full_y,
+                                 float sign_x, float sign_y,
+                                 float *ox, float *oy) {
+    float r = __builtin_sqrtf(x * x + y * y);
+    if (!(r > dz) || r == 0.0f) {
+        *ox = 0.0f;
+        *oy = 0.0f;
+        return;
+    }
+    float t = (dz < 1.0f) ? ((r - dz) / (1.0f - dz)) : 1.0f;
+    if (t > 1.0f) t = 1.0f;
+    float inv_r = t / r;
+    *ox = x * inv_r * full_x * sign_x;
+    *oy = y * inv_r * full_y * sign_y;
+}
+
+typedef struct {
+    int32_t axis_id;
+    float deadzone;
+    float scale;
+    float clamp_max;
+    uint8_t rescale;
+} PSRawAxisRule;
+
+static PSRawAxisRule ps_read_raw_rule(uint64_t entries_va, int32_t idx) {
+    uint64_t p = entries_va + (uint64_t)idx * 20ull;
+    PSRawAxisRule r;
+    r.axis_id   = (int32_t)rd32(p + 0);
+    r.deadzone  = rdf(p + 4);
+    r.scale     = rdf(p + 8);
+    r.clamp_max = rdf(p + 12);
+    r.rescale   = rd8(p + 16);
+    return r;
+}
+
+static int32_t ps_raw_stick_partner(int32_t axis) {
+    switch (axis) {
+        case 3: return 4; // XInput LX <-> LY
+        case 4: return 3;
+        case 6: return 7; // XInput RX <-> RY
+        case 7: return 6;
+        default: return -1;
+    }
+}
+
+int PSRecompFilterRawAxes(int slot, uint64_t pad_va, uint64_t table_va, int32_t count) {
+    unsigned mode = PSRecompGetStickDeadzone();
+    if (mode == PS_DEADZONE_STOCK) return 0;
+    if (!pad_va || rd64(pad_va) != PS_GAMEPAD_VTABLE) return 0;
+    int s = slot ? 1 : 0;
+    g_ps_raw_stick_dz[s] = 0;
+    if (!table_va || count <= 0) return 1;
+    uint64_t entries_va = rd64(table_va + 0x8ull);
+    if (!entries_va) return 1;
+
+    float raw[27];
+    for (int a = 0; a < 27; ++a) raw[a] = rdf(pad_va + (uint64_t)(a + 3) * 4ull + 0x198ull);
+    float target_dz = PSStickDeadzoneRadius(mode);
+
+    for (int32_t i = 0; i < count; ++i) {
+        PSRawAxisRule eA = ps_read_raw_rule(entries_va, i);
+        int32_t partner = ps_raw_stick_partner(eA.axis_id);
+        int32_t partner_idx = -1;
+        if (partner >= 0) {
+            for (int32_t j = 0; j < count; ++j) {
+                if (j != i && (int32_t)rd32(entries_va + (uint64_t)j * 20ull) == partner) {
+                    partner_idx = j;
+                    break;
+                }
+            }
+        }
+        if (partner_idx >= 0) {
+            if (partner_idx < i) continue;
+            PSRawAxisRule eB = ps_read_raw_rule(entries_va, partner_idx);
+            float x = raw[eA.axis_id - 3];
+            float y = raw[eB.axis_id - 3];
+            float vanilla_dz = ps_maxf(ps_absf(eA.deadzone), ps_absf(eB.deadzone));
+            float ox, oy;
+            if (vanilla_dz > 0.0f) {
+                g_ps_raw_stick_dz[s] = 1;
+                float fx = ps_absf(eA.scale);
+                float fy = ps_absf(eB.scale);
+                if (eA.clamp_max >= 0.0f && fx > eA.clamp_max) fx = eA.clamp_max;
+                if (eB.clamp_max >= 0.0f && fy > eB.clamp_max) fy = eB.clamp_max;
+                ps_eval_radial_stick(x, y, target_dz, fx, fy,
+                                     eA.scale < 0.0f ? -1.0f : 1.0f,
+                                     eB.scale < 0.0f ? -1.0f : 1.0f,
+                                     &ox, &oy);
+            } else {
+                ox = ps_clamp_sym(x * eA.scale, ps_absf(eA.clamp_max));
+                oy = ps_clamp_sym(y * eB.scale, ps_absf(eB.clamp_max));
+            }
+            wrf(pad_va + (uint64_t)eA.axis_id * 4ull + 0x198ull, ox);
+            wrf(pad_va + (uint64_t)eB.axis_id * 4ull + 0x198ull, oy);
+            continue;
+        }
+        // Unpaired hardware axis (triggers, etc.): exact stock 1D path.
+        if (eA.axis_id < 3 || eA.axis_id > 29) continue;
+        float v = raw[eA.axis_id - 3];
+        float dz = eA.deadzone;
+        if (v > -dz && v < dz) {
+            v = 0.0f;
+        } else if (eA.rescale) {
+            float denom = 1.0f - dz;
+            if (denom == 0.0f) v = 1.0f;
+            else {
+                if (v >= dz) v -= dz;
+                else if (v <= -dz) v += dz;
+                v /= denom;
+            }
+        }
+        v = ps_clamp_sym(v * eA.scale, ps_absf(eA.clamp_max));
+        wrf(pad_va + (uint64_t)eA.axis_id * 4ull + 0x198ull, v);
+    }
+    return 1;
+}
+
+typedef struct {
+    int32_t axis_id;
+    int32_t other_axis_id;
+    float other_thresh;
+    float axis_thresh;
+    float offset;
+    float scale;
+    float clamp_max;
+} PSMappedAxisRule;
+
+static PSMappedAxisRule ps_read_mapped_rule(uint64_t entries_va, int32_t idx) {
+    uint64_t p = entries_va + (uint64_t)idx * 28ull;
+    PSMappedAxisRule r;
+    r.axis_id       = (int32_t)rd32(p + 0);
+    r.other_axis_id = (int32_t)rd32(p + 4);
+    r.other_thresh  = rdf(p + 8);
+    r.axis_thresh   = rdf(p + 12);
+    r.offset        = rdf(p + 16);
+    r.scale         = rdf(p + 20);
+    r.clamp_max     = rdf(p + 24);
+    return r;
+}
+
+static int32_t ps_find_mapped_partner(uint64_t entries_va, int32_t count, int32_t idx,
+                                      const PSMappedAxisRule *eA) {
+    if (eA->axis_id < 0 || eA->other_axis_id < 0 || eA->other_axis_id == eA->axis_id) return -1;
+    for (int32_t j = 0; j < count; ++j) {
+        if (j == idx) continue;
+        uint64_t p = entries_va + (uint64_t)j * 28ull;
+        if ((int32_t)rd32(p + 0) == eA->other_axis_id &&
+            (int32_t)rd32(p + 4) == eA->axis_id) {
+            return j;
+        }
+    }
+    return -1;
+}
+
+int PSRecompFilterMappedAxes(int slot, uint64_t buf_va, uint64_t table_va, int32_t count) {
+    unsigned mode = PSRecompGetStickDeadzone();
+    if (mode == PS_DEADZONE_STOCK) return 0;
+    int s = slot ? 1 : 0;
+    int raw_done = g_ps_raw_stick_dz[s];
+    g_ps_raw_stick_dz[s] = 0;
+    if (!buf_va || !table_va || count <= 0) return 1;
+    uint64_t entries_va = rd64(table_va + 0x8ull);
+    if (!entries_va) return 1;
+
+    float target_dz = PSStickDeadzoneRadius(mode);
+
+    // 1. Handle mutually paired 2D stick axes radially.
+    for (int32_t i = 0; i < count; ++i) {
+        PSMappedAxisRule eA = ps_read_mapped_rule(entries_va, i);
+        int32_t j = ps_find_mapped_partner(entries_va, count, i, &eA);
+        if (j < 0 || j < i) continue;
+        PSMappedAxisRule eB = ps_read_mapped_rule(entries_va, j);
+
+        float x = rdf(buf_va + (uint64_t)eA.axis_id * 4ull);
+        float y = rdf(buf_va + (uint64_t)eB.axis_id * 4ull);
+        float thresh = ps_maxf(ps_maxf(ps_absf(eA.axis_thresh), ps_absf(eB.axis_thresh)),
+                               ps_maxf(ps_absf(eA.other_thresh), ps_absf(eB.other_thresh)));
+        float neg_off = ps_maxf(eA.offset < 0.0f ? -eA.offset : 0.0f,
+                                eB.offset < 0.0f ? -eB.offset : 0.0f);
+        float vanilla_dz = ps_maxf(thresh, neg_off);
+        float ox, oy;
+        if (vanilla_dz == 0.0f && eA.offset == 0.0f && eB.offset == 0.0f) {
+            ox = x * eA.scale;
+            oy = y * eB.scale;
+            if (eA.clamp_max != 0.0f) ox = ps_clamp_sym(ox, ps_absf(eA.clamp_max));
+            if (eB.clamp_max != 0.0f) oy = ps_clamp_sym(oy, ps_absf(eB.clamp_max));
+        } else {
+            float dz = (raw_done || vanilla_dz == 0.0f) ? 0.0f : target_dz;
+            float base_x = (1.0f + eA.offset > 0.0f) ? (1.0f + eA.offset) : 1.0f;
+            float base_y = (1.0f + eB.offset > 0.0f) ? (1.0f + eB.offset) : 1.0f;
+            float full_x = ps_absf(base_x * eA.scale);
+            float full_y = ps_absf(base_y * eB.scale);
+            if (eA.clamp_max != 0.0f && full_x > ps_absf(eA.clamp_max)) full_x = ps_absf(eA.clamp_max);
+            if (eB.clamp_max != 0.0f && full_y > ps_absf(eB.clamp_max)) full_y = ps_absf(eB.clamp_max);
+            ps_eval_radial_stick(x, y, dz, full_x, full_y,
+                                 eA.scale < 0.0f ? -1.0f : 1.0f,
+                                 eB.scale < 0.0f ? -1.0f : 1.0f,
+                                 &ox, &oy);
+        }
+        wrf(buf_va + (uint64_t)eA.axis_id * 4ull, ox);
+        wrf(buf_va + (uint64_t)eB.axis_id * 4ull, oy);
+    }
+
+    // 2. Unpaired / one-sided rules keep exact two-pass stock behavior.
+    for (int32_t i = 0; i < count; ++i) {
+        PSMappedAxisRule e = ps_read_mapped_rule(entries_va, i);
+        if (e.axis_id < 0 || ps_find_mapped_partner(entries_va, count, i, &e) >= 0) continue;
+        float v = rdf(buf_va + (uint64_t)e.axis_id * 4ull);
+        if (v > -e.axis_thresh && v < e.axis_thresh) {
+            if (e.other_axis_id == -1) {
+                v = 0.0f;
+            } else {
+                float ov = rdf(buf_va + (uint64_t)e.other_axis_id * 4ull);
+                if (ov >= -e.other_thresh && ov <= e.other_thresh) v = 0.0f;
+            }
+        }
+        wrf(buf_va + (uint64_t)e.axis_id * 4ull, v);
+    }
+    for (int32_t i = 0; i < count; ++i) {
+        PSMappedAxisRule e = ps_read_mapped_rule(entries_va, i);
+        if (e.axis_id < 0 || ps_find_mapped_partner(entries_va, count, i, &e) >= 0) continue;
+        float v = rdf(buf_va + (uint64_t)e.axis_id * 4ull);
+        if (v != 0.0f) {
+            if (e.offset > 0.0f) {
+                v = (v > 0.0f) ? (v + e.offset) : (v - e.offset);
+            } else if (e.offset < 0.0f) {
+                if (v >= -e.offset) v += e.offset;
+                else if (v <= e.offset) v -= e.offset;
+                else v = 0.0f;
+            }
+        }
+        v *= e.scale;
+        if (e.clamp_max != 0.0f) v = ps_clamp_sym(v, ps_absf(e.clamp_max));
+        wrf(buf_va + (uint64_t)e.axis_id * 4ull, v);
+    }
+    return 1;
+}
+

@@ -1,4 +1,5 @@
 // Input/windowing, render size, Steam keyboard, gamepad, Metal cache/timing, blend & BC decode tests.
+#include <math.h>
 #include "../src/recomp/recomp_input.c"
 #include "recomp_test_common.h"
 #include "../src/graphics/texture_bc.h"
@@ -590,6 +591,88 @@ static void test_blend_bc_and_xinput(void) {
     c.rcx = 0; c.rdx = PTR(xstate); I_xinput1_3_dll__2(&c); assert(c.rax == 1167);
 }
 
+static void test_stick_deadzone(void) {
+    assert(PSRecompGetStickDeadzone() == PS_DEADZONE_CLASSIC);
+    struct {
+        uint64_t vtable;
+        uint8_t pad_bytes[0x198 - 8];
+        float axes[30];
+    } guest_pad;
+    memset(&guest_pad, 0, sizeof guest_pad);
+    guest_pad.vtable = 0x141271aa8ull;
+    struct { int32_t axis; float dz, scale, clamp; uint8_t rescale, _p[3]; } raw_rules[5] = {
+        {3, 0.36f, 1.0f, 1.0f, 1, {0}},
+        {4, 0.36f, 1.0f, 1.0f, 1, {0}},
+        {6, 0.36f, 1.0f, 1.0f, 1, {0}},
+        {7, 0.36f, -1.0f, 1.0f, 1, {0}}, // inverted RY
+        {11, 0.10f, 1.0f, 1.0f, 1, {0}}, // LT (1D trigger)
+    };
+    uint64_t raw_tbl[2] = {0, PTR(raw_rules)};
+    struct { int32_t axis, other; float other_t, axis_t, off, scale, clamp; } map_rules[5] = {
+        {0, 1, 0.36f, 0.36f, -0.36f, 1.5625f, 1.0f}, // Move X/Y (classic DS2 axial bug)
+        {1, 0, 0.36f, 0.36f, -0.36f, 1.5625f, 1.0f},
+        {2, 3, 0.0f,  0.0f,   0.0f,  2.0f,    0.0f}, // Mouse X/Y (unclamped, 0 deadzone)
+        {3, 2, 0.0f,  0.0f,   0.0f,  2.0f,    0.0f},
+        {4, -1, 0.0f, 0.25f, -0.25f, 1.0f,    1.0f}, // Unpaired 1D axis
+    };
+    uint64_t map_tbl[2] = {0, PTR(map_rules)};
+    float map_buf[8] = {0};
+
+    // Stock mode falls through to vanilla Scholar loops untouched.
+    PSRecompSetStickDeadzone(PS_DEADZONE_STOCK);
+    assert(PSRecompFilterRawAxes(0, PTR(&guest_pad), PTR(raw_tbl), 5) == 0);
+    assert(PSRecompFilterMappedAxes(0, PTR(map_buf), PTR(map_tbl), 5) == 0);
+
+    // Non-gamepad device (e.g. mouse) falls through untouched in raw filter.
+    PSRecompSetStickDeadzone(PS_DEADZONE_CLASSIC);
+    guest_pad.vtable = 0x141271bb0ull;
+    assert(PSRecompFilterRawAxes(0, PTR(&guest_pad), PTR(raw_tbl), 5) == 0);
+    guest_pad.vtable = 0x141271aa8ull;
+
+    // Verify all 3 radial presets across 72 angles (zero cardinal snapping, exact angle & magnitude).
+    const unsigned presets[3] = {PS_DEADZONE_TIGHT, PS_DEADZONE_CLASSIC, PS_DEADZONE_MOD};
+    const float expected_dz[3] = {0.12f, 0.20f, 0.36f};
+    for (int p = 0; p < 3; ++p) {
+        PSRecompSetStickDeadzone(presets[p]);
+        float dz = expected_dz[p];
+        map_buf[0] = (dz * 0.70f); map_buf[1] = (dz * 0.70f); // r = 0.99 * dz
+        assert(PSRecompFilterMappedAxes(0, PTR(map_buf), PTR(map_tbl), 5) == 1);
+        assert(map_buf[0] == 0.0f && map_buf[1] == 0.0f);
+
+        for (int deg = 0; deg < 360; deg += 5) {
+            double rad = deg * (3.14159265358979323846 / 180.0);
+            float r_in = 0.65f;
+            map_buf[0] = (float)(cos(rad) * r_in);
+            map_buf[1] = (float)(sin(rad) * r_in);
+            map_buf[2] = 12.5f; map_buf[3] = -7.25f; // unclamped mouse
+            map_buf[4] = 0.50f; // 1D axis
+            assert(PSRecompFilterMappedAxes(0, PTR(map_buf), PTR(map_tbl), 5) == 1);
+            float r_out = (float)hypot(map_buf[0], map_buf[1]);
+            float r_exp = (r_in - dz) / (1.0f - dz);
+            assert(fabsf(r_out - r_exp) < 1e-4f);
+            float dot = (map_buf[0] * (float)cos(rad) + map_buf[1] * (float)sin(rad)) / r_out;
+            assert(dot > 0.99999f);
+            assert(fabsf(map_buf[2] - 25.0f) < 1e-4f && fabsf(map_buf[3] - (-14.5f)) < 1e-4f);
+            assert(fabsf(map_buf[4] - 0.25f) < 1e-4f);
+        }
+    }
+
+    // Outer diagonal corner clamping preserves angle, inversion works, and Stage 1 + Stage 2
+    // do not double-deadzone when both tables have deadzones configured.
+    PSRecompSetStickDeadzone(PS_DEADZONE_CLASSIC);
+    guest_pad.axes[3] = 0.60f; guest_pad.axes[4] = 0.0f;
+    guest_pad.axes[6] = 0.95f; guest_pad.axes[7] = 0.80f;
+    guest_pad.axes[11] = 0.55f;
+    assert(PSRecompFilterRawAxes(0, PTR(&guest_pad), PTR(raw_tbl), 5) == 1);
+    assert(fabsf(guest_pad.axes[3] - 0.50f) < 1e-4f && guest_pad.axes[4] == 0.0f);
+    assert(fabsf((float)hypot(guest_pad.axes[6], guest_pad.axes[7]) - 1.0f) < 1e-4f);
+    assert(guest_pad.axes[6] > 0.0f && guest_pad.axes[7] < 0.0f);
+    assert(fabsf(guest_pad.axes[11] - 0.50f) < 1e-4f);
+    map_buf[0] = guest_pad.axes[3]; map_buf[1] = guest_pad.axes[4];
+    assert(PSRecompFilterMappedAxes(0, PTR(map_buf), PTR(map_tbl), 5) == 1);
+    assert(fabsf(map_buf[0] - 0.50f) < 1e-4f && map_buf[1] == 0.0f);
+}
+
 void test_recomp_misc(void) {
     test_cursor();
     test_render_size();
@@ -598,4 +681,5 @@ void test_recomp_misc(void) {
     test_frame_timing();
     test_metal_cache();
     test_blend_bc_and_xinput();
+    test_stick_deadzone();
 }

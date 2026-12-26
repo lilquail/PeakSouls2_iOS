@@ -29,6 +29,7 @@
 #include "d3d11_com_bridge.h"
 #include "scholar_ui.h"
 #include "scholar_camera.h"
+#include "scholar_input.h"
 #include "metal_temporal.h"
 #include "../graphics/ps_lock.h"
 #include "../graphics/ps_mem.h"

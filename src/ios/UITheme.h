@@ -1,6 +1,7 @@
 #pragma once
 #import "Platform.h"
 #include "render_size.h"
+#include "../recomp/scholar_input.h"
 
 // Shared Dark Souls II: Scholar of the First Sin palette (hammered pewter/iron
 // frames, steel-blue menu header sheen, smoked obsidian stone, SotFS ember glow,
@@ -208,6 +209,16 @@ static inline NSString *PSRenderSizeLabel(PSRenderSize render, PSRenderSize outp
 }
 static inline BOOL PSPrefAutoHidePad(void)   { return PSPrefBool(@"PSPrefAutoHidePad", 1); }
 static inline BOOL PSPrefHaptics(void)       { return PSPrefBool(@"PSPrefHaptics", 1); }
+static inline unsigned PSPrefStickDeadzone(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if (![ud objectForKey:@"PSPrefStickDeadzone"]) return PS_DEADZONE_CLASSIC;
+    NSInteger value = [ud integerForKey:@"PSPrefStickDeadzone"];
+    return value >= 0 && value < PS_DEADZONE_COUNT ? (unsigned)value : PS_DEADZONE_CLASSIC;
+}
+static inline void PSSaveStickDeadzone(unsigned mode) {
+    if (mode >= PS_DEADZONE_COUNT) mode = PS_DEADZONE_CLASSIC;
+    [[NSUserDefaults standardUserDefaults] setInteger:(NSInteger)mode forKey:@"PSPrefStickDeadzone"];
+}
 
 static inline void PSHapticImpact(NSInteger style) {
     if (!PSPrefHaptics()) return;
