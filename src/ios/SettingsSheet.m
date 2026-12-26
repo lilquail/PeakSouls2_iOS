@@ -2,6 +2,18 @@
 #import "UITheme.h"
 #import "DS2UI.h"
 
+static PSDS2SegmentedControl *frameRateControl(UIView *parent) {
+    id names[PS_FPS_COUNT];
+    for (unsigned i = 0; i < PS_FPS_COUNT; ++i)
+        names[i] = [NSString stringWithFormat:@"%u", PSFrameRateAt(i)];
+    PSDS2SegmentedControl *rates = [[PSDS2SegmentedControl alloc]
+        initWithItems:[NSArray arrayWithObjects:names count:PS_FPS_COUNT]];
+    rates.selectedSegmentIndex = PSFrameRateIndex(PSPrefFrameRate());
+    rates.accessibilityLabel = @"Frame rate cap in frames per second";
+    [parent addSubview:rates];
+    return rates;
+}
+
 @implementation PSRenderScaleControl {
     PSDS2SegmentedControl *_presets;
     UISlider *_slider;
@@ -83,7 +95,8 @@
     PSRenderSize _native;
     UIControl *_shade;
     PSDS2Panel *_panel;
-    UILabel *_title, *_current, *_scaleLabel, *_preview;
+    UILabel *_title, *_current, *_scaleLabel, *_preview, *_rateLabel;
+    PSDS2SegmentedControl *_rates;
     PSRenderScaleControl *_scale;
     PSDS2Button *_apply, *_cancel;
 }
@@ -111,6 +124,9 @@
     [_scale setNativeSize:native];
     [_scale addTarget:self action:@selector(previewScale) forControlEvents:UIControlEventValueChanged];
     [_panel addSubview:_scale];
+    _rateLabel = PSDS2MakeLabel(_panel, PSFontBodyBold(17), PS_COLOR_BRIGHT);
+    _rateLabel.text = @"FPS cap";
+    _rates = frameRateControl(_panel);
     _cancel = [PSDS2Button buttonWithStyle:PSDS2ButtonSecondary title:@"Cancel" icon:PSDS2IconBack
                                     target:target action:cancel];
     _apply = [PSDS2Button buttonWithStyle:PSDS2ButtonPrimary title:@"Apply" icon:PSDS2IconCheck
@@ -122,6 +138,7 @@
 }
 - (unsigned)preset { return _scale.preset; }
 - (unsigned)percent { return _scale.percent; }
+- (unsigned)frameRate { return PSFrameRateAt((unsigned)_rates.selectedSegmentIndex); }
 - (PSRenderSize)renderSize { return PSChooseRenderSize(_native, self.preset, self.percent); }
 - (void)previewScale {
     PSRenderSize size = self.renderSize;
@@ -137,13 +154,16 @@
     double w = __builtin_fmin(492, areaW - 20);
     if (w < 200) return;
     double inner = w - 32, y = 78 + _scale.controlHeight;
-    double h = y + 66;
+    double h = y + 114;
     _panel.frame = PSBox(safe.left + (areaW - w) * 0.5, safe.top + (areaH - h) * 0.5, w, h);
     _title.frame = PSBox(16, 1, inner * 0.4, 40);
     _current.frame = PSBox(16 + inner * 0.4, 1, inner * 0.6, 40);
     _scaleLabel.frame = PSBox(16, 46, inner * 0.4, 30);
     _preview.frame = PSBox(16 + inner * 0.4, 46, inner * 0.6, 30);
     _scale.frame = PSBox(16, 78, inner, _scale.controlHeight);
+    _rateLabel.frame = PSBox(16, y + 10, 78, 36);
+    _rates.frame = PSBox(94, y + 10, inner - 78, 36);
+    y += 48;
     double buttonW = (inner - 12) * 0.5;
     _cancel.frame = PSBox(16, y + 14, buttonW, 40);
     _apply.frame = PSBox(28 + buttonW, y + 14, buttonW, 40);
@@ -156,7 +176,9 @@
     PSDS2SectionHeader *_secDisplay, *_secControls, *_secAccount;
     PSDS2Panel *_cardDisplay, *_cardControls;
     UILabel *_lblOrient, *_lblAspect, *_lblAutoHide, *_lblHaptics, *_lblDeadzone;
-    PSDS2SegmentedControl *_segOrient, *_segAspect, *_segDeadzone;
+    PSDS2SegmentedControl *_segOrient, *_segAspect, *_segDeadzone, *_rates;
+    UILabel *_rateLabel;
+    PSDS2Rule *_sepRate;
     PSRenderScaleControl *_scale;
     UILabel *_lblScale, *_resolution, *_lblTemporal, *_scaleHint;
     PSDS2Switch *_swTemporal, *_swAutoHide, *_swHaptics;
@@ -228,6 +250,10 @@
     _scale = [[PSRenderScaleControl alloc] initWithFrame:PSBox(0,0,0,0)];
     [_scale addTarget:self action:@selector(scaleChanged) forControlEvents:UIControlEventValueChanged];
     [_cardDisplay addSubview:_scale];
+    _sepRate = [self separatorInCard:_cardDisplay];
+    _rateLabel = [self rowLabel:@"FPS cap" inCard:_cardDisplay];
+    _rates = frameRateControl(_cardDisplay);
+    [_rates addTarget:self action:@selector(frameRateChanged) forControlEvents:UIControlEventValueChanged];
     _sepTemporal = [self separatorInCard:_cardDisplay];
     _lblTemporal = [self rowLabel:@"MetalFX Temporal β" inCard:_cardDisplay];
     _swTemporal = [PSDS2Switch new];
@@ -332,7 +358,7 @@
     [self refreshRenderSize];
     double swW = 54.0, swH = 28.0;
     double scaleBottom = rowH + 120.0 + _scale.controlHeight;
-    double displayH = scaleBottom + 112.0;
+    double displayH = scaleBottom + rowH + 112.0;
     _cardDisplay.frame = PSBox(x, y, w, displayH);
     double segW = w < 340.0 ? 156.0 : 178.0;
     _lblOrient.frame = PSBox(14.0, 2.0, w - segW - 28.0, rowH);
@@ -344,6 +370,10 @@
     _lblScale.frame = PSBox(14.0, rowH + 88.0, w * 0.44 - 14.0, 26.0);
     _resolution.frame = PSBox(w * 0.44, rowH + 88.0, w * 0.56 - 14.0, 26.0);
     _scale.frame = PSBox(14.0, rowH + 120.0, w - 28.0, _scale.controlHeight);
+    _sepRate.frame = PSBox(14.0, scaleBottom + 8.0, w - 28.0, 2.0);
+    _rateLabel.frame = PSBox(14.0, scaleBottom + 9.0, 78.0, rowH);
+    _rates.frame = PSBox(92.0, scaleBottom + 18.0, w - 106.0, 34.0);
+    scaleBottom += rowH;
     _sepTemporal.frame = PSBox(14.0, scaleBottom + 8.0, w - 28.0, 2.0);
     _lblTemporal.frame = PSBox(14.0, scaleBottom + 12.0, w - swW - 28.0, rowH);
     _swTemporal.frame = PSBox(w - swW - 14.0, scaleBottom + 12.0 + (rowH - swH) * 0.5, swW, swH);
@@ -400,6 +430,11 @@
     PSSaveRenderScale(_scale.preset, _scale.percent);
     [self refreshRenderSize];
     [self.view setNeedsLayout];
+    [self notifyChanged];
+}
+
+- (void)frameRateChanged {
+    PSSaveFrameRate(PSFrameRateAt((unsigned)_rates.selectedSegmentIndex));
     [self notifyChanged];
 }
 

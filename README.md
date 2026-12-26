@@ -72,6 +72,8 @@ The first build translates the game, compiles `build\recomp\ios\libscholar_arm64
 4. Open **Files → On My iPhone → PeakSouls** to see the completed `Game` and `Steam` folders. The launcher links them automatically (only `steamclient64.dll` is kept from the Windows Steam package, and saved sign-ins stay in Keychain).
 5. Tap the gear to configure display, MetalFX Temporal upscaling, and controls, then tap **Play**.
 
+**FPS cap.** In **Display**, choose 30, 40, 45, or 60 FPS (default). You can also change the cap while playing with the gear and tap **Apply**. The app remembers your choice. At 120 Hz, 40 FPS fits evenly into three refresh cycles per frame. At 45 FPS, frame spacing can vary on both 60 Hz and 120 Hz displays.
+
 **Pause and resume.** Tap **Pause Download** or switch away from PeakSouls; reopen and choose **Resume Download** to verify partial files and fetch only missing chunks. Use **Options → Discard Partial Download** to reclaim space. Existing folders in Files are never overwritten.
 
 **Use local files.** If you prefer copying files manually, copy your complete `Game` folder (including `movie` and `sound`) into local storage in Files, tap **Set Up Game → Choose Game Folder**, and select the folder directly containing `DarkSoulsII.exe`. Under **Set Up Steam Files**, either download from Valve or select a separate folder containing only `steamclient64.dll` (leave Steam account files on the PC).

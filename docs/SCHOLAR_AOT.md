@@ -24,7 +24,9 @@ Tap **Apply** to rebuild the scene targets and save the accepted scale for the n
 
 ## Comparing battery life at 60 FPS
 
-Use the same route, brightness, render preset and starting thermal state for each run. Warm the shader cache first, let the phone cool, then play unplugged for 20 minutes. Record the battery percentage at both ends. Repeat the run to check whether a small change holds up.
+Use the same route, brightness, render preset and starting thermal state for each run. Set **Display → FPS cap** to 60 before launch. Warm the shader cache first, let the phone cool, then play unplugged for 20 minutes. Record the battery percentage at both ends. Repeat the run to check whether a small change holds up.
+
+The **FPS cap** line counts submitted frames at each setting. To compare caps, use a separate session for each. Changing the cap resets the display interval windows when the first frame at the new rate appears. Gameplay totals and thermal samples still cover the whole session.
 
 After stopping, check **Resolution** and **Thermal samples** in the startup report. With temporal upscaling, the backbuffer should match the requested size and the drawable should match the native output size. The mismatch count covers all submitted frames, including after an app switch. Thermal state is sampled on the first frame and every 128 submissions. The first serious or critical sample is timed from the first submission and excludes background pauses.
 

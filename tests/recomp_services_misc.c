@@ -216,6 +216,51 @@ static void test_constant_updates(void) {
     assert(!memcmp(dst + 1, src + 3, 120));
 }
 
+static void test_frame_pacing(void) {
+    const unsigned rates[] = {30, 40, 45, 60};
+    assert(PS_FPS_COUNT == sizeof rates / sizeof rates[0]);
+    assert(PSFrameRateAt(PSFrameRateIndex(0)) == 60);
+    assert(PSFrameRateAt(PSFrameRateIndex(120)) == 60 && PSFrameRateAt(~0u) == 60);
+    PSFramePacer pacer = {0};
+    PSFrameTiming timing = {0};
+    uint64_t now = 1000000000;
+    double shown = 1;
+    for (unsigned i = 0; i < PS_FPS_COUNT; ++i) {
+        unsigned fps = rates[i];
+        assert(PSFrameRateAt(i) == fps && PSFrameRateIndex(fps) == i);
+        assert(!PSFrameDeadline(&pacer, fps, now, 1.0 / 24000000));
+        uint64_t start = now;
+        // Alternating render costs and late wakes must not accumulate drift.
+        for (unsigned j = 0; j < fps * 60; ++j) {
+            uint64_t deadline = PSFrameDeadline(&pacer, fps, now + (j % 2 ? 300000 : 100000),
+                                                1.0 / 24000000);
+            assert(deadline > now && deadline - now <= pacer.interval);
+            now = deadline + 1200;
+        }
+        assert(llabs((long long)(now - start) - 60LL * 24000000) < 3000);
+        now += 24000000;
+        assert(!PSFrameDeadline(&pacer, fps, now, 1.0 / 24000000));
+        assert(PSFrameDeadline(&pacer, fps, now + 100, 1.0 / 24000000) == now + pacer.interval);
+        shown += 1.0 / fps;
+        PSTimingSubmit(&timing, shown, (PSFrameCost){.fps=fps, .scene=1});
+        PSTimingDisplay(&timing, shown, 1, fps);
+        assert(!timing.displayed.count && !timing.worldDisplay.count);
+        for (unsigned j = 0; j < fps; ++j) {
+            shown += 1.0 / fps;
+            PSTimingSubmit(&timing, shown, (PSFrameCost){.fps=fps, .scene=1});
+            PSTimingDisplay(&timing, shown, 1, fps);
+        }
+        assert(timing.capFrames[i] == fps + 1 && timing.worldDisplay.count == fps);
+        assert(!timing.bursts && !PSTimingSummarize(&timing.worldDisplay).longIntervals);
+    }
+    PSFrameTiming slow = {0};
+    PSTimingSubmit(&slow, 1, (PSFrameCost){.fps=30});
+    PSTimingSubmit(&slow, 1.035, (PSFrameCost){.fps=30});
+    assert(!slow.bursts);
+    PSTimingSubmit(&slow, 1.105, (PSFrameCost){.fps=30});
+    assert(slow.bursts == 1);
+}
+
 static void test_frame_timing(void) {
     PSTimingSeries t = {0};
     assert(!PSTimingSummarize(&t).mean);
@@ -223,11 +268,11 @@ static void test_frame_timing(void) {
     PSTimingTick(&t, 9.0);
     PSTimingTick(&t, 10.0);
     PSTimingTick(&t, 10.050);
-    assert(t.count == 1 && PSTimingSummarize(&t).over25 == 1);
+    assert(t.count == 1 && PSTimingSummarize(&t).longIntervals == 1);
     for (unsigned i = 0; i < PS_TIMING_WINDOW; i++)
         PSTimingAdd(&t, i < 12 ? 0.033 : 0.016);
     PSTimingSummary s = PSTimingSummarize(&t);
-    assert(t.count == 240 && s.over25 == 12 && s.p95 == 16 && s.max == 33);
+    assert(t.count == 240 && s.longIntervals == 12 && s.p95 == 16 && s.max == 33);
     assert(s.mean > 16.84 && s.mean < 16.86);
 
     PSFrameTiming frames = {0};
@@ -287,13 +332,16 @@ static void test_gameplay_timing(void) {
     PSFrameTiming t = {0};
     PSFrameCost game = {.scene=1, .draws=800, .d3d=0.005, .cpuCs=0.001,
         .hasThreadTime=1, .cpuThread=0.007, .waits=0.002, .drawable=0.003,
+        .passes={.color=45, .depthOnly=9, .native=3, .clearOnly=4, .restores=1,
+                 .drawRestores=1, .mergedRestores=2, .toneClears=1},
         .changed=4, .unchanged=10, .writeMaps=1, .unchangedBytes=4096, .stagedBytes=1024};
-    PSFrameCost menu = {.draws=8, .unchangedBytes=16, .stagedBytes=128};
+    PSFrameCost menu = {.draws=8, .unchangedBytes=16, .stagedBytes=128,
+        .passes={.color=1, .native=2, .backgrounds=1, .replacedDepthClears=1}};
     PSTimingSubmit(&t, 1, game); // no preceding interval
     PSTimingSubmit(&t, 1.016, game);
     PSTimingSubmit(&t, 1.016, game); // duplicate
-    PSTimingDisplay(&t, 1, 1);
-    PSTimingDisplay(&t, 1.016, 1);
+    PSTimingDisplay(&t, 1, 1, 60);
+    PSTimingDisplay(&t, 1.016, 1, 60);
     PSTimingGpuBatch(&t, 0.003, 1);
     PSTimingGpuBatch(&t, 0.005, 1);
 
@@ -301,26 +349,34 @@ static void test_gameplay_timing(void) {
     for (unsigned i = 0; i <= PS_TIMING_WINDOW; ++i) {
         double now = 2 + i * 0.010;
         PSTimingSubmit(&t, now, menu);
-        PSTimingDisplay(&t, now, 0);
+        PSTimingDisplay(&t, now, 0, 60);
         PSTimingGpuBatch(&t, 0.001, 0);
     }
     assert(t.other.frames == PS_TIMING_WINDOW + 1 && t.other.draws == 8 * t.other.frames);
+    assert(PSRenderPassTotal(t.other.passes) == 3 * t.other.frames);
+    assert(t.other.passes.backgrounds == t.other.frames && !t.other.passes.toneClears);
+    assert(t.other.passes.replacedDepthClears == t.other.frames);
+    assert(!t.other.passes.drawRestores && !t.other.passes.mergedRestores);
     assert(t.other.stagedBytes == 128 * t.other.frames && t.other.unchangedBytes == 16 * t.other.frames);
     assert(PSTimingSummarize(&t.displayed).mean == 10 && PSTimingSummarize(&t.gpuBatch).mean == 1);
     assert(t.worldDisplay.count == 1 && PSTimingSummarize(&t.worldDisplay).mean == 16);
     assert(t.worldGpuBatch.count == 2 && PSTimingSummarize(&t.worldGpuBatch).mean == 4);
 
     // Neither a menu transition nor a background pause is a gameplay interval.
-    PSTimingDisplay(&t, 5, 1);
+    PSTimingDisplay(&t, 5, 1, 60);
     t.displayed.previous = t.submitted.previous = 0;
-    PSTimingDisplay(&t, 100, 1);
-    PSTimingDisplay(&t, 99, 0); // stale callback
-    PSTimingDisplay(&t, 100.020, 1);
+    PSTimingDisplay(&t, 100, 1, 60);
+    PSTimingDisplay(&t, 99, 0, 60); // stale callback
+    PSTimingDisplay(&t, 100.020, 1, 60);
     assert(t.worldDisplay.count == 2 && PSTimingSummarize(&t.worldDisplay).mean == 18);
     PSTimingSubmit(&t, 100, game);
     game.hasThreadTime = 0;
     PSTimingSubmit(&t, 100.020, game);
     assert(t.world.frames == 2 && t.world.draws == 1600 && t.world.d3d == 0.010);
+    assert(PSRenderPassTotal(t.world.passes) == 124 && t.world.passes.clearOnly == 8);
+    assert(t.world.passes.drawRestores == 2 && t.world.passes.mergedRestores == 4);
+    assert(t.world.passes.toneClears == 2 && !t.world.passes.backgrounds);
+    assert(!t.world.passes.replacedDepthClears);
     assert(t.world.threadSamples == 1 && t.world.cpuThread == 0.007 && t.world.cpuCs == 0.002);
     assert(t.world.waits == 0.004 && t.world.drawable == 0.006);
     assert(t.world.changed == 8 && t.world.unchanged == 20 && t.world.writeMaps == 2);
@@ -791,6 +847,7 @@ void test_recomp_misc(void) {
     test_steam_keyboard();
     test_gamepad_sampling();
     test_constant_updates();
+    test_frame_pacing();
     test_frame_timing();
     test_gameplay_timing();
     test_metal_cache();

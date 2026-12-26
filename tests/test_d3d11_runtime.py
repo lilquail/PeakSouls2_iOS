@@ -305,6 +305,27 @@ static void check_passes(void) {
     assert(taken.depths[0].depth == 1.0f && taken.depths[0].stencil == 9);
     assert(taken.count == 1 && taken.colors[0].rgba[0] == 0.4f);
     assert(!PSMetalExtractClears(&multi, &fresh, &taken) && !PSMetalHasPendingClears(&taken));
+
+    // Present consumes color. A later depth-only clear cannot overwrite a
+    // pending stencil value, even across several presents without a draw.
+    unsigned both = PS_D3D_CLEAR_DEPTH | PS_D3D_CLEAR_STENCIL;
+    assert(PSMetalQueueDepth(&multi, 200, both, 0.25f, 9) == PS_METAL_DEPTH_QUEUED);
+    assert(PSMetalQueueColor(&multi, 100, c1));
+    PSMetalExtractPresentColors(&multi, &taken);
+    assert(taken.count == 1 && taken.colors[0].view == 100 && !taken.depthCount);
+    assert(!multi.count && multi.depthCount == 1);
+    assert(PSMetalQueueDepth(&multi, 200, PS_D3D_CLEAR_DEPTH, 0.5f, 0) == PS_METAL_DEPTH_QUEUED);
+    PSMetalExtractPresentColors(&multi, &taken);
+    assert(!PSMetalHasPendingClears(&taken));
+    assert(PSMetalExtractClears(&multi, &fresh, &taken) == 1);
+    assert(taken.depths[0].flags == both && taken.depths[0].stencil == 9 && taken.depths[0].depth == 0.5f);
+    assert(PSMetalQueueDepth(&multi, 200, both, 0.25f, 9) == PS_METAL_DEPTH_QUEUED);
+    for (unsigned i = 0; i < 60; ++i) {
+        PSMetalExtractPresentColors(&multi, &taken);
+        assert(PSMetalQueueDepth(&multi, 200, both, 1.0f, i) == PS_METAL_DEPTH_REPLACED);
+    }
+    assert(PSMetalExtractClears(&multi, &fresh, &taken) == 1 && !PSMetalHasPendingClears(&multi));
+    assert(taken.depths[0].stencil == 59 && taken.depths[0].depth == 1.0f);
     // Compact handle table invariant (swapchain stored out-of-line)
     assert(sizeof(PSD3D11Object) <= 80);
 
@@ -561,6 +582,49 @@ int main(int argc, char **argv) {
     assert(PSD3D11CreateSRV(&rt, dev, depth_tex, NULL, &depth_srv) == PS_S_OK);
     assert(PSD3D11GetObject(&rt, depth_dsv)->u.view.Format == PS_FMT_D24_UNORM_S8_UINT);
     assert(PSD3D11GetObject(&rt, depth_srv)->u.view.Format == PS_FMT_R24_UNORM_X8_TYPELESS);
+
+    // MetalFX reads two resources through views. Clear their aliases first,
+    // then let the tone-map pass consume only its own destination clear.
+    {
+        PSMetalClears pending = {0}, hit;
+        const float rgba[4] = {0.25f, 0, 0, 1};
+        for (int i = 0; i < 3; ++i) assert(PSMetalQueueColor(&pending, rt_rtvs[i], rgba));
+        assert(PSMetalQueueDepth(&pending, depth_dsv, PS_D3D_CLEAR_DEPTH, 0.75f, 0));
+        PSHandleId reads[] = {PSMetalViewResource(&rt, rt_srvs[0]), PSMetalViewResource(&rt, depth_srv)};
+        PSMetalClearConflicts inputs = {&rt, NULL, reads, 2};
+        assert(PSMetalPartitionClears(&pending, PSMetalMatchConflict, &inputs, &hit) == 2);
+        assert(hit.count == 1 && hit.colors[0].view == rt_rtvs[0]);
+        assert(hit.depthCount == 1 && hit.depths[0].dsv == depth_dsv && hit.depths[0].depth == 0.75f);
+        PSMetalTargets tone = {.rtv = {rt_rtvs[1]}};
+        inputs.targets = &tone;
+        assert(!PSMetalPartitionClears(&pending, PSMetalMatchConflict, &inputs, &hit));
+        assert(PSMetalExtractClears(&pending, &tone, &hit) == 1);
+        assert(PSMetalClearColor(&hit, rt_rtvs[1])[0] == 0.25f);
+        assert(pending.count == 1 && pending.colors[0].view == rt_rtvs[2]);
+        // A different RTV of the same output cannot fold the original clear.
+        PSHandleId alias;
+        assert(PSD3D11CreateRTV(&rt, dev, rts[2], NULL, &alias) == PS_S_OK);
+        tone.rtv[0] = alias;
+        assert(PSMetalPartitionClears(&pending, PSMetalMatchConflict, &inputs, &hit) == 1);
+        assert(hit.colors[0].view == rt_rtvs[2] && !PSMetalHasPendingClears(&pending));
+        PSD3D11Release(&rt, alias);
+
+        // A DSV alias forces prior clears out in order. A later read through
+        // the depth SRV must see the latest clear, even after presentation.
+        assert(PSD3D11CreateDSV(&rt, dev, depth_tex, NULL, &alias) == PS_S_OK);
+        assert(PSMetalQueueDepth(&pending, depth_dsv, PS_D3D_CLEAR_DEPTH, 0.25f, 0));
+        PSMetalExtractPresentColors(&pending, &hit);
+        assert(!PSMetalHasDepthAlias(&rt, &pending, depth_dsv, depth_tex));
+        assert(PSMetalHasDepthAlias(&rt, &pending, alias, depth_tex));
+        inputs.targets = NULL;
+        assert(PSMetalPartitionClears(&pending, PSMetalMatchConflict, &inputs, &hit) == 1);
+        assert(hit.depths[0].dsv == depth_dsv && hit.depths[0].depth == 0.25f);
+        assert(PSMetalQueueDepth(&pending, alias, PS_D3D_CLEAR_DEPTH, 0.5f, 0));
+        PSMetalExtractPresentColors(&pending, &hit);
+        assert(PSMetalPartitionClears(&pending, PSMetalMatchConflict, &inputs, &hit) == 1);
+        assert(hit.depths[0].dsv == alias && hit.depths[0].depth == 0.5f);
+        PSD3D11Release(&rt, alias);
+    }
 
     // 9. CSV rows 28-49: 11 pairs of 1x1 RGBA8 textures (IMMUTABLE 2D + DEFAULT 6-face CUBE)
     uint32_t white = 0xffffffffu;

@@ -4,30 +4,69 @@
 // ---- Native Color Scaling & MetalFX Temporal Upscaler ----
 // Scale only when crossing between native composition and guest pixel coordinates.
 // Preserve alpha for subsequent blending, thumbnail copies and readback.
-BOOL ps_metal_scale_color(PSMetalD3D11 *self, id<MTLTexture> src, id<MTLTexture> dst) {
+void ps_metal_encode_scale_color(id<MTLRenderPipelineState> pipeline, id<MTLRenderCommandEncoder> enc,
+                                 id<MTLTexture> src) {
+    [enc setRenderPipelineState:pipeline];
+    [enc setFragmentTexture:src atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+}
+
+BOOL ps_metal_restore_guest_color(PSMetalD3D11 *self, PSMetalD3D11Slot *res, BOOL willWrite) {
     ps_metal_end_pass(self);
     ps_metal_end_blit(self);
     @autoreleasepool {
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
         MTLRenderPassColorAttachmentDescriptor *ca = pass.colorAttachments[0];
-        ca.texture = dst;
+        ca.texture = res->texture;
         ca.loadAction = MTLLoadActionDontCare;
         ca.storeAction = MTLStoreActionStore;
         id<MTLRenderCommandEncoder> enc = [ps_metal_batch(self) renderCommandEncoderWithDescriptor:pass];
         if (!enc) return 0;
-        [enc setRenderPipelineState:self->_scaleColor];
-        [enc setFragmentTexture:src atIndex:0];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        ps_metal_encode_scale_color(self->_scaleColor[PS_SCALE_PSO_COLOR], enc, res->nativeColor);
         [enc endEncoding];
         ++self->_renderPasses;
-        return 1;
+        ++self->_work.passes.restores;
     }
-}
-
-BOOL ps_metal_restore_guest_color(PSMetalD3D11 *self, PSMetalD3D11Slot *res, BOOL willWrite) {
-    if (!ps_metal_scale_color(self, res->nativeColor, res->texture)) return 0;
     markTextureRead(self, res);
     if (willWrite) res->nativeStamp = 0;
+    return 1;
+}
+
+// A depth-tested guest draw needs the native image at guest resolution.
+// Match the encoder's attachment formats, including a stencil plane attached
+// just for a folded clear. The scale draw runs with depth/stencil disabled.
+BOOL ps_metal_prepare_guest_restore(PSMetalD3D11 *self, const PSD3D11PipelineState *st,
+                                    PSMetalD3D11Slot *dsv, BOOL wantStencil, PSMetalDrawTemporal *draw) {
+    PSMetalD3D11Slot *color = draw->color;
+    id<MTLTexture> depth = dsv ? dsv->texture : nil;
+    if (PSMetalCanMergeRestore(st, draw->motionPS != nil, color->texture.width, color->texture.height,
+                               depth.width, depth.height)) {
+        unsigned slot = PS_SCALE_PSO_COLOR;
+        if (depth) {
+            switch (dsv->pixelFormat) {
+                case MTLPixelFormatDepth16Unorm: slot = PS_SCALE_PSO_D16; break;
+                case MTLPixelFormatDepth32Float: slot = PS_SCALE_PSO_D32; break;
+                case MTLPixelFormatDepth32Float_Stencil8:
+                    slot = wantStencil ? PS_SCALE_PSO_D32S8_STENCIL : PS_SCALE_PSO_D32S8;
+                    break;
+                default: slot = PS_SCALE_PSO_COUNT; break;
+            }
+        }
+        if (slot < PS_SCALE_PSO_COUNT) {
+            if (depth && !self->_scaleColor[slot]) {
+                @autoreleasepool {
+                    MTLRenderPipelineDescriptor *pd = self->_scaleDesc;
+                    pd.depthAttachmentPixelFormat = dsv->pixelFormat;
+                    pd.stencilAttachmentPixelFormat = wantStencil ? dsv->pixelFormat : 0;
+                    self->_scaleColor[slot] = [self->_device newRenderPipelineStateWithDescriptor:pd error:NULL];
+                }
+            }
+            draw->restorePSO = self->_scaleColor[slot];
+            if (draw->restorePSO) return 1;
+        }
+    }
+    if (!ps_metal_restore_guest_color(self, color, 1)) return 0;
+    ++self->_work.passes.drawRestores;
     return 1;
 }
 
@@ -106,14 +145,15 @@ static BOOL ensureTemporalScaler(PSMetalD3D11 *self, uint32_t sceneW, uint32_t s
     }
 }
 
-static BOOL runTemporalUpscale(PSMetalD3D11 *self, id<MTLTexture> hdr) {
-    if (!self->_temporalScaler || !hdr || !self->_sceneDepthTex ||
+static BOOL runTemporalUpscale(PSMetalD3D11 *self, __unsafe_unretained PSMetalD3D11Slot *hdr) {
+    if (!self->_temporalScaler || !hdr || !hdr->texture || !self->_sceneDepth ||
         !self->_temporalDepthTex || !self->_temporalMotionTex || !self->_temporalOutHdrTex)
         return 0;
-    // End active render pass, resolve pending clears, and close any open blit encoder
-    // before dispatching compute and MetalFX on the same command buffer.
+    // Only the two inputs need their clears now. The tone-map target can
+    // still absorb its clear as a load action after MetalFX.
     ps_metal_end_pass(self);
-    ps_metal_drain_clears(self);
+    PSHandleId inputs[] = {hdr->parentRes, self->_sceneDepth->parentRes};
+    ps_metal_drain_resource_clears(self, inputs, 2);
     ps_metal_end_blit(self);
 
     uint32_t activeW = self->_rt.display_width;
@@ -133,8 +173,12 @@ static BOOL runTemporalUpscale(PSMetalD3D11 *self, id<MTLTexture> hdr) {
         id<MTLCommandBuffer> cb = ps_metal_batch(self);
         id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
         if (!ce) return 0;
+        // The scene passes may have been submitted in an earlier batch.
+        // Keep subsequent texture uploads ordered after both reads here.
+        markTextureRead(self, self->_sceneDepth);
+        markTextureRead(self, hdr);
         [ce setComputePipelineState:self->_temporalMotionCS];
-        [ce setTexture:self->_sceneDepthTex atIndex:0];
+        [ce setTexture:self->_sceneDepth->texture atIndex:0];
         [ce setTexture:self->_temporalDepthTex atIndex:1];
         [ce setTexture:self->_temporalMotionTex atIndex:2];
         [ce setTexture:reproj.useObjects ? self->_objectMotion : self->_dummyTex[2] atIndex:3];
@@ -145,7 +189,7 @@ static BOOL runTemporalUpscale(PSMetalD3D11 *self, id<MTLTexture> hdr) {
         [ce endEncoding];
 
         id<MTLFXTemporalScaler> scaler = self->_temporalScaler;
-        scaler.colorTexture = hdr;
+        scaler.colorTexture = hdr->texture;
         scaler.depthTexture = self->_temporalDepthTex;
         scaler.motionTexture = self->_temporalMotionTex;
         scaler.outputTexture = self->_temporalOutHdrTex;
@@ -220,11 +264,11 @@ BOOL ps_metal_prepare_temporal_draw(
     if (resolving && rtv0Slot && dsvSlot && dsvSlot->texture &&
         rtv0Slot->pixelFormat == MTLPixelFormatRGBA16Float &&
         dsvSlot->pixelFormat == MTLPixelFormatDepth32Float_Stencil8 &&
-        self->_sceneDepthTex != dsvSlot->texture) {
+        self->_sceneDepth != dsvSlot) {
         uint32_t w = (uint32_t)dsvSlot->texture.width, h = (uint32_t)dsvSlot->texture.height;
         if (PSMetalSceneExtent(w, h, activeW, activeH) &&
             rtv0Slot->texture.width == w && rtv0Slot->texture.height == h) {
-            self->_sceneDepthTex = dsvSlot->texture;
+            self->_sceneDepth = dsvSlot;
             self->_sceneW = w;
             self->_sceneH = h;
         }
@@ -257,19 +301,16 @@ BOOL ps_metal_prepare_temporal_draw(
                 }
             }
             BOOL tone = resolving && ps->shader_role == PS_DXBC_ROLE_TONEMAP_PS &&
-                        self->_sceneDepthTex && srv0 && srv0->pixelFormat == MTLPixelFormatRGBA16Float &&
+                        self->_sceneDepth && srv0 && srv0->pixelFormat == MTLPixelFormatRGBA16Float &&
                         srv0->texture.width == self->_sceneW && srv0->texture.height == self->_sceneH;
             if (tone && ensureNativeColor(self, color, td->Width, td->Height) &&
                 ensureTemporalScaler(self, self->_sceneW, self->_sceneH) &&
-                runTemporalUpscale(self, srv0->texture)) {
+                runTemporalUpscale(self, srv0)) {
                 out->overrideSrv0 = self->_temporalOutHdrTex;
-                markTextureRead(self, srv0);
             }
             out->nativeDraw = PSMetalNativeColorDraw(ps, color->nativeStamp != 0, src != nil, out->overrideSrv0 != nil) &&
                               (color->nativeColor || ensureNativeColor(self, color, td->Width, td->Height));
         }
-        // A depth-tested pass must use matching guest dimensions again.
-        if (!out->nativeDraw && color && color->nativeStamp && !ps_metal_restore_guest_color(self, color, 1)) return 0;
     }
     return 1;
 }
@@ -280,7 +321,7 @@ void ps_metal_release_temporal_targets(PSMetalD3D11 *self) {
     self->_temporalDepthTex = nil;
     self->_temporalMotionTex = nil;
     self->_temporalOutHdrTex = nil;
-    self->_sceneDepthTex = nil;
+    self->_sceneDepth = nil;
     self->_objectsWritten = 0;
 }
 
@@ -307,10 +348,13 @@ static int bkPresent(void *u, PSHandleId sc_id, PSHandleId backbuf_id, uint32_t 
     (void)sc_id; (void)sync_interval; (void)flags;
     PSMetalD3D11 *self = (__bridge PSMetalD3D11 *)u;
     ps_metal_end_pass(self);
-    ps_metal_drain_clears(self);
+    ps_metal_drain_present_colors(self);
     // Capture before EndFrame resets the camera marker and before the
     // asynchronous presentation handler can observe a different frame.
     BOOL world = self->_temporal.currHasWorld;
+    unsigned fps = __atomic_load_n(&self->_frameRateLimit, __ATOMIC_RELAXED);
+    uint64_t deadline = 0;
+    self->_work.fps = fps;
     self->_work.scene = world;
     PSMetalD3D11Slot *bb = slotOf(self, backbuf_id);
     id<MTLTexture> bbTex = (bb && bb->texture) ? bb->texture : nil;
@@ -402,17 +446,17 @@ static int bkPresent(void *u, PSHandleId sc_id, PSHandleId backbuf_id, uint32_t 
                 double shown = frame.presentedTime;
                 if (shown > 0) {
                     __atomic_add_fetch(&self->_displayed, 1, __ATOMIC_RELAXED);
-                    @synchronized(self) { PSTimingDisplay(&self->_timing, shown, world); }
+                    @synchronized(self) { PSTimingDisplay(&self->_timing, shown, world, fps); }
                 }
             }];
             ++self->_scheduled;
-            // 15 ms sits cleanly between ProMotion 80 Hz (12.5 ms) and 60 Hz (16.67 ms),
-            // locking steady 60 Hz presentation without slipping to 48 Hz on sub-ms jitter.
+            // Keep Metal's 60 Hz presentation ceiling. Pace the producer
+            // separately so 45 FPS can alternate intervals at 60 or 120 Hz.
             [cb presentDrawable:drawable afterMinimumDuration:0.015];
         } else ++self->_missed;
-        ps_metal_drain_clears(self);
+        ps_metal_drain_present_colors(self);
         ps_metal_commit_batch_internal(self, 0, 1, !hadScene);
-        self->_sceneDepthTex = nil;
+        self->_sceneDepth = nil;
         self->_gammaSource = nil;
         self->_gammaLutTex = nil;
         self->_gammaTarget = 0;
@@ -477,10 +521,22 @@ static int bkPresent(void *u, PSHandleId sc_id, PSHandleId backbuf_id, uint32_t 
                 self->_hasPrevPerf = 1;
 #endif
                 PSTimingSubmit(&self->_timing, submitted, self->_work);
+                deadline = PSFrameDeadline(&self->_pacer, fps, mach_absolute_time(), self->_tickToSeconds);
                 if (thermal >= 0) PSTimingThermal(&self->_timing, (unsigned)thermal);
             }
             self->_work = (PSFrameCost){0};
         }
+    }
+    // The frame is already committed. Let workers stream resources while
+    // the presenting thread sleeps, outside the renderer and timing locks.
+    if (deadline) {
+#ifdef PS_AOT
+        PSRecompD3DBeginWait();
+#endif
+        mach_wait_until(deadline);
+#ifdef PS_AOT
+        PSRecompD3DEndWait();
+#endif
     }
     return 1;
 }
@@ -551,11 +607,17 @@ BOOL ps_metal_attach_output(PSMetalD3D11 *self, CAMetalLayer *output) {
     if (self->_temporalRequested) {
         pd.fragmentFunction = [lib newFunctionWithName:@"screenGammaPS"];
         if (pd.fragmentFunction) self->_screenGamma = [self->_device newRenderPipelineStateWithDescriptor:pd error:&error];
-        pd.fragmentFunction = [lib newFunctionWithName:@"scaleColorPS"];
-        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-        if (pd.fragmentFunction) self->_scaleColor = [self->_device newRenderPipelineStateWithDescriptor:pd error:&error];
-        if (!self->_scaleColor) { ps_metal_set_failure(self, [NSString stringWithFormat:@"Native color pipeline • %@", error]); return 0; }
-        pd.colorAttachments[0].pixelFormat = output.pixelFormat;
+        MTLRenderPipelineDescriptor *scale = [MTLRenderPipelineDescriptor new];
+        scale.vertexFunction = pd.vertexFunction;
+        scale.fragmentFunction = [lib newFunctionWithName:@"scaleColorPS"];
+        scale.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        if (scale.fragmentFunction)
+            self->_scaleColor[PS_SCALE_PSO_COLOR] = [self->_device newRenderPipelineStateWithDescriptor:scale error:&error];
+        if (!self->_scaleColor[PS_SCALE_PSO_COLOR]) {
+            ps_metal_set_failure(self, [NSString stringWithFormat:@"Native color pipeline • %@", error]);
+            return 0;
+        }
+        self->_scaleDesc = scale;
     }
     // Compute unjittered current-to-previous camera motion vectors from raw
     // device depth, blending in depth-matched half-resolution object motion.

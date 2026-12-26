@@ -1,24 +1,39 @@
 #ifndef PEAKSOULS_FRAME_TIMING_H
 #define PEAKSOULS_FRAME_TIMING_H
 #include <stdint.h>
+#include "frame_pacing.h"
 
 // Only sort a snapshot when formatting a report.
 enum { PS_TIMING_WINDOW = 240, PS_HITCH_HISTORY = 4 };
 typedef struct {
     float ms[PS_TIMING_WINDOW];
-    unsigned next, count;
+    unsigned next, count, fps;
     double previous;
 } PSTimingSeries;
+
+// Guest render encoders, excluding presentation and MetalFX internals.
+// Only the first row counts encoders. Draw restores are a subset of standalone
+// restores. Merged restores run inside guest color passes.
+typedef struct {
+    unsigned color, depthOnly, native, clearOnly, restores;
+    unsigned drawRestores, mergedRestores;
+    unsigned backgrounds, toneClears, replacedDepthClears;
+} PSRenderPassCounts;
+
+static inline unsigned PSRenderPassTotal(PSRenderPassCounts p) {
+    return p.color + p.depthOnly + p.native + p.clearOnly + p.restores;
+}
 
 typedef struct {
     double d3d, pipelines, shaders, buffers, waits, drawable;
     double cpuThread, cpuWait, cpuCs, cpuIo, cpuFmod;
     double d3dLock, mainIo, archive, creation;
     uint64_t readBytes, archiveBytes;
-    unsigned reads, writes, textures, newBuffers, scene, hasThreadTime;
+    unsigned reads, writes, textures, newBuffers, scene, hasThreadTime, fps;
     unsigned draws, builds, evictions, allocations, reuses, fences;
     unsigned changed, unchanged, writeMaps;
     uint64_t unchangedBytes, stagedBytes;
+    PSRenderPassCounts passes;
 } PSFrameCost;
 
 // Keep session totals even when title screens replace all the recent samples.
@@ -26,6 +41,7 @@ typedef struct {
     unsigned frames, threadSamples;
     double d3d, cpuThread, cpuCs, waits, drawable;
     uint64_t draws, changed, unchanged, writeMaps, unchangedBytes, stagedBytes;
+    PSRenderPassCounts passes;
 } PSFrameTotals;
 
 typedef struct {
@@ -45,11 +61,12 @@ typedef struct {
     double lastSlow, activeSeconds, firstSerious;
     unsigned frame, recent, bursts, drawableMismatches;
     unsigned thermalSamples[4];
+    unsigned capFrames[PS_FPS_COUNT];
 } PSFrameTiming;
 
 typedef struct {
     double mean, p95, max;
-    unsigned over25;
+    unsigned longIntervals;
 } PSTimingSummary;
 
 static inline void PSTimingAdd(PSTimingSeries *s, double seconds) {
@@ -67,8 +84,14 @@ static inline void PSTimingTick(PSTimingSeries *s, double now) {
 
 // A display interval belongs to gameplay only if both endpoints are world
 // frames. Use the same timestamp boundary as the all-frame series on resume.
-static inline void PSTimingDisplay(PSFrameTiming *t, double shown, int world) {
+static inline void PSTimingDisplay(PSFrameTiming *t, double shown, int world, unsigned fps) {
     if (!(shown > t->displayed.previous)) return;
+    // Display callbacks may lag a settings change by several frames. Start
+    // fresh windows when the first drawable at the new rate actually appears.
+    if (t->displayed.fps != fps) {
+        t->displayed = (PSTimingSeries){.fps = fps};
+        t->worldDisplay = (PSTimingSeries){.fps = fps};
+    }
     if (!t->displayed.previous || !world) t->worldDisplay.previous = 0;
     if (world) PSTimingTick(&t->worldDisplay, shown);
     PSTimingTick(&t->displayed, shown);
@@ -94,7 +117,7 @@ static inline void PSTimingThermal(PSFrameTiming *t, unsigned state) {
 static inline void PSTimingHitch(PSFrameTiming *t, double now, PSFrameCost cost) {
     const PSTimingSeries *s = &t->submitted;
     double gap = now - s->previous;
-    if (gap < 0.030) return;
+    if (gap < 1.8 / (cost.fps ? cost.fps : PS_DEFAULT_FPS)) return;
     if (!t->lastSlow || s->previous - t->lastSlow >= 1.0) {
         for (unsigned i = PS_HITCH_HISTORY - 1; i; --i) t->hitches[i] = t->hitches[i-1];
         t->hitches[0] = (PSHitch){0};
@@ -125,10 +148,21 @@ static inline void PSTimingSubmit(PSFrameTiming *t, double now, PSFrameCost cost
     PSTimingSeries *s = &t->submitted;
     if (!(now > s->previous)) return;
     ++t->frame;
+    ++t->capFrames[PSFrameRateIndex(cost.fps)];
     if (s->previous > 0) {
         PSFrameTotals *sum = cost.scene ? &t->world : &t->other;
         ++sum->frames;
         sum->draws += cost.draws;
+        sum->passes.color += cost.passes.color;
+        sum->passes.depthOnly += cost.passes.depthOnly;
+        sum->passes.native += cost.passes.native;
+        sum->passes.clearOnly += cost.passes.clearOnly;
+        sum->passes.restores += cost.passes.restores;
+        sum->passes.drawRestores += cost.passes.drawRestores;
+        sum->passes.mergedRestores += cost.passes.mergedRestores;
+        sum->passes.backgrounds += cost.passes.backgrounds;
+        sum->passes.toneClears += cost.passes.toneClears;
+        sum->passes.replacedDepthClears += cost.passes.replacedDepthClears;
         sum->d3d += cost.d3d;
         sum->cpuCs += cost.cpuCs;
         sum->waits += cost.waits;
@@ -160,14 +194,19 @@ static inline PSFrameCost PSTimingWorst(const PSFrameTiming *t) {
     return t->costs[worst];
 }
 
+static inline double PSLongFrameMs(unsigned fps) {
+    return 1500.0 / (fps ? fps : PS_DEFAULT_FPS);
+}
+
 static inline PSTimingSummary PSTimingSummarize(const PSTimingSeries *s) {
     PSTimingSummary out = {0};
     if (!s->count) return out;
+    double longFrameMs = PSLongFrameMs(s->fps);
     float sorted[PS_TIMING_WINDOW];
     for (unsigned i = 0; i < s->count; ++i) {
         float value = s->ms[i];
         out.mean += value;
-        out.over25 += value > 25;
+        out.longIntervals += value > longFrameMs;
         unsigned j = i;
         while (j && sorted[j - 1] > value) {
             sorted[j] = sorted[j - 1];

@@ -959,6 +959,12 @@ static void appendFrameTotals(NSMutableString *report, NSString *label, const PS
     [report appendFormat:@"\n%@ constants per frame • %.1f changed, %.1f unchanged (%.1f KiB), %.1f write maps, %.1f KiB staged\n",
         label, sum->changed / n, sum->unchanged / n, sum->unchangedBytes / (1024.0 * n),
         sum->writeMaps / n, sum->stagedBytes / (1024.0 * n)];
+    PSRenderPassCounts p = sum->passes;
+    [report appendFormat:@"%@ passes per frame • %.2f total (%.2f guest color, %.2f depth only, %.2f native, %.2f clear only, %.2f restores), %.3f backgrounds merged, %.3f tone-map clears folded, %.3f depth clears replaced\n",
+        label, PSRenderPassTotal(p) / n, p.color / n, p.depthOnly / n, p.native / n,
+        p.clearOnly / n, p.restores / n, p.backgrounds / n, p.toneClears / n, p.replacedDepthClears / n];
+    [report appendFormat:@"%@ guest restores per frame • %.3f merged with draws, %.3f separate for draws, %.3f for transfers\n",
+        label, p.mergedRestores / n, p.drawRestores / n, (p.restores - p.drawRestores) / n];
 }
 
 @implementation PSMetalD3D11
@@ -969,6 +975,7 @@ static void appendFrameTotals(NSMutableString *report, NSString *label, const PS
     self = [super init];
     if (!self || !device) return nil;
     _device = device;
+    _frameRateLimit = PS_DEFAULT_FPS;
     _outputWidth = outputWidth ? outputWidth : width;
     _outputHeight = outputHeight ? outputHeight : height;
     _temporalRequested = temporal;
@@ -1134,6 +1141,10 @@ static void appendFrameTotals(NSMutableString *report, NSString *label, const PS
     return bytes;
 }
 
+- (void)setFrameRateLimit:(unsigned)fps {
+    __atomic_store_n(&_frameRateLimit, PSFrameRateAt(PSFrameRateIndex(fps)), __ATOMIC_RELAXED);
+}
+
 - (void)setPaused:(BOOL)paused {
     [_submission lock];
     if (__atomic_load_n(&_suspended, __ATOMIC_ACQUIRE) || paused == _paused) {
@@ -1147,6 +1158,7 @@ static void appendFrameTotals(NSMutableString *report, NSString *label, const PS
         @synchronized(self) {
             _timing.displayed.previous = 0;
             _timing.submitted.previous = 0;
+            _pacer = (PSFramePacer){0};
         }
     }
     id<MTLCommandBuffer> pending = paused ? _lastCommitted : nil;
@@ -1225,7 +1237,8 @@ static void appendFrameTotals(NSMutableString *report, NSString *label, const PS
         _movieScreen = nil;
         _temporalMotionCS = nil;
         ps_metal_release_temporal_targets(self);
-        _scaleColor = nil;
+        for (unsigned i = 0; i < PS_SCALE_PSO_COUNT; ++i) _scaleColor[i] = nil;
+        _scaleDesc = nil;
         _gammaSource = nil;
         _gammaLutTex = nil;
 #ifdef PS_AOT
@@ -1282,6 +1295,11 @@ static void appendFrameTotals(NSMutableString *report, NSString *label, const PS
     }
     double meanMS = snapshot.submitted.count ? 1000.0 / snapshot.submitted.count : 0;
     NSMutableString *report = [NSMutableString stringWithCapacity:2048];
+    [report appendString:@"FPS cap • submitted frames"];
+    for (unsigned i = 0; i < PS_FPS_COUNT; ++i)
+        if (snapshot.capFrames[i])
+            [report appendFormat:@", %u at %u FPS", snapshot.capFrames[i], PSFrameRateAt(i)];
+    [report appendString:@"\n"];
     [report appendFormat:@"Resolution • requested %ux%u, backbuffer %ux%u, drawable %ux%u, %u mismatched frames\n",
         _rt.display_width, _rt.display_height, bw, bh, dw, dh, snapshot.drawableMismatches];
     const unsigned *samples = snapshot.thermalSamples;
@@ -1318,8 +1336,9 @@ static void appendFrameTotals(NSMutableString *report, NSString *label, const PS
     appendFrameTotals(report, @"No world", &snapshot.other);
     if (snapshot.worldDisplay.count) {
         PSTimingSummary world = PSTimingSummarize(&snapshot.worldDisplay);
-        [report appendFormat:@"Gameplay display • last %u intervals, %.1f FPS, p95 %.1f ms, %u over 25 ms\n",
-            snapshot.worldDisplay.count, 1000.0 / world.mean, world.p95, world.over25];
+        [report appendFormat:@"Gameplay display • last %u intervals, %.1f FPS, p95 %.1f ms, %u over %.1f ms\n",
+            snapshot.worldDisplay.count, 1000.0 / world.mean, world.p95, world.longIntervals,
+            PSLongFrameMs(snapshot.worldDisplay.fps)];
     }
     if (snapshot.worldGpuBatch.count) {
         PSTimingSummary batches = PSTimingSummarize(&snapshot.worldGpuBatch);
@@ -1327,11 +1346,12 @@ static void appendFrameTotals(NSMutableString *report, NSString *label, const PS
             snapshot.worldGpuBatch.count, batches.mean, batches.p95];
     }
     [report appendFormat:
-        @"Frame timing • %u display intervals, %.1f FPS, %u over 25 ms\n"
+        @"Frame timing • %u display intervals, %.1f FPS, %u over %.1f ms\n"
         "Timing p95/max (ms) • display %.1f/%.1f, submit gap %.1f/%.1f, drawable wait %.1f/%.1f, GPU batch %.1f/%.1f\n"
         "Last %u submit gaps • mean D3D %.2f ms (pipeline %.2f, GPU wait %.2f), %u builds, %u evicted, buffers %u reused / %u new\n"
         "Slowest submit (ms) • %u draws, D3D %.2f, outside D3D ~%.2f (cpu %.2f, wait %.2f, cs %.2f, io %.2f, fmod %.2f), pipelines %.2f (%u builds), shader wait %.2f, buffers %.2f (%u new), GPU wait %.2f (%u fences), drawable %.2f",
-        snapshot.displayed.count, display.mean > 0 ? 1000.0 / display.mean : 0.0, display.over25,
+        snapshot.displayed.count, display.mean > 0 ? 1000.0 / display.mean : 0.0, display.longIntervals,
+        PSLongFrameMs(snapshot.displayed.fps),
         display.p95, display.max, submit.p95, submit.max, drawable.p95, drawable.max, gpu.p95, gpu.max,
         snapshot.submitted.count, d3d * meanMS, pipelines * meanMS, waits * meanMS, builds, evictions, reuses, allocations,
         worst.draws, worst.d3d * 1000, submit.max > worst.d3d * 1000 ? submit.max - worst.d3d * 1000 : 0,
@@ -1339,7 +1359,7 @@ static void appendFrameTotals(NSMutableString *report, NSString *label, const PS
         worst.pipelines * 1000, worst.builds, worst.shaders * 1000, worst.buffers * 1000, worst.allocations,
         worst.waits * 1000, worst.fences, worst.drawable * 1000];
     if (snapshot.bursts) {
-        [report appendFormat:@"\nHitches • %u bursts >=30 ms, latest first. BDT peak marks the longest gap near archive reads during world rendering.", snapshot.bursts];
+        [report appendFormat:@"\nHitches • %u bursts >=1.8 frame intervals, latest first. BDT peak marks the longest gap near archive reads during world rendering.", snapshot.bursts];
         unsigned peakFrame = snapshot.scenePeak.frame;
         for (unsigned i = 0; i <= PS_HITCH_HISTORY; ++i) {
             BOOL extra = i == PS_HITCH_HISTORY;

@@ -59,8 +59,15 @@ static void await_waiters(unsigned expected) {
     for (;;) {
         unsigned count = 0;
         ps_mutex_lock(&g_sync_lock);
-        for (PendingWait *w = pending_waits; w; w = w->next)
-            if (w->result == 0x102u) ++count;
+        for (unsigned i = 1; i < MAX_HANDLES; ++i) {
+            WaitLink *prev = NULL;
+            for (WaitLink *p = wait_queues[i].head; p; p = p->next) {
+                assert(p->prev == prev);
+                prev = p;
+                if (p->wait->result == WAIT_TIMEOUT && handle_index(p->wait->handles[0]) == i) ++count;
+            }
+            assert(prev == wait_queues[i].tail);
+        }
         ps_mutex_unlock(&g_sync_lock);
         if (count == expected) return;
         assert(GetTickCount() - start < 2000);
@@ -134,10 +141,50 @@ static void test_targeted_waits(void) {
         assert(GetExitCodeThread(threads[i], &code) && code == 0);
         CloseHandle(threads[i]);
     }
-    assert(!pending_waits && wait_tail == &pending_waits);
+    await_waiters(0);
     c.rcx = sem; K(CloseHandle);
     c.rcx = gate; K(CloseHandle);
     c.rcx = unrelated; K(CloseHandle);
+}
+
+static void test_wait_queue_unlink(void) {
+    CPU c = {0};
+    uint64_t hs[64];
+    for (unsigned i = 0; i < 64; ++i) {
+        K(CreateEventW);
+        hs[i] = c.rax;
+        assert(handle_index(hs[i]));
+    }
+    // Timeouts must unlink even the last slot of a maximum-size wait.
+    assert(wait_handles_impl(64, hs, 0, 1, NULL, 1, 0, 0) == WAIT_TIMEOUT);
+    for (unsigned i = 0; i < 64; ++i) {
+        WaitQueue *q = &wait_queues[handle_index(hs[i])];
+        assert(!q->head && !q->tail);
+    }
+    // Complete the middle waiter through its second handle. The first
+    // handle still has two waiters and must release them in FIFO order.
+    WaitArgs args[3] = {{{hs[0]}, 1, 0}, {{hs[0], hs[1]}, 2, 0}, {{hs[0]}, 1, 0}};
+    HANDLE threads[3];
+    for (unsigned i = 0; i < 3; ++i) {
+        threads[i] = CreateThread(NULL, 0, run_wait, &args[i], 0, NULL);
+        assert(threads[i]);
+        await_waiters(i + 1);
+    }
+    c.rcx = hs[1]; K(SetEvent);
+    DWORD code;
+    assert(WaitForSingleObject(threads[1], 2000) == WAIT_OBJECT_0);
+    assert(GetExitCodeThread(threads[1], &code) && code == 1);
+    await_waiters(2);
+    c.rcx = hs[0]; K(SetEvent);
+    assert(WaitForSingleObject(threads[0], 2000) == WAIT_OBJECT_0);
+    assert(WaitForSingleObject(threads[2], 0) == WAIT_TIMEOUT);
+    K(SetEvent);
+    assert(WaitForSingleObject(threads[2], 2000) == WAIT_OBJECT_0);
+    for (unsigned i = 0; i < 3; ++i) CloseHandle(threads[i]);
+    await_waiters(0);
+    for (unsigned i = 0; i < 64; ++i) {
+        c.rcx = hs[i]; K(CloseHandle);
+    }
 }
 
 static unsigned locale_calls;
@@ -152,6 +199,7 @@ void test_recomp_win32(void) {
     test_pulse(0);
     test_pulse(1);
     test_targeted_waits();
+    test_wait_queue_unlink();
 
     CPU c = {0};
     PSRecompThreadState state = {0};

@@ -88,16 +88,21 @@ PS_MOTION_MATH
 #define PS_MOTION_STRING_IMPL(...) #__VA_ARGS__
 #define PS_MOTION_STRING(...) PS_MOTION_STRING_IMPL(__VA_ARGS__)
 
+static inline int PSMetalSingleColorTarget(const PSD3D11PipelineState *draw) {
+    if (!draw->rtv_count || !draw->rtv[0]) return 0;
+    for (unsigned i = 1; i < draw->rtv_count && i < PS_D3D11_MAX_RTV; ++i)
+        if (draw->rtv[i]) return 0;
+    return 1;
+}
+
 static inline int PSMetalVelocityTarget(const PSD3D11Tex2DDesc *desc,
                                         const PSD3D11PipelineState *draw,
                                         uint32_t activeW, uint32_t activeH) {
     // Both projection matrices (b0/b3) and both object palettes (b12/b13)
     // must be bound. Unbound D3D constants read as zero, not valid history.
     if (!draw->vs_cb[0] || !draw->vs_cb[3] || !draw->vs_cb[12] || !draw->vs_cb[13]) return 0;
-    if (!desc || !draw->rtv_count || !draw->rtv[0] || desc->Format != PS_FMT_R8G8B8A8_UNORM ||
+    if (!desc || !PSMetalSingleColorTarget(draw) || desc->Format != PS_FMT_R8G8B8A8_UNORM ||
         desc->ArraySize != 1 || desc->MipLevels != 1 || desc->SampleCount != 1) return 0;
-    for (unsigned i = 1; i < draw->rtv_count && i < PS_D3D11_MAX_RTV; ++i)
-        if (draw->rtv[i]) return 0;
     return desc->Width == ((activeW + 3u) & ~3u) / 2u &&
            desc->Height == ((activeH + 3u) & ~3u) / 2u;
 }
@@ -146,11 +151,18 @@ static inline uint32_t PSMetalNativeExtent(uint32_t backing, uint32_t active, ui
 static inline int PSMetalCanComposite(const PSD3D11PipelineState *draw,
                                       const PSD3D11DepthStencilDesc *ds,
                                       const PSDxbcShaderInfo *ps) {
-    if (!ps || ps->writes_depth || !draw->rtv_count || !draw->rtv[0]) return 0;
+    if (!ps || ps->writes_depth || !PSMetalSingleColorTarget(draw)) return 0;
     if (draw->dsv && (!ds || ds->DepthEnable || ds->StencilEnable)) return 0;
-    for (unsigned i = 1; i < draw->rtv_count && i < PS_D3D11_MAX_RTV; ++i)
-        if (draw->rtv[i]) return 0;
     return 1;
+}
+
+// The scale triangle must cover the entire guest texture before the first
+// guest draw, including padding outside its viewport. Motion adds a second RTV.
+static inline int PSMetalCanMergeRestore(const PSD3D11PipelineState *draw, int motion,
+                                          uint32_t width, uint32_t height,
+                                          uint32_t depthWidth, uint32_t depthHeight) {
+    if (motion || !PSMetalSingleColorTarget(draw) || !width || !height) return 0;
+    return !draw->dsv || (width == depthWidth && height == depthHeight);
 }
 
 // Native contents belong to the texture resource shared by its RTV and SRV.
@@ -159,6 +171,12 @@ static inline int PSMetalNativeColorDraw(const PSDxbcShaderInfo *ps, int targetN
                                           int sourceNative, int resolvedHdr) {
     return targetNative || resolvedHdr || ps->shader_role == PS_DXBC_ROLE_UI_PS ||
            (sourceNative && (ps->srv_mask & 1u));
+}
+
+// A first blended draw can expose guest pixels behind the UI. A clear or
+// the resolved tone map already supplies the starting color for that pass.
+static inline int PSMetalNeedsNativeBackground(int targetNative, int resolvedHdr, int hasClear) {
+    return !targetNative && !resolvedHdr && !hasClear;
 }
 
 static inline int PSMetalGammaDraw(const PSDxbcShaderInfo *ps) {

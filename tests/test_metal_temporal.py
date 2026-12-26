@@ -224,14 +224,27 @@ int main(void) {
     assert(!PSMetalCanComposite(&draw, NULL, &ui));
     ds.DepthEnable = 1;
     assert(!PSMetalCanComposite(&draw, &ds, &ui));
+    // The guest pass can restore its own padded color before applying
+    // depth/stencil tests or a partial guest viewport.
+    draw.vp_count = 1;
+    draw.vp[0].Width = 1311;
+    draw.vp[0].Height = 603;
+    assert(PSMetalCanMergeRestore(&draw, 0, 1312, 604, 1312, 604));
+    assert(!PSMetalCanMergeRestore(&draw, 0, 1312, 604, 1311, 604));
+    assert(!PSMetalCanMergeRestore(&draw, 0, 1312, 604, 1312, 603));
+    assert(!PSMetalCanMergeRestore(&draw, 0, 1312, 604, 0, 0));
+    assert(!PSMetalCanMergeRestore(&draw, 1, 1312, 604, 1312, 604));
     ds.DepthEnable = 0;
     ds.StencilEnable = 1;
     assert(!PSMetalCanComposite(&draw, &ds, &ui));
+    assert(PSMetalCanMergeRestore(&draw, 0, 1312, 604, 1312, 604));
     draw.dsv = 0;
     assert(PSMetalCanComposite(&draw, NULL, &tone));
     draw.rtv_count = 2;
+    assert(PSMetalCanMergeRestore(&draw, 0, 1312, 604, 0, 0));
     draw.rtv[1] = 3;
     assert(!PSMetalCanComposite(&draw, NULL, &tone));
+    assert(!PSMetalCanMergeRestore(&draw, 0, 1312, 604, 0, 0));
     int menu = PSMetalNativeColorDraw(&ui, 0, 0, 0);
     int scene = PSMetalNativeColorDraw(&tone, 0, 0, 1);
     assert(menu && scene);
@@ -240,6 +253,12 @@ int main(void) {
     assert(PSMetalNativeColorDraw(&quad, 0, menu, 0));
     assert(PSMetalNativeColorDraw(&quad, 0, scene, 0));
     assert(!PSMetalNativeColorDraw(&quad, 0, 0, 0)); // unrelated same-size RT
+    // Only the first blended native draw needs to bring across guest pixels.
+    assert(PSMetalNeedsNativeBackground(0, 0, 0));
+    assert(!PSMetalNeedsNativeBackground(menu, 0, 0)); // load prior UI
+    assert(!PSMetalNeedsNativeBackground(0, scene, 0)); // resolved HDR
+    assert(!PSMetalNeedsNativeBackground(0, 0, 1)); // full color clear
+    assert(!PSMetalNeedsNativeBackground(0, scene, 1));
     assert(PSMetalGammaDraw(&gamma));
     gamma.ld_srv_mask = 0;
     assert(!PSMetalGammaDraw(&gamma));

@@ -63,11 +63,14 @@ uint64_t ps_alloc_handle_locked(int kind) {
     return ~0ULL;
 }
 
+static inline unsigned handle_index(uint64_t h) {
+    uint64_t offset = h - HANDLE_BASE;
+    return offset < MAX_HANDLES * 4ULL && !(offset & 3u) ? (unsigned)(offset >> 2) : 0;
+}
+
 GuestHandle *ps_get_handle_locked(uint64_t h) {
-    if (h < HANDLE_BASE || ((h - HANDLE_BASE) & 3ULL)) return NULL;
-    uint64_t idx = (h - HANDLE_BASE) / 4ULL;
-    if (idx == 0 || idx >= MAX_HANDLES || g_handles[idx].kind == H_FREE) return NULL;
-    return &g_handles[idx];
+    unsigned idx = handle_index(h);
+    return idx && g_handles[idx].kind != H_FREE ? &g_handles[idx] : NULL;
 }
 
 // ---------------- Real Critical Section Table ----------------
@@ -539,19 +542,60 @@ static void handle_acquire_locked(GuestHandle *gh, uint32_t tid) {
     }
 }
 
-// Entries live on waiting threads' stacks and are linked only under g_sync_lock.
-// A pulse must complete eligible waits before the event is reset.
+// Each blocked call has one result, even when it waits on multiple handles.
+// Link it into each handle's FIFO under g_sync_lock for the duration of the wait.
 typedef struct PendingWait {
-    struct PendingWait *next;
-    struct PendingWait **prev;
     const uint64_t *handles;
     uint32_t count, tid, result;
     int all;
     PSCond *ready;
 } PendingWait;
-static PendingWait *pending_waits;
-static PendingWait **wait_tail = &pending_waits;
+
+typedef struct WaitLink {
+    struct WaitLink *prev, *next;
+    PendingWait *wait;
+} WaitLink;
+typedef struct { WaitLink *head, *tail; } WaitQueue;
+static WaitQueue wait_queues[MAX_HANDLES];
 static _Atomic uint32_t g_wait_all_count;
+
+static void signal_all_waiters_locked(void) {
+    // Shutdown is the only broadcast. Signal each multi-handle wait once.
+    for (unsigned i = 1; i < MAX_HANDLES; ++i) {
+        for (WaitLink *p = wait_queues[i].head; p; p = p->next) {
+            if (handle_index(p->wait->handles[0]) == i) ps_cond_signal(p->wait->ready);
+        }
+    }
+}
+
+static void block_on_handles_locked(PendingWait *w, uint64_t deadline, uint64_t now) {
+    // The caller validated all handles and bounded count to 1..64. Allocate
+    // links only for blocking waits, with no allocation on the signal path.
+    WaitLink links[w->count];
+    for (unsigned i = 0; i < w->count; ++i) {
+        WaitQueue *q = &wait_queues[handle_index(w->handles[i])];
+        WaitLink *p = &links[i];
+        *p = (WaitLink){.prev = q->tail, .wait = w};
+        if (q->tail) q->tail->next = p;
+        else q->head = p;
+        q->tail = p;
+    }
+    while (!PSAOTCancelled() && (!deadline || now < deadline)) {
+        ps_cond_wait_ns(w->ready, &g_sync_lock, deadline ? deadline - now : UINT64_MAX);
+        if (w->result != 0x102u) break;
+        if (deadline) now = host_monotonic_ns();
+    }
+    // Remove every link on completion, timeout or cancellation before the
+    // stack storage goes out of scope.
+    for (unsigned i = 0; i < w->count; ++i) {
+        WaitQueue *q = &wait_queues[handle_index(w->handles[i])];
+        WaitLink *p = &links[i];
+        if (p->prev) p->prev->next = p->next;
+        else q->head = p->next;
+        if (p->next) p->next->prev = p->prev;
+        else q->tail = p->prev;
+    }
+}
 
 static int try_wait_locked(PendingWait *w) {
     for (uint32_t i = 0; i < w->count; ++i) {
@@ -583,16 +627,11 @@ static int try_wait_locked(PendingWait *w) {
 // (eliminating wait-morph lock bounce across worker wakeups).
 unsigned ps_notify_handle_collect_locked(uint64_t handle, PSCond *out[PS_WAKE_BATCH_MAX]) {
     unsigned n = 0;
-    for (PendingWait *w = pending_waits; w; w = w->next) {
-        if (w->result != 0x102u) continue;
-        for (uint32_t i = 0; i < w->count; ++i) {
-            if (w->handles[i] != handle) continue;
-            if (try_wait_locked(w)) {
-                if (out && n < PS_WAKE_BATCH_MAX) out[n++] = w->ready;
-                else ps_cond_signal(w->ready);
-            }
-            break;
-        }
+    for (WaitLink *p = wait_queues[handle_index(handle)].head; p; p = p->next) {
+        PendingWait *w = p->wait;
+        if (w->result != 0x102u || !try_wait_locked(w)) continue;
+        if (out && n < PS_WAKE_BATCH_MAX) out[n++] = w->ready;
+        else ps_cond_signal(w->ready);
     }
     return n;
 }
@@ -608,10 +647,9 @@ static uint32_t wait_handles_impl(uint32_t count, const uint64_t *hs, int wait_a
 #endif
     // Lock-free fast path for signaled single-event waits (covers both manual-reset
     // and uncontended auto-reset events without touching the global g_sync_lock).
-    if (count == 1 && !atomic_load_explicit(&g_wait_all_count, memory_order_acquire) &&
-        hs[0] >= HANDLE_BASE && !((hs[0] - HANDLE_BASE) & 3ULL)) {
-        uint64_t idx = (hs[0] - HANDLE_BASE) >> 2;
-        if (idx > 0 && idx < MAX_HANDLES && ps_event_try_acquire(&g_handles[idx])) {
+    if (count == 1 && !atomic_load_explicit(&g_wait_all_count, memory_order_acquire)) {
+        unsigned idx = handle_index(hs[0]);
+        if (idx && ps_event_try_acquire(&g_handles[idx])) {
 #ifdef __APPLE__
             if (ts && timeout_ms) {
                 ++ts->cpu_usage.imm_waits;
@@ -681,23 +719,7 @@ static uint32_t wait_handles_impl(uint32_t count, const uint64_t *hs, int wait_a
             w.ready = &stack_cv;
             own_cv = 1;
         }
-        w.prev = wait_tail;
-        *wait_tail = &w;
-        wait_tail = &w.next;
-        for (;;) {
-            if (PSAOTCancelled()) break;
-            uint64_t rem_ns = UINT64_MAX;
-            if (deadline) {
-                if (last_now >= deadline) break;
-                rem_ns = deadline - last_now;
-            }
-            ps_cond_wait_ns(w.ready, &g_sync_lock, rem_ns);
-            if (w.result != 0x102u) break;
-            if (deadline) last_now = host_monotonic_ns();
-        }
-        *w.prev = w.next;
-        if (w.next) w.next->prev = w.prev;
-        else wait_tail = w.prev;
+        block_on_handles_locked(&w, deadline, last_now);
         if (own_cv) ps_cond_destroy(&stack_cv);
     }
     ps_mutex_unlock(&g_sync_lock);
@@ -959,9 +981,7 @@ static void run_guest_worker(uint64_t handle) {
         if (gh->thread_closed) gh->kind = H_FREE;
     }
     if (PSAOTCancelled()) {
-        for (PendingWait *w = pending_waits; w; w = w->next) {
-            ps_cond_signal(w->ready);
-        }
+        signal_all_waiters_locked();
         ps_cond_broadcast(&g_sync_cond);
     }
     ps_mutex_unlock(&g_sync_lock);
@@ -1182,9 +1202,7 @@ int PSRecompStopWorkers(unsigned timeout_ms) {
     for (;;) {
         if (atomic_load(&g_active_workers) == 0) return 1;
         ps_mutex_lock(&g_sync_lock);
-        for (PendingWait *w = pending_waits; w; w = w->next) {
-            ps_cond_signal(w->ready);
-        }
+        signal_all_waiters_locked();
         ps_cond_broadcast(&g_sync_cond);
         ps_mutex_unlock(&g_sync_lock);
         ps_mutex_lock(&g_sleep_lock);
@@ -1226,8 +1244,7 @@ void ps_recomp_sync_reset(void) {
             }
         }
         memset(g_handles, 0, sizeof g_handles);
-        pending_waits = NULL;
-        wait_tail = &pending_waits;
+        memset(wait_queues, 0, sizeof wait_queues);
         ps_mutex_unlock(&g_sync_lock);
 
         ps_fast_lock(&g_cs_lock);

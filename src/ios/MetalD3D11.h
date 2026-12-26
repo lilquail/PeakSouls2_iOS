@@ -11,6 +11,7 @@
 - (BOOL)supportsBC;
 - (uint32_t)cachedPipelineCount;
 - (BOOL)attachOutput:(CAMetalLayer *)output;
+- (void)setFrameRateLimit:(unsigned)fps;
 - (void)requestWidth:(uint32_t)width height:(uint32_t)height completion:(void (^)(BOOL applied))completion;
 - (NSString *)failure;
 - (NSString *)displayReport;

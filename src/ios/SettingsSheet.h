@@ -17,6 +17,7 @@
 @property(readonly) unsigned preset;
 @property(readonly) unsigned percent;
 @property(readonly) PSRenderSize renderSize;
+@property(readonly) unsigned frameRate;
 @end
 #endif
 

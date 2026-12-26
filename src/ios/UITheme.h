@@ -1,6 +1,7 @@
 #pragma once
 #import "Platform.h"
 #include "render_size.h"
+#include "frame_pacing.h"
 #include "../recomp/scholar_input.h"
 
 // Shared Dark Souls II: Scholar of the First Sin palette (hammered pewter/iron
@@ -177,6 +178,13 @@ static inline unsigned PSPrefRenderScale(void) {
     return i >= 0 && i < PS_SCALE_COUNT ? (unsigned)i : PS_720P;
 }
 static inline BOOL PSPrefTemporalUpscale(void) { return PSPrefBool(@"PSPrefTemporalUpscale", 0); }
+static inline unsigned PSPrefFrameRate(void) {
+    NSInteger value = [[NSUserDefaults standardUserDefaults] integerForKey:@"PSPrefFrameRate"];
+    return PSFrameRateAt(PSFrameRateIndex((unsigned)value));
+}
+static inline void PSSaveFrameRate(unsigned fps) {
+    [[NSUserDefaults standardUserDefaults] setInteger:fps forKey:@"PSPrefFrameRate"];
+}
 static inline unsigned PSPrefCustomPercent(void) {
     NSInteger value = [[NSUserDefaults standardUserDefaults] integerForKey:@"PSPrefCustomPercent"];
     return value > 0 && value <= 100 ? (unsigned)value : 50u;

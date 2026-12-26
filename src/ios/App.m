@@ -311,7 +311,7 @@ static void psUncaughtException(NSException *exc) {
 - (void)applyGameDisplay {
     if (!displayMenu || !launching) return;
     PSRenderSize next = displayMenu.renderSize;
-    unsigned preset = displayMenu.preset, percent = displayMenu.percent;
+    unsigned preset = displayMenu.preset, percent = displayMenu.percent, fps = displayMenu.frameRate;
     [self closeGameDisplay];
     __weak PSController *owner = self;
     __weak PSGameFolder *attempt = launching;
@@ -325,6 +325,8 @@ static void psUncaughtException(NSException *exc) {
             return;
         }
         PSSaveRenderScale(preset, percent);
+        PSSaveFrameRate(fps);
+        [controller->launching->renderer setFrameRateLimit:fps];
         controller->renderSize = next;
         controller->outputSize = PSPrefTemporalUpscale() ? controller->nativeSize : next;
         PSAOTLogLine("display", PSRenderSizeLabel(next, controller->outputSize).UTF8String);
@@ -407,6 +409,7 @@ static void psUncaughtException(NSException *exc) {
                                                      width:renderSize.width height:renderSize.height
                                                outputWidth:outputSize.width outputHeight:outputSize.height
                                                   temporal:temporal];
+    [attempt->renderer setFrameRateLimit:PSPrefFrameRate()];
     if (![attempt->renderer attachOutput:(CAMetalLayer *)gameView.layer]) return;
     gameSurface=[UIView new];
     gameSurface.backgroundColor=[UIColor colorWithRed:0 green:0 blue:0 alpha:1];

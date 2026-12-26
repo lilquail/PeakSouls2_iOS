@@ -11,6 +11,7 @@ enum { CLOCK_REALTIME=0, CLOCK_PROCESS_CPUTIME_ID=12 };
 // With Xcode prefer Apple's headers. Windows only needs the public declarations
 // used by this probe. All the implementations are supplied by the device.
 #if __has_include(<UIKit/UIKit.h>)
+#include <mach/mach_time.h>
 #import <UIKit/UIKit.h>
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
@@ -869,6 +870,8 @@ enum {
 @end
 extern id<MTLDevice> MTLCreateSystemDefaultDevice(void) __attribute__((ns_returns_retained));
 extern double CACurrentMediaTime(void);
+extern uint64_t mach_absolute_time(void);
+extern int mach_wait_until(uint64_t deadline);
 @interface CAMetalLayer : CALayer
 @property(strong) id<MTLDevice> device;
 @property BOOL framebufferOnly;

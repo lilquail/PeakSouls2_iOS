@@ -159,6 +159,8 @@ typedef struct {
     unsigned vertex, fragment, noOutput, topology, pipeline, encoder, depth;
 } PSDrawFailures;
 
+enum { PS_SCALE_PSO_COLOR, PS_SCALE_PSO_D16, PS_SCALE_PSO_D32, PS_SCALE_PSO_D32S8, PS_SCALE_PSO_D32S8_STENCIL, PS_SCALE_PSO_COUNT };
+
 @interface PSMetalD3D11 () {
 @package
     PSD3D11Runtime      _rt;
@@ -225,8 +227,11 @@ typedef struct {
     id<MTLCommandBuffer> _lastCommitted;
     BOOL _paused;
     unsigned _inFlight;
+    unsigned _frameRateLimit;
+    PSFramePacer _pacer;
     id<MTLRenderPipelineState> _screen;
-    id<MTLRenderPipelineState> _screenGamma, _scaleColor;
+    id<MTLRenderPipelineState> _screenGamma, _scaleColor[PS_SCALE_PSO_COUNT];
+    MTLRenderPipelineDescriptor *_scaleDesc;
     id<MTLRenderPipelineState> _movieScreen;
     id<MTLComputePipelineState> _temporalMotionCS;
     id<MTLTexture> _objectMotion;
@@ -240,7 +245,8 @@ typedef struct {
     PSMetalTemporalState _temporal;
     id<MTLFXTemporalScaler> _temporalScaler;
     id<MTLTexture> _temporalDepthTex, _temporalMotionTex;
-    id<MTLTexture> _temporalOutHdrTex, _sceneDepthTex;
+    id<MTLTexture> _temporalOutHdrTex;
+    PSMetalD3D11Slot *_sceneDepth;
     id<MTLTexture> _gammaSource, _gammaLutTex;
     PSHandleId _gammaTarget;
     BOOL _gammaHasWorld;
@@ -382,19 +388,25 @@ BOOL ps_metal_get_or_build_pso(
 
 // ---- Backend (MetalD3D11Backend.m) Internal Helpers ----
 void ps_metal_drain_clears(PSMetalD3D11 *self);
+void ps_metal_drain_present_colors(PSMetalD3D11 *self);
+void ps_metal_drain_resource_clears(PSMetalD3D11 *self, const PSHandleId *resources, unsigned count);
 void ps_metal_backend_bind(PSD3D11Backend *bk);
 
 typedef struct {
     __unsafe_unretained id<MTLFunction> motionVS;
     __unsafe_unretained id<MTLFunction> motionPS;
     __unsafe_unretained id<MTLTexture> overrideSrv0;
+    __unsafe_unretained id<MTLRenderPipelineState> restorePSO;
     __unsafe_unretained PSMetalD3D11Slot *color;
     BOOL nativeDraw;
     BOOL samplesWorld;
 } PSMetalDrawTemporal;
 
 // ---- Present (MetalD3D11Present.m) Internal Helpers ----
-BOOL ps_metal_scale_color(PSMetalD3D11 *self, id<MTLTexture> src, id<MTLTexture> dst);
+void ps_metal_encode_scale_color(id<MTLRenderPipelineState> pipeline, id<MTLRenderCommandEncoder> enc,
+                                 id<MTLTexture> src);
+BOOL ps_metal_prepare_guest_restore(PSMetalD3D11 *self, const PSD3D11PipelineState *st,
+                                    PSMetalD3D11Slot *dsv, BOOL wantStencil, PSMetalDrawTemporal *draw);
 BOOL ps_metal_restore_guest_color(PSMetalD3D11 *self, PSMetalD3D11Slot *res, BOOL willWrite);
 BOOL ps_metal_prepare_temporal_draw(
     __unsafe_unretained PSMetalD3D11 *self, const PSD3D11PipelineState *st,

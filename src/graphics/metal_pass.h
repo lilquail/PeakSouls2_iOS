@@ -45,6 +45,15 @@ static inline int PSMetalHasPendingClears(const PSMetalClears *pending) {
     return pending->count != 0 || pending->depthCount != 0;
 }
 
+// Presentation reads color only. Depth and stencil remain private to the
+// renderer until an attachment, resource access or explicit flush needs them.
+static inline void PSMetalExtractPresentColors(PSMetalClears *pending, PSMetalClears *out) {
+    out->count = pending->count;
+    out->depthCount = 0;
+    for (unsigned i = 0; i < pending->count; ++i) out->colors[i] = pending->colors[i];
+    pending->count = 0;
+}
+
 static inline PSMetalTargets PSMetalDrawTargets(const PSD3D11PipelineState *state) {
     PSMetalTargets out = {0};
     out.dsv = state->dsv;
@@ -93,23 +102,28 @@ static inline int PSMetalQueueColor(PSMetalClears *pending, PSHandleId view, con
     return 1;
 }
 
-static inline int PSMetalQueueDepth(PSMetalClears *pending, PSHandleId view,
-                                    uint32_t flags, float depth, uint8_t stencil) {
+typedef enum {
+    PS_METAL_QUEUE_FULL, PS_METAL_DEPTH_QUEUED, PS_METAL_DEPTH_REPLACED
+} PSMetalDepthQueueResult;
+
+static inline PSMetalDepthQueueResult PSMetalQueueDepth(PSMetalClears *pending, PSHandleId view,
+                                                         uint32_t flags, float depth, uint8_t stencil) {
     for (unsigned i = 0; i < pending->depthCount; i++) {
         if (pending->depths[i].dsv == view) {
+            uint32_t preserved = pending->depths[i].flags & ~flags;
             pending->depths[i].flags |= flags;
             if (flags & PS_D3D_CLEAR_DEPTH) pending->depths[i].depth = depth;
             if (flags & PS_D3D_CLEAR_STENCIL) pending->depths[i].stencil = stencil;
-            return 1;
+            return preserved ? PS_METAL_DEPTH_QUEUED : PS_METAL_DEPTH_REPLACED;
         }
     }
-    if (pending->depthCount >= PS_METAL_MAX_DSV_CLEARS) return 0;
+    if (pending->depthCount >= PS_METAL_MAX_DSV_CLEARS) return PS_METAL_QUEUE_FULL;
     PSMetalDepthClear *d = &pending->depths[pending->depthCount++];
     d->dsv = view;
     d->flags = flags;
     d->depth = (flags & PS_D3D_CLEAR_DEPTH) ? depth : 1.0f;
     d->stencil = (flags & PS_D3D_CLEAR_STENCIL) ? stencil : 0u;
-    return 1;
+    return PS_METAL_DEPTH_QUEUED;
 }
 
 typedef int (*PSMetalClearMatchFn)(PSHandleId view, int isDepth, const void *ctx);
@@ -149,5 +163,48 @@ static inline int PSMetalMatchTargets(PSHandleId view, int isDepth, const void *
 static inline unsigned PSMetalExtractClears(PSMetalClears *pending, const PSMetalTargets *targets,
                                             PSMetalClears *out) {
     return PSMetalPartitionClears(pending, PSMetalMatchTargets, targets, out);
+}
+
+static inline PSHandleId PSMetalViewResource(const PSD3D11Runtime *rt, PSHandleId view) {
+    const PSD3D11Object *o = PSD3D11GetObject(rt, view);
+    return (o && o->parent) ? o->parent : view;
+}
+
+// Distinct views can overlap only part of the parent texture. Preserve the
+// older write before accepting a new clear through a different view.
+static inline int PSMetalHasDepthAlias(const PSD3D11Runtime *rt, const PSMetalClears *pending,
+                                       PSHandleId view, PSHandleId resource) {
+    for (unsigned i = 0; i < pending->depthCount; ++i) {
+        PSHandleId other = pending->depths[i].dsv;
+        if (other != view && PSMetalViewResource(rt, other) == resource) return 1;
+    }
+    return 0;
+}
+
+static inline int PSMetalTargetsUseResource(const PSD3D11Runtime *rt, const PSMetalTargets *targets,
+                                            PSHandleId resource) {
+    if (!resource) return 0;
+    if (targets->dsv && PSMetalViewResource(rt, targets->dsv) == resource) return 1;
+    for (unsigned i = 0; i < PS_D3D11_MAX_RTV; ++i)
+        if (targets->rtv[i] && PSMetalViewResource(rt, targets->rtv[i]) == resource) return 1;
+    return 0;
+}
+
+typedef struct {
+    const PSD3D11Runtime *rt;
+    const PSMetalTargets *targets;
+    const PSHandleId *resources;
+    unsigned count;
+} PSMetalClearConflicts;
+
+// Reads must observe clears through any view of the same resource. Only an
+// exact attachment match can defer its clear to the next pass's load action.
+static inline int PSMetalMatchConflict(PSHandleId view, int isDepth, const void *context) {
+    const PSMetalClearConflicts *ctx = (const PSMetalClearConflicts *)context;
+    PSHandleId resource = PSMetalViewResource(ctx->rt, view);
+    for (unsigned i = 0; i < ctx->count; ++i)
+        if (ctx->resources[i] == resource) return 1;
+    return ctx->targets && !PSMetalMatchTargets(view, isDepth, ctx->targets) &&
+           PSMetalTargetsUseResource(ctx->rt, ctx->targets, resource);
 }
 #endif

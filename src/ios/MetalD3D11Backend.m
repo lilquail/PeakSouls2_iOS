@@ -149,45 +149,13 @@ static id<MTLTexture> dummyForSrv(PSMetalD3D11 *self, const PSDxbcShaderInfo *in
     return self->_dummyTex[idx];
 }
 
-static PSHandleId resOfView(PSMetalD3D11 *self, PSHandleId view_id) {
-    const PSD3D11Object *o = PSD3D11GetObject(&self->_rt, view_id);
-    return (o && o->parent) ? o->parent : view_id;
-}
-
-static BOOL targetsUseRes(PSMetalD3D11 *self, const PSMetalTargets *targets, PSHandleId res_id) {
-    if (!res_id) return 0;
-    if (targets->dsv && resOfView(self, targets->dsv) == res_id) return 1;
-    for (unsigned i = 0; i < PS_D3D11_MAX_RTV; ++i)
-        if (targets->rtv[i] && resOfView(self, targets->rtv[i]) == res_id) return 1;
-    return 0;
-}
-
 static void drainClearsSubset(PSMetalD3D11 *self, PSMetalClears *clear);
 
-typedef struct {
-    __unsafe_unretained PSMetalD3D11 *self;
-    const PSMetalTargets *targets;
-    const PSHandleId *res;
-    unsigned resCount;
-} PSClearMatchCtx;
-
-static int clearMatchesConflict(PSHandleId view, int isDepth, const void *ctxPtr) {
-    const PSClearMatchCtx *ctx = (const PSClearMatchCtx *)ctxPtr;
-    PSHandleId r = resOfView(ctx->self, view);
-    if (ctx->targets) {
-        BOOL exact = isDepth ? (view == ctx->targets->dsv) : PSMetalHasColor(ctx->targets, view);
-        if (!exact && targetsUseRes(ctx->self, ctx->targets, r)) return 1;
-    }
-    for (unsigned i = 0; i < ctx->resCount; ++i)
-        if (ctx->res[i] == r) return 1;
-    return 0;
-}
-
-static void drainClearsForRes(PSMetalD3D11 *self, PSHandleId res_id) {
-    if (!res_id || !PSMetalHasPendingClears(&self->_clears)) return;
-    PSClearMatchCtx ctx = {self, NULL, &res_id, 1u};
+void ps_metal_drain_resource_clears(PSMetalD3D11 *self, const PSHandleId *resources, unsigned count) {
+    if (!PSMetalHasPendingClears(&self->_clears)) return;
+    PSMetalClearConflicts ctx = {&self->_rt, NULL, resources, count};
     PSMetalClears hit;
-    if (PSMetalPartitionClears(&self->_clears, clearMatchesConflict, &ctx, &hit))
+    if (PSMetalPartitionClears(&self->_clears, PSMetalMatchConflict, &ctx, &hit))
         drainClearsSubset(self, &hit);
 }
 
@@ -197,7 +165,7 @@ static void collectSrvResources(__unsafe_unretained PSMetalD3D11 *self, const PS
     while (mask) {
         unsigned i = (unsigned)__builtin_ctz(mask);
         mask &= mask - 1u;
-        if (srvs[i]) out[(*count)++] = resOfView(self, srvs[i]);
+        if (srvs[i]) out[(*count)++] = PSMetalViewResource(&self->_rt, srvs[i]);
     }
 }
 
@@ -208,8 +176,8 @@ static BOOL extractConflictingClears(__unsafe_unretained PSMetalD3D11 *self, con
     unsigned srvN = 0;
     collectSrvResources(self, st->vs_srv, vs->srv_mask, srvRes, &srvN);
     if (ps) collectSrvResources(self, st->ps_srv, ps->srv_mask, srvRes, &srvN);
-    PSClearMatchCtx ctx = {self, targets, srvRes, srvN};
-    return PSMetalPartitionClears(&self->_clears, clearMatchesConflict, &ctx, hitOut) != 0;
+    PSMetalClearConflicts ctx = {&self->_rt, targets, srvRes, srvN};
+    return PSMetalPartitionClears(&self->_clears, PSMetalMatchConflict, &ctx, hitOut) != 0;
 }
 
 // ---- Resource Creation & Destruction ----
@@ -511,8 +479,10 @@ static void bkDestroyObject(void *u, PSHandleId hid, PSObjKind kind) {
     // View handles can be recycled immediately after the final Release.
     if (kind == PS_OBJ_RTV || kind == PS_OBJ_DSV) {
         if (self->_targets.dsv == hid || PSMetalHasColor(&self->_targets, hid)) ps_metal_end_pass(self);
-        if (PSMetalClearDepth(&self->_clears, hid) || PSMetalClearColor(&self->_clears, hid))
-            drainClearsForRes(self, resOfView(self, hid));
+        if (PSMetalClearDepth(&self->_clears, hid) || PSMetalClearColor(&self->_clears, hid)) {
+            PSHandleId resource = PSMetalViewResource(&self->_rt, hid);
+            ps_metal_drain_resource_clears(self, &resource, 1);
+        }
     }
     if (kind == PS_OBJ_BUFFER && hid > 0 && hid < PS_D3D11_MAX_OBJECTS) {
         PSMetalD3D11Slot *s = self->_slots[hid];
@@ -530,12 +500,12 @@ static int uploadTextureAsync(PSMetalD3D11 *self, PSHandleId res_id, __unsafe_un
     uint32_t dxgiFmt = resDxgiFormat(self, res_id);
     NSUInteger tt = t.textureType;
     if (tt == MTLTextureType3D && s->bc) return -1;
-    drainClearsForRes(self, res_id);
+    ps_metal_drain_resource_clears(self, &res_id, 1);
     // If this texture has not been read or attached yet in the current command buffer,
     // stage onto _uploadBatch (committed strictly before _batch) without breaking _render!
     BOOL canPrepend = (tt != MTLTextureType1D && tt != MTLTextureType1DArray) &&
                       (!self->_batch || s->lastReadBatchSeq != self->_batchSeq) &&
-                      !(self->_render && targetsUseRes(self, &self->_targets, res_id));
+                      !(self->_render && PSMetalTargetsUseResource(&self->_rt, &self->_targets, res_id));
     if (canPrepend) {
         id<MTLBlitCommandEncoder> uenc = ps_metal_upload_blit_encoder(self);
         if (uenc) {
@@ -701,7 +671,7 @@ static int bkMapResource(void *u, PSHandleId res_id, uint32_t subres, uint32_t m
             if ((map_type == PS_D3D_MAP_READ || map_type == PS_D3D_MAP_READ_WRITE) && !s->bc && sub.slice == 0) {
                 MTLRegion r = {{0, 0, 0}, {sub.w, sub.h, 1}};
                 if (s->isPrivate) {
-                    drainClearsForRes(self, res_id);
+                    ps_metal_drain_resource_clears(self, &res_id, 1);
                     BOOL pooled = (total <= PS_BUF_SINGLE_MAX);
                     id<MTLBuffer> tmp = pooled
                         ? ps_metal_acquire_buffer(self, total)
@@ -777,8 +747,7 @@ static void useGPUBuffer(PSMetalD3D11 *self, PSMetalD3D11Slot *s) {
 
 static void bkCopyResource(void *u, PSHandleId dst_id, PSHandleId src_id) {
     PSMetalD3D11 *self = (__bridge PSMetalD3D11 *)u;
-    drainClearsForRes(self, dst_id);
-    drainClearsForRes(self, src_id);
+    ps_metal_drain_resource_clears(self, (PSHandleId[]){dst_id, src_id}, 2);
     __unsafe_unretained PSMetalD3D11Slot *d = slotOf(self, dst_id);
     __unsafe_unretained PSMetalD3D11Slot *s = slotOf(self, src_id);
     if (!d || !s) return;
@@ -805,8 +774,7 @@ static void bkCopySubresource(void *u, PSHandleId dst_id, uint32_t dst_sub,
                               uint32_t dx, uint32_t dy, uint32_t dz,
                               PSHandleId src_id, uint32_t src_sub, const PSD3D11Box *src_box) {
     PSMetalD3D11 *self = (__bridge PSMetalD3D11 *)u;
-    drainClearsForRes(self, dst_id);
-    drainClearsForRes(self, src_id);
+    ps_metal_drain_resource_clears(self, (PSHandleId[]){dst_id, src_id}, 2);
     __unsafe_unretained PSMetalD3D11Slot *d = slotOf(self, dst_id);
     __unsafe_unretained PSMetalD3D11Slot *s = slotOf(self, src_id);
     if (!d || !s) return;
@@ -846,16 +814,16 @@ static void bkCopySubresource(void *u, PSHandleId dst_id, uint32_t dst_sub,
 }
 
 // ---- Render Pass Management & Clear Folding ----
-// Load actions can absorb clears only when the very next draw uses those
-// exact views. Copies, readbacks, presentation and view destruction drain them.
-// Only attach stencilAttachment when stencil is active/cleared so Apple Silicon
-// TBDR skips loading and storing the separate stencil plane on depth-only passes,
-// and only attach visibilityResultBuffer on passes with an active occlusion query.
+// Standalone clears have no draw. Only attach the stencil plane when it
+// participates in the pass, including a folded stencil clear.
 static void beginPass(PSMetalD3D11 *self, const PSMetalTargets *targets,
-                      const PSMetalClears *clear, BOOL wantStencil, id<MTLTexture> nativeColor,
-                      BOOL captureMotion) {
+                      const PSMetalClears *clear, BOOL wantStencil, const PSMetalDrawTemporal *draw) {
     ps_metal_end_blit(self);
     @autoreleasepool {
+        __unsafe_unretained PSMetalD3D11Slot *native = draw && draw->nativeDraw ? draw->color : nil;
+        BOOL captureMotion = draw && draw->motionPS != nil;
+        BOOL restore = draw && draw->restorePSO != nil;
+        BOOL scaleBackground = 0;
         MTLRenderPassDescriptor *rp = self->_passDesc;
         unsigned prevColors = self->_passColorMask;
         unsigned nextColors = 0;
@@ -872,13 +840,18 @@ static void beginPass(PSMetalD3D11 *self, const PSMetalTargets *targets,
                 continue;
             }
             rtvSlots[i] = rv;
-            __unsafe_unretained id<MTLTexture> color = nativeColor && !i ? nativeColor : rv->texture;
+            __unsafe_unretained id<MTLTexture> color = native && !i ? native->nativeColor : rv->texture;
             if (!extent) extent = color;
             nextColors |= (1u << i);
             const float *rgba = PSMetalClearColor(clear, targets->rtv[i]);
+            // Native composition has one RGBA8 target and no depth attachment.
+            if (native && !i)
+                scaleBackground = PSMetalNeedsNativeBackground(native->nativeStamp != 0,
+                                                               draw->overrideSrv0 != nil, rgba != NULL);
             MTLRenderPassColorAttachmentDescriptor *ca = rp.colorAttachments[i];
             ca.texture = color;
-            ca.loadAction = rgba ? MTLLoadActionClear : MTLLoadActionLoad;
+            ca.loadAction = rgba ? MTLLoadActionClear :
+                            (scaleBackground || restore) ? MTLLoadActionDontCare : MTLLoadActionLoad;
             ca.storeAction = MTLStoreActionUnknown;
             if (rgba) ca.clearColor = (MTLClearColor){rgba[0], rgba[1], rgba[2], rgba[3]};
         }
@@ -938,18 +911,35 @@ static void beginPass(PSMetalD3D11 *self, const PSMetalTargets *targets,
         if (nextDepth) markTextureRead(self, dv);
         self->_render = (id<MTLRenderCommandEncoder>)[cb renderCommandEncoderWithDescriptor:rp];
         if (!self->_render) return;
+        // Fill every pixel before enabling guest queries or applying guest
+        // viewport/scissor state. The first draw binds its own pipeline and t0.
+        if (restore) {
+            ps_metal_encode_scale_color(draw->restorePSO, self->_render, draw->color->nativeColor);
+            draw->color->nativeStamp = 0;
+            ++self->_work.passes.mergedRestores;
+        } else if (scaleBackground) {
+            ps_metal_encode_scale_color(self->_scaleColor[PS_SCALE_PSO_COLOR], self->_render, native->texture);
+        }
         if (self->_activeOcclusion) {
             __unsafe_unretained PSMetalD3D11Slot *qs = slotOf(self, self->_activeOcclusion);
             if (qs) [self->_render setVisibilityResultMode:MTLVisibilityResultModeCounting
                                                     offset:(NSUInteger)qs->visSlot * 8u];
         }
         self->_targets = *targets;
-        self->_nativePass = nativeColor != nil;
+        self->_nativePass = native != nil;
         self->_motionPass = captureMotion;
         self->_passWidth = extent.width;
         self->_passHeight = extent.height;
         self->_bindings = (PSEncoderBindings){0};
         ++self->_renderPasses;
+        PSRenderPassCounts *passes = &self->_work.passes;
+        if (!draw) ++passes->clearOnly;
+        else if (native) {
+            ++passes->native;
+            if (scaleBackground) ++passes->backgrounds;
+            if (draw->overrideSrv0 && clear->count) ++passes->toneClears;
+        } else if (nextColors) ++passes->color;
+        else ++passes->depthOnly;
     }
 }
 
@@ -978,7 +968,7 @@ static void drainClearsSubset(PSMetalD3D11 *self, PSMetalClears *clear) {
             __unsafe_unretained PSMetalD3D11Slot *cj = slotOf(self, clear->colors[j].view);
             if (!cj || !cj->texture) { done[j] = 1; continue; }
             if (cj->texture.width != w || cj->texture.height != h) continue;
-            PSHandleId res = resOfView(self, clear->colors[j].view);
+            PSHandleId res = PSMetalViewResource(&self->_rt, clear->colors[j].view);
             BOOL dup = 0;
             for (unsigned k = 0; k < n; ++k) if (usedRes[k] == res) { dup = 1; break; }
             if (dup) continue;
@@ -1003,7 +993,7 @@ static void drainClearsSubset(PSMetalD3D11 *self, PSMetalClears *clear) {
         if (n || targets.dsv) {
             BOOL wantStencil = (batchClear.depthCount &&
                                 (batchClear.depths[0].flags & PS_D3D_CLEAR_STENCIL) != 0);
-            beginPass(self, &targets, &batchClear, wantStencil, nil, 0);
+            beginPass(self, &targets, &batchClear, wantStencil, NULL);
             ps_metal_end_pass(self);
         }
     }
@@ -1015,7 +1005,7 @@ static void drainClearsSubset(PSMetalD3D11 *self, PSMetalClears *clear) {
         depthOnly.depths[0] = clear->depths[d];
         depthOnly.depthCount = 1;
         BOOL wantStencil = (depthOnly.depths[0].flags & PS_D3D_CLEAR_STENCIL) != 0;
-        beginPass(self, &targets, &depthOnly, wantStencil, nil, 0);
+        beginPass(self, &targets, &depthOnly, wantStencil, NULL);
         ps_metal_end_pass(self);
     }
 }
@@ -1027,14 +1017,21 @@ void ps_metal_drain_clears(PSMetalD3D11 *self) {
     drainClearsSubset(self, &all);
 }
 
+void ps_metal_drain_present_colors(PSMetalD3D11 *self) {
+    if (!self->_clears.count) return;
+    PSMetalClears colors;
+    PSMetalExtractPresentColors(&self->_clears, &colors);
+    drainClearsSubset(self, &colors);
+}
+
 static void bkClearRTV(void *u, PSHandleId rtv_id, const float rgba[4]) {
     PSMetalD3D11 *self = (__bridge PSMetalD3D11 *)u;
     if (!rtv_id || !rgba) return;
-    PSHandleId color = resOfView(self, rtv_id);
+    PSHandleId color = PSMetalViewResource(&self->_rt, rtv_id);
     __unsafe_unretained PSMetalD3D11Slot *res = slotOf(self, color);
     if (res) res->nativeStamp = 0;
     if (self->_gammaTarget == color) self->_gammaTarget = 0;
-    if (self->_render && targetsUseRes(self, &self->_targets, color)) {
+    if (self->_render && PSMetalTargetsUseResource(&self->_rt, &self->_targets, color)) {
         // Immediate full-view clear overwrites this attachment before any read: skip TBDR store.
         for (unsigned i = 0; i < PS_D3D11_MAX_RTV; ++i) {
             if (self->_targets.rtv[i] == rtv_id) self->_passColorDiscardMask |= (uint8_t)(1u << i);
@@ -1053,17 +1050,21 @@ static void bkClearDSV(void *u, PSHandleId dsv_id, uint32_t flags, float depth, 
     if (!s || !s->texture) return;
     if (s->pixelFormat != MTLPixelFormatDepth32Float_Stencil8) flags &= PS_D3D_CLEAR_DEPTH;
     if (!flags) return;
-    if (self->_render && targetsUseRes(self, &self->_targets, resOfView(self, dsv_id))) {
+    PSHandleId resource = s->parentRes;
+    if (self->_render && PSMetalTargetsUseResource(&self->_rt, &self->_targets, resource)) {
         if (self->_targets.dsv == dsv_id) {
             if (flags & PS_D3D_CLEAR_DEPTH) self->_passDepthDiscard = 1;
             if (flags & PS_D3D_CLEAR_STENCIL) self->_passStencilDiscard = 1;
         }
         ps_metal_end_pass(self);
     }
-    if (!PSMetalQueueDepth(&self->_clears, dsv_id, flags, depth, stencil)) {
+    if (PSMetalHasDepthAlias(&self->_rt, &self->_clears, dsv_id, resource))
+        ps_metal_drain_resource_clears(self, &resource, 1);
+    PSMetalDepthQueueResult result = PSMetalQueueDepth(&self->_clears, dsv_id, flags, depth, stencil);
+    if (result == PS_METAL_QUEUE_FULL) {
         ps_metal_drain_clears(self);
         PSMetalQueueDepth(&self->_clears, dsv_id, flags, depth, stencil);
-    }
+    } else if (result == PS_METAL_DEPTH_REPLACED) ++self->_work.passes.replacedDepthClears;
 }
 
 // ---- Occlusion Queries ----
@@ -1327,18 +1328,20 @@ static void bkDraw(void *u, const PSD3D11PipelineState *st, const PSD3D11DrawArg
     if (keepPass) {
         ++self->_mergedDraws;
     } else {
-        // A menu can begin with a blended glyph over an existing low-res
-        // background. A pending full clear or tone map needs no background copy.
-        if (nativeDraw && !color->nativeStamp && !overrideSrv0 &&
-            !PSMetalClearColor(&passClears, targets.rtv[0]) &&
-            !ps_metal_scale_color(self, color->texture, color->nativeColor)) {
+        if (!nativeDraw && color && color->nativeStamp &&
+            !ps_metal_prepare_guest_restore(self, st, dsvSlot, wantStencil, &td)) {
             if (folded) drainClearsSubset(self, &passClears);
             ++self->_drawFailures.encoder;
             rejectedDraw(self, st);
             return;
         }
-        beginPass(self, &targets, &passClears, wantStencil, nativeDraw ? color->nativeColor : nil, motionPS != nil);
-        if (!self->_render) { ++self->_drawFailures.encoder; rejectedDraw(self, st); return; }
+        beginPass(self, &targets, &passClears, wantStencil, &td);
+        if (!self->_render) {
+            if (folded) drainClearsSubset(self, &passClears);
+            ++self->_drawFailures.encoder;
+            rejectedDraw(self, st);
+            return;
+        }
         self->_foldedClears += folded;
     }
     NSUInteger primitive = st->topology - 1;
