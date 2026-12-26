@@ -141,19 +141,25 @@ static void test_metal_cache(void) {
     b.vb[0] = 0; // unbound
     assert(PSVertexBindChanged(&b, 0, 10, 128) == PS_BIND_BUFFER);
 
-    // Single-pass constant buffer compare-and-copy helper (ps_update_bytes)
-    uint8_t cb_dst[37], cb_src[37];
-    for (unsigned i = 0; i < sizeof cb_dst; ++i) cb_dst[i] = cb_src[i] = (uint8_t)(i * 3u + 1u);
-    assert(!ps_update_bytes(cb_dst, cb_src, 0));
-    assert(!ps_update_bytes(cb_dst, cb_src, 5));
-    assert(!ps_update_bytes(cb_dst, cb_src, sizeof cb_dst));
-    cb_src[36] ^= 0x55u; // tail mismatch
-    assert(ps_update_bytes(cb_dst, cb_src, sizeof cb_dst) && memcmp(cb_dst, cb_src, sizeof cb_dst) == 0);
-    assert(!ps_update_bytes(cb_dst, cb_src, sizeof cb_dst));
-    cb_src[17] ^= 0xAAu; // mid-word mismatch
-    assert(ps_update_bytes(cb_dst, cb_src, sizeof cb_dst) && memcmp(cb_dst, cb_src, sizeof cb_dst) == 0);
-    cb_src[0] ^= 0x11u; // start mismatch
-    assert(ps_update_bytes(cb_dst, cb_src, sizeof cb_dst) && memcmp(cb_dst, cb_src, sizeof cb_dst) == 0);
+    // Each encoder needs the first bind. Compare float bits, including signed zero.
+    PSEncoderBindings state = {0};
+    float blend[4] = {0};
+    double vp[6] = {0, 0, 1311, 603, 0, 1};
+    uint64_t scissor[4] = {0, 0, 1311, 603};
+    assert(PSBindBytesChanged(&state, &state.hasBlend, state.blendFactor, blend, sizeof blend));
+    assert(!PSBindBytesChanged(&state, &state.hasBlend, state.blendFactor, blend, sizeof blend));
+    blend[3] = -0.0f;
+    assert(PSBindBytesChanged(&state, &state.hasBlend, state.blendFactor, blend, sizeof blend));
+    assert(!memcmp(state.blendFactor, blend, sizeof blend));
+    assert(PSBindBytesChanged(&state, &state.hasVp, state.vp, vp, sizeof vp));
+    assert(!PSBindBytesChanged(&state, &state.hasVp, state.vp, vp, sizeof vp));
+    vp[5] = 0.5;
+    assert(PSBindBytesChanged(&state, &state.hasVp, state.vp, vp, sizeof vp) && state.vp[5] == 0.5);
+    assert(PSBindBytesChanged(&state, &state.hasScissor, state.scissor, scissor, sizeof scissor));
+    assert(!PSBindBytesChanged(&state, &state.hasScissor, state.scissor, scissor, sizeof scissor));
+    scissor[2] = 1312;
+    assert(PSBindBytesChanged(&state, &state.hasScissor, state.scissor, scissor, sizeof scissor));
+    assert(state.scissor[2] == 1312 && state.skipped == 3);
 
     // Per-thread guest CPU telemetry top-N accumulator
     assert(PSCPUDelta(0, 100) == 0 && PSCPUDelta(100, 90) == 0 && PSCPUDelta(100, 350) == 250);
@@ -183,6 +189,31 @@ static void test_metal_cache(void) {
     assert(PSUIResolveInline(PS_UI_BLEED) == 0);
     assert(PSRecompUILayoutStats().centered == 1 && PSRecompUILayoutStats().left == 1 && PSRecompUILayoutStats().bleed == 1);
     g_ps_ui_wide = 0;
+}
+
+static void test_constant_updates(void) {
+    // Unaligned partial updates, every mismatch position, and unequal guards.
+    uint8_t src[128], dst[128];
+    for (unsigned i = 0; i < sizeof src; ++i) src[i] = (uint8_t)(3 * i + 1);
+    for (unsigned n = 0; n <= 120; ++n) {
+        memset(dst, 0x5a, sizeof dst);
+        memcpy(dst + 1, src + 3, n);
+        assert(ps_bytes_equal(dst + 1, src + 3, n));
+        assert(!ps_update_bytes(dst + 1, src + 3, n));
+        for (unsigned i = 0; i < n; ++i) {
+            dst[1 + i] ^= 0x80;
+            assert(!ps_bytes_equal(dst + 1, src + 3, n));
+            assert(ps_update_bytes(dst + 1, src + 3, n));
+            assert(!memcmp(dst + 1, src + 3, n));
+        }
+        assert(dst[0] == 0x5a && dst[n + 1] == 0x5a);
+    }
+    // Equal bit differences in two words must not cancel. Copy the full suffix.
+    dst[33] ^= 1;
+    dst[41] ^= 1;
+    dst[120] ^= 2;
+    assert(ps_update_bytes(dst + 1, src + 3, 120));
+    assert(!memcmp(dst + 1, src + 3, 120));
 }
 
 static void test_frame_timing(void) {
@@ -250,6 +281,50 @@ static void test_frame_timing(void) {
     PSTimingSubmit(&travel, now += 120, (PSFrameCost){.archiveBytes = 4096});
     PSTimingSubmit(&travel, now += 0.12, (PSFrameCost){.scene = 1});
     assert(travel.bursts == 7 && !travel.hitches[0].priorBytes && travel.scenePeak.frame == 243);
+}
+
+static void test_gameplay_timing(void) {
+    PSFrameTiming t = {0};
+    PSFrameCost game = {.scene=1, .draws=800, .d3d=0.005, .cpuCs=0.001,
+        .hasThreadTime=1, .cpuThread=0.007, .waits=0.002, .drawable=0.003,
+        .changed=4, .unchanged=10, .writeMaps=1, .unchangedBytes=4096, .stagedBytes=1024};
+    PSFrameCost menu = {.draws=8, .unchangedBytes=16, .stagedBytes=128};
+    PSTimingSubmit(&t, 1, game); // no preceding interval
+    PSTimingSubmit(&t, 1.016, game);
+    PSTimingSubmit(&t, 1.016, game); // duplicate
+    PSTimingDisplay(&t, 1, 1);
+    PSTimingDisplay(&t, 1.016, 1);
+    PSTimingGpuBatch(&t, 0.003, 1);
+    PSTimingGpuBatch(&t, 0.005, 1);
+
+    // Let the menu evict every gameplay sample from the general windows.
+    for (unsigned i = 0; i <= PS_TIMING_WINDOW; ++i) {
+        double now = 2 + i * 0.010;
+        PSTimingSubmit(&t, now, menu);
+        PSTimingDisplay(&t, now, 0);
+        PSTimingGpuBatch(&t, 0.001, 0);
+    }
+    assert(t.other.frames == PS_TIMING_WINDOW + 1 && t.other.draws == 8 * t.other.frames);
+    assert(t.other.stagedBytes == 128 * t.other.frames && t.other.unchangedBytes == 16 * t.other.frames);
+    assert(PSTimingSummarize(&t.displayed).mean == 10 && PSTimingSummarize(&t.gpuBatch).mean == 1);
+    assert(t.worldDisplay.count == 1 && PSTimingSummarize(&t.worldDisplay).mean == 16);
+    assert(t.worldGpuBatch.count == 2 && PSTimingSummarize(&t.worldGpuBatch).mean == 4);
+
+    // Neither a menu transition nor a background pause is a gameplay interval.
+    PSTimingDisplay(&t, 5, 1);
+    t.displayed.previous = t.submitted.previous = 0;
+    PSTimingDisplay(&t, 100, 1);
+    PSTimingDisplay(&t, 99, 0); // stale callback
+    PSTimingDisplay(&t, 100.020, 1);
+    assert(t.worldDisplay.count == 2 && PSTimingSummarize(&t.worldDisplay).mean == 18);
+    PSTimingSubmit(&t, 100, game);
+    game.hasThreadTime = 0;
+    PSTimingSubmit(&t, 100.020, game);
+    assert(t.world.frames == 2 && t.world.draws == 1600 && t.world.d3d == 0.010);
+    assert(t.world.threadSamples == 1 && t.world.cpuThread == 0.007 && t.world.cpuCs == 0.002);
+    assert(t.world.waits == 0.004 && t.world.drawable == 0.006);
+    assert(t.world.changed == 8 && t.world.unchanged == 20 && t.world.writeMaps == 2);
+    assert(t.world.unchangedBytes == 8192 && t.world.stagedBytes == 2048);
 }
 
 static void test_cursor(void) {
@@ -715,7 +790,9 @@ void test_recomp_misc(void) {
     test_render_size();
     test_steam_keyboard();
     test_gamepad_sampling();
+    test_constant_updates();
     test_frame_timing();
+    test_gameplay_timing();
     test_metal_cache();
     test_blend_bc_and_xinput();
     test_stick_deadzone();

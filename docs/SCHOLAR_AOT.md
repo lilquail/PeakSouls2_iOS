@@ -28,7 +28,11 @@ Use the same route, brightness, render preset and starting thermal state for eac
 
 After stopping, check **Resolution** and **Thermal samples** in the startup report. With temporal upscaling, the backbuffer should match the requested size and the drawable should match the native output size. The mismatch count covers all submitted frames, including after an app switch. Thermal state is sampled on the first frame and every 128 submissions. The first serious or critical sample is timed from the first submission and excludes background pauses.
 
-For a gameplay timing comparison, stop in the same scene each time. The FPS and display timing figures cover the last 240 display intervals, so waiting at the title screen can replace gameplay samples.
+Compare **Gameplay** across runs. It averages frames with a world camera over the session, including any overlay drawn over the world. **No world** covers menus, loading screens and other frames without that camera. Both work with MetalFX on or off. The first submission at launch or after a pause has no preceding interval and is excluded. Present thread CPU measures one thread. D3D measures elapsed dispatch time, which can overlap that CPU time.
+
+**Gameplay constants per frame** separates changed updates, identical updates and writable maps. Unchanged KiB counts the input that matched. Staged KiB counts actual copies into Metal constant buffers. These figures describe CPU work and cannot measure physical memory bandwidth.
+
+**Gameplay display** keeps up to 240 intervals between consecutive world frames. **Gameplay GPU** keeps up to 240 timed command batches submitted with a world camera. A frame can use several batches. Both windows survive a return to the title screen. The general **Frame timing** window includes menus. For a MetalFX comparison, keep render scale fixed, change only MetalFX between launches and finish each route in the same scene.
 
 ## Device results
 

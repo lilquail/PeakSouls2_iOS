@@ -15,9 +15,18 @@ typedef struct {
     double cpuThread, cpuWait, cpuCs, cpuIo, cpuFmod;
     double d3dLock, mainIo, archive, creation;
     uint64_t readBytes, archiveBytes;
-    unsigned reads, writes, textures, newBuffers, scene;
+    unsigned reads, writes, textures, newBuffers, scene, hasThreadTime;
     unsigned draws, builds, evictions, allocations, reuses, fences;
+    unsigned changed, unchanged, writeMaps;
+    uint64_t unchangedBytes, stagedBytes;
 } PSFrameCost;
+
+// Keep session totals even when title screens replace all the recent samples.
+typedef struct {
+    unsigned frames, threadSamples;
+    double d3d, cpuThread, cpuCs, waits, drawable;
+    uint64_t draws, changed, unchanged, writeMaps, unchangedBytes, stagedBytes;
+} PSFrameTotals;
 
 typedef struct {
     PSFrameCost peak;
@@ -28,6 +37,8 @@ typedef struct {
 
 typedef struct {
     PSTimingSeries displayed, submitted, drawable, gpuBatch;
+    PSTimingSeries worldDisplay, worldGpuBatch;
+    PSFrameTotals world, other;
     PSFrameCost costs[PS_TIMING_WINDOW];
     PSHitch hitches[PS_HITCH_HISTORY]; // most recent burst first
     PSHitch scenePeak;
@@ -54,6 +65,20 @@ static inline void PSTimingTick(PSTimingSeries *s, double now) {
     s->previous = now;
 }
 
+// A display interval belongs to gameplay only if both endpoints are world
+// frames. Use the same timestamp boundary as the all-frame series on resume.
+static inline void PSTimingDisplay(PSFrameTiming *t, double shown, int world) {
+    if (!(shown > t->displayed.previous)) return;
+    if (!t->displayed.previous || !world) t->worldDisplay.previous = 0;
+    if (world) PSTimingTick(&t->worldDisplay, shown);
+    PSTimingTick(&t->displayed, shown);
+}
+
+static inline void PSTimingGpuBatch(PSFrameTiming *t, double seconds, int world) {
+    PSTimingAdd(&t->gpuBatch, seconds);
+    if (world) PSTimingAdd(&t->worldGpuBatch, seconds);
+}
+
 // Sample at the compiler's existing cadence. Frame gaps exclude app pauses,
 // so switching away from the game doesn't inflate time to thermal pressure.
 static inline void PSTimingThermal(PSFrameTiming *t, unsigned state) {
@@ -78,7 +103,7 @@ static inline void PSTimingHitch(PSFrameTiming *t, double now, PSFrameCost cost)
     t->lastSlow = now;
     PSHitch *h = t->hitches;
     ++h->slowFrames;
-    // Only track archive activity near frames with world occlusion queries.
+    // Only track archive activity near frames with a world camera.
     // Preserve the worst gap near archive reads even if the history fills.
     int candidate = cost.scene && gap > t->scenePeak.gap;
     if (!candidate && gap <= h->gap) return;
@@ -101,6 +126,22 @@ static inline void PSTimingSubmit(PSFrameTiming *t, double now, PSFrameCost cost
     if (!(now > s->previous)) return;
     ++t->frame;
     if (s->previous > 0) {
+        PSFrameTotals *sum = cost.scene ? &t->world : &t->other;
+        ++sum->frames;
+        sum->draws += cost.draws;
+        sum->d3d += cost.d3d;
+        sum->cpuCs += cost.cpuCs;
+        sum->waits += cost.waits;
+        sum->drawable += cost.drawable;
+        if (cost.hasThreadTime) {
+            ++sum->threadSamples;
+            sum->cpuThread += cost.cpuThread;
+        }
+        sum->changed += cost.changed;
+        sum->unchanged += cost.unchanged;
+        sum->writeMaps += cost.writeMaps;
+        sum->unchangedBytes += cost.unchangedBytes;
+        sum->stagedBytes += cost.stagedBytes;
         t->activeSeconds += now - s->previous;
         PSTimingHitch(t, now, cost);
         t->costs[s->next] = cost;

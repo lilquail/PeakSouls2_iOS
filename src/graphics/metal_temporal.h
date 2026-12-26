@@ -66,17 +66,6 @@ static inline void PSMetalJitterSample(uint32_t frameIndex,
     if (jyOut) *jyOut = PSMetalHalton(idx, 3u) - 0.5f;
 }
 
-// Converts image displacement (jx, jy) in input pixels (positive right & down)
-// to D3D11/Metal clip-space offset (+2*jx/W, -2*jy/H) applied to clip.xy / clip.w.
-static inline void PSMetalJitterClipOffset(float jx, float jy,
-                                           uint32_t activeW, uint32_t activeH,
-                                           float *clipXOut, float *clipYOut) {
-    float cx = activeW ? (2.0f * jx / (float)activeW) : 0.0f;
-    float cy = activeH ? (-2.0f * jy / (float)activeH) : 0.0f;
-    if (clipXOut) *clipXOut = cx;
-    if (clipYOut) *clipYOut = cy;
-}
-
 // Compile these scalar functions as both C and Metal. The object's NDC delta
 // already includes camera motion. Replace the camera vector, never add to it.
 // The signed half-pixel footprint includes rounding error from RGBA16Float.
@@ -98,7 +87,6 @@ static inline void PSMetalJitterClipOffset(float jx, float jy,
 PS_MOTION_MATH
 #define PS_MOTION_STRING_IMPL(...) #__VA_ARGS__
 #define PS_MOTION_STRING(...) PS_MOTION_STRING_IMPL(__VA_ARGS__)
-#define PS_MOTION_MSL PS_MOTION_STRING(PS_MOTION_MATH)
 
 static inline int PSMetalVelocityTarget(const PSD3D11Tex2DDesc *desc,
                                         const PSD3D11PipelineState *draw,
@@ -236,26 +224,34 @@ typedef struct PSMetalCameraPose {
 extern float sinf(float);
 extern float cosf(float);
 
-// Compact GPU parameters for computing unjittered current-to-previous camera
-// motion vectors directly from raw device depth (independent of motion blur).
-typedef struct PSMetalCameraReproj {
-    float currToPrevView[16]; // row-vector: currView -> world -> prevView
-    float currInvXScale;
-    float currInvYScale;
-    float currQ;
-    float currQNear;
-    float prevXScale;
-    float prevYScale;
-    float currClipJitterX;    // +2 * jCurrX / activeW
-    float currClipJitterY;    // -2 * jCurrY / activeH
-    float jCurrX;
-    float jCurrY;
-    float activeW;
-    float activeH;
-    float prevJitterX, prevJitterY;
-    uint32_t useObjects;
-    uint32_t pad;
-} PSMetalCameraReproj;
+// Share the parameter layout and projection with the Metal kernel. Each axis
+// maps a centered pixel and q - depth to one homogeneous previous-frame coordinate.
+#define PS_CAMERA_MATH(ADDR, U32) \
+    typedef struct { float dx, dy, bias, depth; } PSProjectionAxis; \
+    typedef struct { \
+        PSProjectionAxis axis[3]; \
+        float originX, originY, q, qNear; \
+        float jCurrX, jCurrY, activeW, activeH; \
+        float prevJitterX, prevJitterY, minZScale; \
+        U32 useObjects; \
+    } PSMetalCameraReproj; \
+    typedef struct { float x, y; } PSCameraVector; \
+    static inline float PSProjectAxis(ADDR PSProjectionAxis *a, float x, float y, float d) { \
+        return x * a->dx + y * a->dy + a->bias + d * a->depth; \
+    } \
+    static inline PSCameraVector PSCameraMotion(ADDR PSMetalCameraReproj *p, float col, float row, float d) { \
+        float x = col + p->originX, y = row + p->originY; \
+        float z = PSProjectAxis(&p->axis[2], x, y, d); \
+        PSCameraVector mv = {0.0f, 0.0f}; \
+        if (z > d * p->minZScale) { \
+            float invZ = 1.0f / z; \
+            mv.x = PSProjectAxis(&p->axis[0], x, y, d) * invZ - x; \
+            mv.y = PSProjectAxis(&p->axis[1], x, y, d) * invZ - y; \
+        } \
+        return mv; \
+    }
+PS_CAMERA_MATH(const, uint32_t)
+#define PS_MOTION_MSL PS_MOTION_STRING(PS_MOTION_MATH PS_CAMERA_MATH(constant, uint))
 
 static inline int PSMetalBuildCameraReproj(const PSMetalCameraPose *curr,
                                            const PSMetalCameraPose *prev,
@@ -283,44 +279,38 @@ static inline int PSMetalBuildCameraReproj(const PSMetalCameraPose *curr,
     float pX = pY / pAspect;
     if (cX == 0.0f || cY == 0.0f) return 0;
 
-    // prevView = inv(prev.matrix) assuming rigid orthonormal camera-to-world basis.
-    const float *pm = prev->matrix;
-    float px = pm[12], py = pm[13], pz = pm[14];
-    float prevView[16] = {
-        pm[0], pm[4], pm[8],  0.0f,
-        pm[1], pm[5], pm[9],  0.0f,
-        pm[2], pm[6], pm[10], 0.0f,
-        -(px * pm[0] + py * pm[1] + pz * pm[2]),
-        -(px * pm[4] + py * pm[5] + pz * pm[6]),
-        -(px * pm[8] + py * pm[9] + pz * pm[10]),
-        1.0f,
-    };
-
-    // currToPrevView = curr.matrix * prevView (row-vector multiplication).
+    // Divide the previous view vector by current view Z before projection.
+    // Rotation then depends only on the pixel ray. Translation is multiplied
+    // by 1/viewZ = (q - depth)/qNear. The perspective divide cancels this scale.
     const float *cm = curr->matrix;
-    for (int r = 0; r < 4; ++r) {
-        for (int c = 0; c < 4; ++c) {
-            float sum = 0.0f;
-            for (int k = 0; k < 4; ++k) sum += cm[r * 4 + k] * prevView[k * 4 + c];
-            out->currToPrevView[r * 4 + c] = sum;
-        }
-    }
-
+    const float *pm = prev->matrix;
+    float halfW = 0.5f * activeW, halfH = 0.5f * activeH;
+    float rayX = 1.0f / (halfW * cX), rayY = -1.0f / (halfH * cY);
+    float scale[3] = {halfW * pX, -halfH * pY, 1.0f};
     float q = cFar / (cFar - cNear);
-    out->currInvXScale = 1.0f / cX;
-    out->currInvYScale = 1.0f / cY;
-    out->currQ = q;
-    out->currQNear = q * cNear;
-    out->prevXScale = pX;
-    out->prevYScale = pY;
-    PSMetalJitterClipOffset(jCurrX, jCurrY, activeW, activeH,
-                            &out->currClipJitterX, &out->currClipJitterY);
+    out->q = q;
+    out->qNear = q * cNear;
+    out->minZScale = 1e-4f / out->qNear;
+    for (int i = 0; i < 3; ++i) {
+        const float *basis = pm + 4 * i;
+        PSProjectionAxis a = {0};
+        for (int k = 0; k < 3; ++k) {
+            a.dx += cm[k] * basis[k];
+            a.dy += cm[4+k] * basis[k];
+            a.bias += cm[8+k] * basis[k];
+            a.depth += (cm[12+k] - pm[12+k]) * basis[k];
+        }
+        out->axis[i] = (PSProjectionAxis){a.dx * rayX * scale[i], a.dy * rayY * scale[i],
+                                         a.bias * scale[i], a.depth * scale[i] / out->qNear};
+    }
+    out->originX = 0.5f - halfW - jCurrX;
+    out->originY = 0.5f - halfH - jCurrY;
     out->jCurrX = jCurrX;
     out->jCurrY = jCurrY;
     out->activeW = (float)activeW;
     out->activeH = (float)activeH;
     out->prevJitterX = out->prevJitterY = 0.0f;
-    out->useObjects = out->pad = 0;
+    out->useObjects = 0;
     return 1;
 }
 

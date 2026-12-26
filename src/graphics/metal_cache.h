@@ -1,6 +1,7 @@
 #ifndef PEAKSOULS_METAL_CACHE_H
 #define PEAKSOULS_METAL_CACHE_H
 #include "d3d11_runtime.h"
+#include "ps_mem.h"
 
 // CPU-written constant buffers (up to D3D11's 64 KiB max) are snapshotted into
 // the current command buffer's 4 MiB shared staging slab instead of hitting the
@@ -295,6 +296,18 @@ static inline int PSBindChanged(PSEncoderBindings *b, uint64_t *slot, uint64_t s
         return 0;
     }
     *slot = stamp;
+    return 1;
+}
+
+// A new encoder needs the first bind even when every bit is zero.
+static inline int PSBindBytesChanged(PSEncoderBindings *b, uint8_t *valid, void *slot,
+                                     const void *value, size_t bytes) {
+    if (*valid && ps_bytes_equal(slot, value, bytes)) {
+        ++b->skipped;
+        return 0;
+    }
+    *valid = 1;
+    ps_copy(slot, value, bytes);
     return 1;
 }
 

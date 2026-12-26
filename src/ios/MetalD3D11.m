@@ -285,6 +285,7 @@ void ps_metal_commit_batch_internal(PSMetalD3D11 *self, BOOL wait, BOOL releaseF
         if (releaseFrame) releaseInFlightFrame(self);
         return;
     }
+    BOOL world = self->_temporal.currHasWorld;
     [cb addCompletedHandler:^(id<MTLCommandBuffer> finished) {
         if (seq) {
             uint64_t prev = __atomic_load_n(&self->_completedBatchSeq, __ATOMIC_RELAXED);
@@ -295,7 +296,7 @@ void ps_metal_commit_batch_internal(PSMetalD3D11 *self, BOOL wait, BOOL releaseF
         if (recordGpu) {
             double start = finished.GPUStartTime, end = finished.GPUEndTime;
             if (start > 0 && end > start) {
-                @synchronized(self) { PSTimingAdd(&self->_timing.gpuBatch, end - start); }
+                @synchronized(self) { PSTimingGpuBatch(&self->_timing, end - start, world); }
             }
         }
         if (finished.status == MTLCommandBufferStatusError) {
@@ -947,6 +948,19 @@ static void stopSubmissionAndCompiler(PSMetalD3D11 *self, BOOL cancelArchives) {
 }
 
 // ---- PSMetalD3D11 Lifecycle & Telemetry ----
+static void appendFrameTotals(NSMutableString *report, NSString *label, const PSFrameTotals *sum) {
+    if (!sum->frames) return;
+    double n = sum->frames, ms = 1000.0 / n;
+    [report appendFormat:@"%@ • session mean over %u frames, %.0f draws, D3D %.2f ms, GPU wait %.2f ms, drawable wait %.2f ms",
+        label, sum->frames, sum->draws / n, sum->d3d * ms, sum->waits * ms, sum->drawable * ms];
+    if (sum->threadSamples)
+        [report appendFormat:@", present thread CPU %.2f ms (%u samples), CS wait %.2f ms",
+            sum->cpuThread * 1000.0 / sum->threadSamples, sum->threadSamples, sum->cpuCs * ms];
+    [report appendFormat:@"\n%@ constants per frame • %.1f changed, %.1f unchanged (%.1f KiB), %.1f write maps, %.1f KiB staged\n",
+        label, sum->changed / n, sum->unchanged / n, sum->unchangedBytes / (1024.0 * n),
+        sum->writeMaps / n, sum->stagedBytes / (1024.0 * n)];
+}
+
 @implementation PSMetalD3D11
 
 - (instancetype)initWithDevice:(id<MTLDevice>)device width:(uint32_t)width height:(uint32_t)height
@@ -1300,6 +1314,18 @@ static void stopSubmissionAndCompiler(PSMetalD3D11 *self, BOOL cancelArchives) {
     }
     [report appendFormat:@"Shader first use • %u waits, %.1f ms total, %.1f ms longest\n",
         shaderWaits, shaderUS / 1000.0, shaderMaxUS / 1000.0];
+    appendFrameTotals(report, @"Gameplay", &snapshot.world);
+    appendFrameTotals(report, @"No world", &snapshot.other);
+    if (snapshot.worldDisplay.count) {
+        PSTimingSummary world = PSTimingSummarize(&snapshot.worldDisplay);
+        [report appendFormat:@"Gameplay display • last %u intervals, %.1f FPS, p95 %.1f ms, %u over 25 ms\n",
+            snapshot.worldDisplay.count, 1000.0 / world.mean, world.p95, world.over25];
+    }
+    if (snapshot.worldGpuBatch.count) {
+        PSTimingSummary batches = PSTimingSummarize(&snapshot.worldGpuBatch);
+        [report appendFormat:@"Gameplay GPU • last %u batches, mean %.2f ms, p95 %.2f ms\n",
+            snapshot.worldGpuBatch.count, batches.mean, batches.p95];
+    }
     [report appendFormat:
         @"Frame timing • %u display intervals, %.1f FPS, %u over 25 ms\n"
         "Timing p95/max (ms) • display %.1f/%.1f, submit gap %.1f/%.1f, drawable wait %.1f/%.1f, GPU batch %.1f/%.1f\n"
@@ -1337,8 +1363,8 @@ static void stopSubmissionAndCompiler(PSMetalD3D11 *self, BOOL cancelArchives) {
 }
 
 - (NSString *)displayReport {
-    NSString *timing = [NSString stringWithFormat:@"%@\nSmall constant writes %u, unchanged %u, occlusion queries %u (culled %u, visible %u)",
-                        [self timingReport], _inlineWrites, _unchangedWrites, _rt.stats.occlusion_ended, _occCulled, _occVisible];
+    NSString *timing = [NSString stringWithFormat:@"%@\nOcclusion queries %u (culled %u, visible %u)",
+                        [self timingReport], _rt.stats.occlusion_ended, _occCulled, _occVisible];
     @synchronized(self) {
         NSString *errors = @"";
         if (_rt.stats.errors) {

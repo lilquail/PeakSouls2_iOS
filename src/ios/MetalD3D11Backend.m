@@ -602,12 +602,13 @@ static int bkUpdateSubresource(void *u, PSHandleId res_id, uint32_t subres, cons
         if (s->constantBytes) {
             uint8_t *dst = (uint8_t *)s->constantBytes + off;
             if (!ps_update_bytes(dst, data, len)) {
-                ++self->_unchangedWrites;
+                ++self->_work.unchanged;
+                self->_work.unchangedBytes += len;
                 return 1;
             }
             s->ringBatchSeq = 0;
             s->bindingStamp = ++self->_bindingSerial;
-            ++self->_inlineWrites;
+            ++self->_work.changed;
             return 1;
         }
         // Preserve the bytes already referenced by queued draws using the pooled ring.
@@ -656,7 +657,7 @@ static int bkMapResource(void *u, PSHandleId res_id, uint32_t subres, uint32_t m
         if (map_type != PS_D3D_MAP_READ) {
             s->ringBatchSeq = 0;
             s->bindingStamp = ++self->_bindingSerial;
-            ++self->_inlineWrites;
+            ++self->_work.writeMaps;
         }
         out->pData = s->constantBytes;
         out->RowPitch = bw;
@@ -1171,6 +1172,7 @@ static void bindStageCb(__unsafe_unretained PSMetalD3D11 *self, __unsafe_unretai
             uint8_t *dst = ps_metal_reserve_stage(self, &self->_curStage, cbSlot->byteWidth, &off);
             if (dst) {
                 __builtin_memcpy(dst, cbSlot->constantBytes, cbSlot->byteWidth);
+                self->_work.stagedBytes += cbSlot->byteWidth;
                 buf = self->_curStage.slab;
                 cbSlot->ringBuf = buf;
                 cbSlot->ringOffset = off;
@@ -1374,14 +1376,10 @@ static void bkDraw(void *u, const PSD3D11PipelineState *st, const PSD3D11DrawArg
     } else {
         ++bindings->skipped;
     }
-    if (!bindings->hasBlend ||
-        __builtin_memcmp(bindings->blendFactor, st->blend_factor, sizeof bindings->blendFactor) != 0) {
-        bindings->hasBlend = 1;
-        __builtin_memcpy(bindings->blendFactor, st->blend_factor, sizeof bindings->blendFactor);
+    if (PSBindBytesChanged(bindings, &bindings->hasBlend, bindings->blendFactor,
+                           st->blend_factor, sizeof bindings->blendFactor)) {
         [enc setBlendColorRed:st->blend_factor[0] green:st->blend_factor[1]
                          blue:st->blend_factor[2] alpha:st->blend_factor[3]];
-    } else {
-        ++bindings->skipped;
     }
     __unsafe_unretained PSMetalD3D11Slot *rs = slotOf(self, st->rs_state);
     uint64_t rsStamp = rs ? rs->bindingStamp : 1u;
@@ -1419,12 +1417,8 @@ static void bkDraw(void *u, const PSD3D11PipelineState *st, const PSD3D11DrawArg
     // Scholar has already applied the layer's anchor to its transform
     // and clip. Preserve the resulting viewport and scissor together.
     double vpArr[6] = {vp.originX, vp.originY, vp.width, vp.height, vp.znear, vp.zfar};
-    if (!bindings->hasVp || __builtin_memcmp(bindings->vp, vpArr, sizeof vpArr) != 0) {
-        bindings->hasVp = 1;
-        __builtin_memcpy(bindings->vp, vpArr, sizeof vpArr);
+    if (PSBindBytesChanged(bindings, &bindings->hasVp, bindings->vp, vpArr, sizeof vpArr)) {
         [enc setViewport:vp];
-    } else {
-        ++bindings->skipped;
     }
     MTLScissorRect scissor = {0, 0, self->_passWidth, self->_passHeight};
     if (scissorEnable) {
@@ -1440,12 +1434,8 @@ static void bkDraw(void *u, const PSD3D11PipelineState *st, const PSD3D11DrawArg
         scissor = (MTLScissorRect){sx, sy, sw, sh};
     }
     uint64_t scArr[4] = {scissor.x, scissor.y, scissor.width, scissor.height};
-    if (!bindings->hasScissor || __builtin_memcmp(bindings->scissor, scArr, sizeof scArr) != 0) {
-        bindings->hasScissor = 1;
-        __builtin_memcpy(bindings->scissor, scArr, sizeof scArr);
+    if (PSBindBytesChanged(bindings, &bindings->hasScissor, bindings->scissor, scArr, sizeof scArr)) {
         [enc setScissorRect:scissor];
-    } else {
-        ++bindings->skipped;
     }
 
     // Stage inline CBs once per command buffer into _curStage and reuse by offset

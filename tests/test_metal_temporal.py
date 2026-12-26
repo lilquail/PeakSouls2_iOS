@@ -17,7 +17,7 @@ HARNESS_C = r"""
 #include <string.h>
 
 static void assert_near(float a, float b, float tol) {
-    if (fabsf(a - b) > tol) {
+    if (!(fabsf(a - b) <= tol)) {
         fprintf(stderr, "assert_near failed: got %.6f expected %.6f (tol %.6f)\n", a, b, tol);
         assert(0);
     }
@@ -54,34 +54,23 @@ static void project_world(const PSMetalCameraPose *cam, float wx, float wy, floa
     float yS = cosf(cam->fov * 0.5f) / sinf(cam->fov * 0.5f);
     float xS = yS / aspect;
     float q = cam->farZ / (cam->farZ - cam->nearZ);
-    float clipJx, clipJy;
-    PSMetalJitterClipOffset(jx, jy, cam->width, cam->height, &clipJx, &clipJy);
-    float ndcX = (vx * xS) / vz + clipJx;
-    float ndcY = (vy * yS) / vz + clipJy;
+    float ndcX = (vx * xS) / vz;
+    float ndcY = (vy * yS) / vz;
     float ndcZ = (vz * q - q * cam->nearZ) / vz;
-    *uOut = 0.5f + 0.5f * ndcX;
-    *vOut = 0.5f - 0.5f * ndcY;
+    *uOut = 0.5f + 0.5f * ndcX + jx / cam->width;
+    *vOut = 0.5f - 0.5f * ndcY + jy / cam->height;
     *zOut = ndcZ;
 }
 
-static void eval_reproj_kernel(const PSMetalCameraReproj *p, float u, float v, float z,
-                               float *mvX, float *mvY) {
-    float ndcX = (2.0f * u - 1.0f) - p->currClipJitterX;
-    float ndcY = (1.0f - 2.0f * v) - p->currClipJitterY;
-    float denom = p->currQ - z;
-    if (denom < 1e-6f) denom = 1e-6f;
-    float viewZ = p->currQNear / denom;
-    float cvx = ndcX * viewZ * p->currInvXScale;
-    float cvy = ndcY * viewZ * p->currInvYScale;
-    float cvz = viewZ;
-    const float *m = p->currToPrevView;
-    float pvx = cvx * m[0] + cvy * m[4] + cvz * m[8]  + m[12];
-    float pvy = cvx * m[1] + cvy * m[5] + cvz * m[9]  + m[13];
-    float pvz = cvx * m[2] + cvy * m[6] + cvz * m[10] + m[14];
-    float pu = 0.5f + 0.5f * (pvx * p->prevXScale / pvz);
-    float pvc = 0.5f - 0.5f * (pvy * p->prevYScale / pvz);
-    *mvX = (pu - u) * p->activeW + p->jCurrX;
-    *mvY = (pvc - v) * p->activeH + p->jCurrY;
+static void check_motion(const PSMetalCameraPose *curr, const PSMetalCameraPose *prev,
+                         const PSMetalCameraReproj *p, float wx, float wy, float wz) {
+    float u, v, z, pu, pv, pz;
+    project_world(curr, wx, wy, wz, p->jCurrX, p->jCurrY, &u, &v, &z);
+    project_world(prev, wx, wy, wz, 0, 0, &pu, &pv, &pz);
+    PSCameraVector mv = PSCameraMotion(p, u*p->activeW - 0.5f, v*p->activeH - 0.5f,
+                                       fmaxf(p->q - z, 1e-6f));
+    assert_near(mv.x, (pu - u)*p->activeW + p->jCurrX, 1e-3f);
+    assert_near(mv.y, (pv - v)*p->activeH + p->jCurrY, 1e-3f);
 }
 
 int main(void) {
@@ -129,7 +118,7 @@ int main(void) {
     assert(PSObjectNeighborMatches(4, 4.01f, -0.02f, -0.03f));
     assert(!PSObjectNeighborMatches(4, 4.01f, 0.02f, -0.03f));
     assert(!PSObjectNeighborMatches(4, 8, -0.02f, -0.03f));
-    assert(sizeof(PSMetalCameraReproj) == 128);
+    assert(sizeof(PSMetalCameraReproj) == 96);
     PSDxbcShaderInfo mesh = {.vs_input_count = 1, .vs_inputs = {
         {.name = "POSITION"}, {.name = "BLENDWEIGHT"}}};
     assert(PSVelocityMeshSign(&mesh) == 1);
@@ -151,14 +140,17 @@ int main(void) {
     // 4. Reprojection kernel: stationary camera across all 32 jitter phases => exact 0 motion.
     PSMetalCameraPose cam0 = make_pose(1.5f, 2.0f, -3.0f, 0.2f, 1.0f, 1311, 603);
     for (uint32_t i = 0; i < 32u; ++i) {
-        float jx, jy, u, v, z;
+        float jx, jy;
         PSMetalJitterSample(i, 1311, 603, 2622, 1206, &jx, &jy);
         PSMetalCameraReproj rp;
         assert(PSMetalBuildCameraReproj(&cam0, &cam0, 1311, 603, jx, jy, &rp));
-        project_world(&cam0, 2.2f, 1.6f, 5.0f, jx, jy, &u, &v, &z);
-        eval_reproj_kernel(&rp, u, v, z, &mx, &my);
-        assert_near(mx, 0.0f, 1e-3f);
-        assert_near(my, 0.0f, 1e-3f);
+        for (int col = 0; col <= 1310; col += 655) {
+            for (int row = 0; row <= 602; row += 301) {
+                PSCameraVector mv = PSCameraMotion(&rp, col, row, rp.q - 1.0f);
+                assert_near(mv.x, 0.0f, 1e-3f);
+                assert_near(mv.y, 0.0f, 1e-3f);
+            }
+        }
     }
 
     // 5. Reprojection kernel: moving + yawing + jittered camera matches unjittered prev-curr.
@@ -168,15 +160,20 @@ int main(void) {
     float jx = 0.25f, jy = -0.166667f;
     assert(PSMetalBuildCameraReproj(&curr, &prev, 1311, 603, jx, jy, &rp));
     const float pts[4][3] = {{0.0f, 0.0f, 2.0f}, {0.4f, -0.3f, 4.0f}, {-1.5f, 1.2f, 12.0f}, {3.0f, 2.0f, 80.0f}};
-    for (int k = 0; k < 4; ++k) {
-        float uJ, vJ, zJ, uC, vC, zC, uP, vP, zP;
-        project_world(&curr, pts[k][0], pts[k][1], pts[k][2], jx, jy, &uJ, &vJ, &zJ);
-        project_world(&curr, pts[k][0], pts[k][1], pts[k][2], 0.0f, 0.0f, &uC, &vC, &zC);
-        project_world(&prev, pts[k][0], pts[k][1], pts[k][2], 0.0f, 0.0f, &uP, &vP, &zP);
-        eval_reproj_kernel(&rp, uJ, vJ, zJ, &mx, &my);
-        assert_near(mx, (uP - uC) * 1311.0f, 1e-3f);
-        assert_near(my, (vP - vC) * 603.0f, 1e-3f);
-    }
+    for (int k = 0; k < 4; ++k)
+        check_motion(&curr, &prev, &rp, pts[k][0], pts[k][1], pts[k][2]);
+    PSMetalCameraPose wide = curr;
+    wide.fov = 1.12f;
+    wide.aspect = 2.0f;
+    assert(PSMetalBuildCameraReproj(&wide, &prev, 1311, 603, jx, jy, &rp));
+    for (int k = 0; k < 4; ++k)
+        check_motion(&wide, &prev, &rp, pts[k][0], pts[k][1], pts[k][2]);
+    // A point behind the previous camera cannot supply a motion vector.
+    PSMetalCameraPose ahead = curr;
+    ahead.matrix[14] += 1.0f;
+    assert(PSMetalBuildCameraReproj(&curr, &ahead, 1311, 603, jx, jy, &rp));
+    PSCameraVector clipped = PSCameraMotion(&rp, 655, 301, rp.qNear / 0.5f);
+    assert(clipped.x == 0 && clipped.y == 0);
 
     // 6. Scale/padding/aspect validation.
     assert(PSMetalTemporalConfigValid(1312, 604, 1311, 603, 2622, 1206, 1.0f, 3.0f));
@@ -287,6 +284,11 @@ int main(void) {
     assert(st.resetPending && !st.prevHadWorld && !st.currHasWorld);
     PSMetalTemporalConfigure(&st, 1495, 687, 1495, 687, 0, 1, 3);
     assert(!st.enabled && st.outputW == 1495 && st.outputH == 687);
+    // Gameplay diagnostics use the camera marker even with MetalFX off.
+    PSMetalTemporalBeginWorldFrame(&st, &curr);
+    assert(st.currHasWorld);
+    PSMetalTemporalEndFrame(&st);
+    assert(!st.currHasWorld);
 
     puts("OK");
     return 0;

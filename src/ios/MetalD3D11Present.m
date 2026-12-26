@@ -308,8 +308,10 @@ static int bkPresent(void *u, PSHandleId sc_id, PSHandleId backbuf_id, uint32_t 
     PSMetalD3D11 *self = (__bridge PSMetalD3D11 *)u;
     ps_metal_end_pass(self);
     ps_metal_drain_clears(self);
-    self->_work.scene = self->_rt.stats.occlusion_ended != self->_lastOcclusion;
-    self->_lastOcclusion = self->_rt.stats.occlusion_ended;
+    // Capture before EndFrame resets the camera marker and before the
+    // asynchronous presentation handler can observe a different frame.
+    BOOL world = self->_temporal.currHasWorld;
+    self->_work.scene = world;
     PSMetalD3D11Slot *bb = slotOf(self, backbuf_id);
     id<MTLTexture> bbTex = (bb && bb->texture) ? bb->texture : nil;
     unsigned bw = bbTex ? (unsigned)bbTex.width : 0u;
@@ -400,7 +402,7 @@ static int bkPresent(void *u, PSHandleId sc_id, PSHandleId backbuf_id, uint32_t 
                 double shown = frame.presentedTime;
                 if (shown > 0) {
                     __atomic_add_fetch(&self->_displayed, 1, __ATOMIC_RELAXED);
-                    @synchronized(self) { PSTimingTick(&self->_timing.displayed, shown); }
+                    @synchronized(self) { PSTimingDisplay(&self->_timing, shown, world); }
                 }
             }];
             ++self->_scheduled;
@@ -465,8 +467,10 @@ static int bkPresent(void *u, PSHandleId sc_id, PSHandleId backbuf_id, uint32_t 
                     self->_work.readBytes = cur.read_bytes - prev->read_bytes;
                     self->_work.archiveBytes = cur.archive_bytes - prev->archive_bytes;
                     self->_work.archive = (cur.archive_ns - prev->archive_ns) * 1e-9;
-                    if (cur.focus_tid == prev->focus_tid && self->_prevThreadNs && threadNs >= self->_prevThreadNs)
+                    if (cur.focus_tid == prev->focus_tid && self->_prevThreadNs && threadNs >= self->_prevThreadNs) {
                         self->_work.cpuThread = (threadNs - self->_prevThreadNs) * 1e-9;
+                        self->_work.hasThreadTime = 1;
+                    }
                 }
                 self->_prevPerf = cur;
                 self->_prevThreadNs = threadNs;
@@ -474,10 +478,8 @@ static int bkPresent(void *u, PSHandleId sc_id, PSHandleId backbuf_id, uint32_t 
 #endif
                 PSTimingSubmit(&self->_timing, submitted, self->_work);
                 if (thermal >= 0) PSTimingThermal(&self->_timing, (unsigned)thermal);
-                self->_work = (PSFrameCost){0};
-            } else {
-                self->_work = (PSFrameCost){0};
             }
+            self->_work = (PSFrameCost){0};
         }
     }
     return 1;
@@ -559,38 +561,13 @@ BOOL ps_metal_attach_output(PSMetalD3D11 *self, CAMetalLayer *output) {
     // device depth, blending in depth-matched half-resolution object motion.
     NSString *motionSrc = @"#include <metal_stdlib>\nusing namespace metal;\n"
     PS_MOTION_MSL "\n" PS_MOTION_STRING(
-        struct Reproj {
-            float4 m0,m1,m2,m3;
-            float invX,invY,q,qNear,prevX,prevY,clipJx,clipJy,jCurrX,jCurrY,activeW,activeH;
-            float prevJitterX,prevJitterY;
-            uint useObjects,pad;
-        };
-        inline float2 cameraMotion(uint2 gid, float viewZ, constant Reproj &p) {
-            float2 size = float2(p.activeW,p.activeH);
-            float2 uv = (float2(gid)+0.5f)/size;
-            float2 ndc = uv * float2(2,-2) + float2(-1,1) - float2(p.clipJx,p.clipJy);
-            float2 xy = ndc * viewZ * float2(p.invX,p.invY);
-            float4 pv = xy.x*p.m0 + xy.y*p.m1 + viewZ*p.m2 + p.m3;
-            if (pv.z <= 1e-4f) return float2(0);
-            float2 prev = 0.5f + pv.xy * float2(0.5f*p.prevX,-0.5f*p.prevY) / pv.z;
-            return (prev - uv)*size + float2(p.jCurrX,p.jCurrY);
-        }
-        inline float2 objectMotion(float4 geom, constant Reproj &p) {
-            return float2(PSObjectMotionX(geom.x,p.activeW,p.jCurrX,p.prevJitterX),
-                          PSObjectMotionY(geom.y,p.activeH,p.jCurrY,p.prevJitterY));
-        }
-        inline bool usableMotion(float viewZ, float4 geom) {
-            return all(isfinite(geom)) && PSObjectDepthMatch(viewZ,geom.z,geom.w);
-        }
         inline float3 motionTap(float4 sampleValue, float viewZ, float footprint, float weight) {
             if (!all(isfinite(sampleValue)) || !PSObjectNeighborMatches(viewZ,sampleValue.z,sampleValue.w,footprint))
                 return float3(0);
             return float3(sampleValue.x,sampleValue.y,1.0f) * weight;
         }
-        inline float4 sceneMotion(texture2d<half,access::read> geometry, uint2 gid, float viewZ) {
+        inline float2 filteredMotion(texture2d<half,access::read> geometry, uint2 gid, float4 center, float viewZ) {
             uint2 base = gid / 2u;
-            float4 center = float4(geometry.read(base));
-            if (!usableMotion(viewZ,center)) return center;
             // A full-resolution pixel center is 1/4 texel from its containing
             // half-resolution texel center. Renormalize the 9:3:3:1 bilinear
             // weights using only taps on the same visible surface.
@@ -601,22 +578,35 @@ BOOL ps_metal_attach_output(PSMetalD3D11 *self, CAMetalLayer *output) {
             sum += motionTap(float4(geometry.read(uint2(other.x,base.y))),viewZ,center.w,3.0f);
             sum += motionTap(float4(geometry.read(uint2(base.x,other.y))),viewZ,center.w,3.0f);
             sum += motionTap(float4(geometry.read(other)),viewZ,center.w,1.0f);
-            center.xy = sum.xy / sum.z;
-            return center;
+            return sum.xy / sum.z;
+        }
+        inline float2 sceneMotion(texture2d<half,access::read> geometry, uint2 gid, float d,
+                                  constant PSMetalCameraReproj &p) {
+            float4 center = p.useObjects ? float4(geometry.read(gid / 2u)) : float4(0);
+            // The cleared motion target has zero footprint. Only reconstruct
+            // view-space depth for pixels that could have object motion.
+            if (center.w != 0.0f && all(isfinite(center))) {
+                float viewZ = p.qNear / d;
+                if (PSObjectDepthMatch(viewZ,center.z,center.w)) {
+                    float2 delta = filteredMotion(geometry,gid,center,viewZ);
+                    return float2(PSObjectMotionX(delta.x,p.activeW,p.jCurrX,p.prevJitterX),
+                                  PSObjectMotionY(delta.y,p.activeH,p.jCurrY,p.prevJitterY));
+                }
+            }
+            PSCameraVector mv = PSCameraMotion(&p,float(gid.x),float(gid.y),d);
+            return float2(mv.x,mv.y);
         }
         kernel void temporalMotionCS(
             depth2d<float,access::read> depthIn [[texture(0)]],
             texture2d<float,access::write> depthOut [[texture(1)]],
             texture2d<half,access::write> motionOut [[texture(2)]],
             texture2d<half,access::read> geometry [[texture(3)]],
-            constant Reproj &p [[buffer(0)]],
+            constant PSMetalCameraReproj &p [[buffer(0)]],
             uint2 gid [[thread_position_in_grid]]) {
             if (gid.x>=depthOut.get_width() || gid.y>=depthOut.get_height()) return;
             float z = depthIn.read(gid,0);
             depthOut.write(float4(z,0,0,1),gid);
-            float viewZ = p.qNear / max(p.q-z,1e-6f);
-            float4 geom = p.useObjects ? sceneMotion(geometry,gid,viewZ) : float4(0);
-            float2 mv = usableMotion(viewZ,geom) ? objectMotion(geom,p) : cameraMotion(gid,viewZ,p);
+            float2 mv = sceneMotion(geometry,gid,max(p.q-z,1e-6f),p);
             motionOut.write(half4(half2(mv),0,1),gid);
         }
     );

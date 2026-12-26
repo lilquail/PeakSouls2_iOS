@@ -191,11 +191,9 @@ typedef struct {
     PSMetalTargets _targets;
     PSMetalClears _clears;
     NSUInteger _passWidth, _passHeight;
-    unsigned _lastOcclusion;
     PSEncoderBindings _bindings;
     uint64_t _bindingSerial;
     unsigned _skippedBinds;
-    unsigned _inlineWrites, _unchangedWrites;
     PSShaderKey _shaderKeys[PS_SHADER_SLOTS];
     PSShaderJob *_shaderJobs[PS_SHADER_SLOTS];
     MTLCompileOptions *_compileOpts;

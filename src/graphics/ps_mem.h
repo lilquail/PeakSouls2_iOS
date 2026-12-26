@@ -13,29 +13,48 @@ static inline void ps_copy(void *dst, const void *src, size_t n) {
     if (n) __builtin_memcpy(dst, src, n);
 }
 
-// Single-pass compare-and-copy for hot constant buffer updates: scans 8 bytes
-// at a time and copies only from the first differing word, avoiding a second
-// read pass over the matching prefix. Returns 1 if dst changed, 0 if identical.
+// Small, fixed-size comparisons. Freestanding Clang emits a call for memcmp,
+// but can combine these unaligned loads into paired or vector loads.
+static inline int ps_bytes_equal(const void *lhs, const void *rhs, size_t n) {
+    const uint8_t *a = (const uint8_t *)lhs, *b = (const uint8_t *)rhs;
+    uint64_t diff = 0;
+    size_t i = 0;
+    for (; n - i >= 8; i += 8) {
+        uint64_t x, y;
+        __builtin_memcpy(&x, a + i, sizeof x);
+        __builtin_memcpy(&y, b + i, sizeof y);
+        diff |= x ^ y;
+    }
+    for (; i < n; ++i) diff |= a[i] ^ b[i];
+    return diff == 0;
+}
+
+// Compare two 16-byte constant registers at a time. Copy from the first
+// differing block and leave identical buffers untouched, including partial updates.
 static inline int ps_update_bytes(void *dst, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
-    size_t i = 0;
-    for (; i + 8u <= n; i += 8u) {
-        uint64_t a, b;
-        __builtin_memcpy(&a, d + i, 8u);
-        __builtin_memcpy(&b, s + i, 8u);
-        if (a != b) {
-            __builtin_memcpy(d + i, s + i, n - i);
-            return 1;
-        }
+    while (n >= 32) {
+        if (!ps_bytes_equal(d, s, 32)) goto copy;
+        d += 32;
+        s += 32;
+        n -= 32;
     }
-    for (; i < n; ++i) {
-        if (d[i] != s[i]) {
-            __builtin_memcpy(d + i, s + i, n - i);
-            return 1;
-        }
+    if (n >= 16) {
+        if (!ps_bytes_equal(d, s, 16)) goto copy;
+        d += 16;
+        s += 16;
+        n -= 16;
     }
-    return 0;
+    while (n && *d == *s) {
+        ++d;
+        ++s;
+        --n;
+    }
+    if (!n) return 0;
+copy:
+    __builtin_memcpy(d, s, n);
+    return 1;
 }
 
 // True for DXGI BC1/BC2/BC3 (typeless, unorm, unorm_srgb): formats 70..78.
