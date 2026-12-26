@@ -130,7 +130,7 @@ NSString *PSRecoverUnfinishedSessionLog(NSString *revision) {
 NSString *PSFormatLiveReport(NSString *revision, NSString *status, unsigned elapsedSec,
                              unsigned displayedFrames, PSMemorySample mem,
                              NSString *sessionTag, NSString *timingReport) {
-    char perf[1024] = {0};
+    char perf[2048] = {0};
     PSAOTPerfReport(perf, sizeof perf);
     return [NSString stringWithFormat:
         @"%@\n%@ at %u s.\nDisplayed %u frames, footprint %@, sampled peak %@.\n%@\n%@\n%s",

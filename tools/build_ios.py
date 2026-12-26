@@ -439,7 +439,7 @@ def _bundle_assets(fw: Path, aot: bool) -> tuple[dict[str, Path], dict[str, Path
     return notices, fonts
 
 
-def _compute_revision(out: Path, aot_ctx: AOTContext | None, notices: dict[str, Path], fonts: dict[str, Path]) -> str:
+def _compute_revision(out: Path, aot_ctx: AOTContext | None, notices: dict[str, Path], fonts: dict[str, Path], cpu: str) -> str:
     inputs: list[Path] = [
         Path(__file__),
         Path(config.__file__),
@@ -468,7 +468,7 @@ def _compute_revision(out: Path, aot_ctx: AOTContext | None, notices: dict[str, 
     inputs.extend(notices.values())
     inputs.extend(fonts.values())
 
-    stamp = f"{DEVICE_TEST}/{BUNDLE_VERSION}/{int(aot_ctx is not None)}/".encode("ascii")
+    stamp = f"{DEVICE_TEST}/{BUNDLE_VERSION}/{int(aot_ctx is not None)}/{cpu}/".encode("ascii")
     digest = hashlib.sha256(stamp)
     for f in inputs:
         with f.open("rb") as fp:
@@ -478,12 +478,12 @@ def _compute_revision(out: Path, aot_ctx: AOTContext | None, notices: dict[str, 
 
 
 def _plan_compile_jobs(
-    out: Path, clang: Path, fw: Path, aot_ctx: AOTContext | None
+    out: Path, clang: Path, fw: Path, aot_ctx: AOTContext | None, cpu: str
 ) -> tuple[list[tuple[str, list[str]]], list[str], list[str]]:
     base_flags = [
         str(clang),
         "-target", config.TARGET_IOS,
-        "-mcpu=apple-a12",
+        f"-mcpu={cpu}",
         "-ffreestanding",
         "-fblocks",
         "-Oz",
@@ -528,7 +528,7 @@ def _plan_compile_jobs(
     if aot_ctx is not None:
         fw_rt = fw / "win64" / "runtime"
         native_flags = [
-            str(clang), "-target", config.TARGET_IOS, "-mcpu=apple-a12", "-DRT_RELAX_FP",
+            str(clang), "-target", config.TARGET_IOS, f"-mcpu={cpu}", "-DRT_RELAX_FP",
             "-isystem", str(aot_ctx.darwin_hdrs), "-std=gnu11", "-O2", "-fno-math-errno", "-flto=thin",
             f"-I{config.SRC_GRAPHICS}", f"-I{config.SRC_RECOMP}", f"-I{fw_rt}", f"-I{config.GEN_DIR}",
             "-include", str(aot_ctx.prefix),
@@ -539,8 +539,8 @@ def _plan_compile_jobs(
             link_extra.append(obj)
 
         audio_flags = [
-            str(clang), "-target", config.TARGET_IOS, "-mcpu=apple-a12",
-            "-isystem", str(aot_ctx.darwin_hdrs), "-std=gnu11", "-O3", "-fno-math-errno", "-DNDEBUG",
+            str(clang), "-target", config.TARGET_IOS, f"-mcpu={cpu}",
+            "-isystem", str(aot_ctx.darwin_hdrs), "-std=gnu11", "-O3", "-fno-math-errno", "-flto=thin", "-DNDEBUG",
             f"-I{config.SRC_AUDIO}",
         ]
         for src in config.AUDIO_SRCS:
@@ -555,7 +555,7 @@ def _plan_compile_jobs(
         # Specialized translation units resolve ahead of the stock archive,
         # keeping the original guest function table and IDs intact.
         spec_flags = [
-            str(clang), "-target", config.TARGET_IOS, "-mcpu=apple-a12", "-DRT_RELAX_FP",
+            str(clang), "-target", config.TARGET_IOS, f"-mcpu={cpu}", *config.AOT_SAFE_FLAGS,
             "-ffreestanding", "-std=gnu11", "-O2", "-include", str(aot_ctx.prefix),
             f"-I{aot_ctx.archive.parent / 'headers'}", f"-I{fw_rt}", f"-I{config.GEN_DIR}",
         ]
@@ -689,7 +689,7 @@ def _package_and_verify_ipa(
     return ipa_tmp
 
 
-def _publish_ipa(ipa_tmp: Path, revision: str, aot_ctx: AOTContext | None, translated_count: int) -> None:
+def _publish_ipa(ipa_tmp: Path, revision: str, aot_ctx: AOTContext | None, translated_count: int, cpu: str) -> None:
     package = config.BUILD / f"{config.APP_NAME}-{revision}.ipa"
     ipa_bytes = ipa_tmp.read_bytes()
     digest = hashlib.sha256(ipa_bytes).hexdigest()
@@ -700,6 +700,7 @@ def _publish_ipa(ipa_tmp: Path, revision: str, aot_ctx: AOTContext | None, trans
         "build": revision,
         "sha256": digest,
         "device_test": DEVICE_TEST,
+        "cpu": cpu,
         "aot": {"enabled": aot_ctx is not None},
     }
     if aot_ctx is not None:
@@ -725,6 +726,7 @@ def main() -> int:
     parser.add_argument("--test-only", action="store_true", help="Verify and discard the temporary IPA.")
     parser.add_argument("--no-cache", action="store_true", help="Ignore build/.cache and rebuild objects from scratch.")
     parser.add_argument("--no-aot", action="store_true", help="Build diagnostics/launcher IPA without libscholar_arm64.a.")
+    parser.add_argument("--cpu", choices=config.IOS_CPUS, default=None, help="Target Apple Silicon -mcpu (default: PEAKSOULS_IOS_CPU, archive.opt, or apple-a12).")
     parser.add_argument("--framework", type=Path, default=config.FW)
     parser.add_argument("--clang", type=Path, default=config.find_clang(require_lld=True) or Path(r"C:\Program Files\LLVM\bin\clang.exe"))
     args = parser.parse_args()
@@ -740,20 +742,22 @@ def main() -> int:
         out = Path(tmp)
         kernel = _prepare_winmodule_tables(out, clang, use_cache)
         aot_ctx = _prepare_aot_context(out, archive_path) if aot else None
+        archive_opt = aot_ctx.archive.with_name("archive.opt").read_text(encoding="ascii") if aot_ctx is not None else None
+        cpu = config.resolve_ios_cpu(args.cpu, archive_opt=archive_opt)
         notices, fonts = _bundle_assets(fw, aot)
-        revision = _compute_revision(out, aot_ctx, notices, fonts)
+        revision = _compute_revision(out, aot_ctx, notices, fonts, cpu)
         (out / "build_id.h").write_text(f'#define BUILD_ID "{revision}"\n', encoding="utf-8")
 
-        jobs, objs, link_extra = _plan_compile_jobs(out, clang, fw, aot_ctx)
+        jobs, objs, link_extra = _plan_compile_jobs(out, clang, fw, aot_ctx, cpu)
         _compile_objects(jobs, out, clang, use_cache)
         exe_bytes = _link_executable(linker, out, objs, link_extra)
         translated_count = _verify_executable(exe_bytes, kernel, aot)
         ipa_tmp = _package_and_verify_ipa(out, revision, exe_bytes, fonts, notices)
 
         if args.test_only:
-            print(f"PASS  Build {revision} verified (test-only; no IPA written).")
+            print(f"PASS  Build {revision} ({cpu}) verified (test-only; no IPA written).")
             return 0
-        _publish_ipa(ipa_tmp, revision, aot_ctx, translated_count)
+        _publish_ipa(ipa_tmp, revision, aot_ctx, translated_count, cpu)
     return 0
 
 

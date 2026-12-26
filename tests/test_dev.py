@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 import zlib
 
-from tools import dev
+from tools import config, dev
 
 
 class DevTests(unittest.TestCase):
@@ -46,6 +46,25 @@ class DevTests(unittest.TestCase):
             return response.status, response.read()
         finally:
             conn.close()
+
+    def test_ios_cpu_resolution_and_safe_aot_flags(self):
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(config.resolve_ios_cpu(), "apple-a12")
+            self.assertEqual(
+                config.resolve_ios_cpu(archive_opt="-O2 -mcpu=apple-a18 -DRT_RELAX_FP"),
+                "apple-a18",
+            )
+            self.assertEqual(
+                config.resolve_ios_cpu("apple-a15", archive_opt="-O2 -mcpu=apple-a18"),
+                "apple-a15",
+            )
+        with patch.dict("os.environ", {"PEAKSOULS_IOS_CPU": "apple-a16"}, clear=True):
+            self.assertEqual(config.resolve_ios_cpu(archive_opt="-O2 -mcpu=apple-a18"), "apple-a16")
+            self.assertEqual(config.resolve_ios_cpu("apple-a13"), "apple-a13")
+        with self.assertRaises(ValueError):
+            config.resolve_ios_cpu("apple-a99")
+        for flag in ("-DRT_RELAX_FP", "-fno-stack-protector", "-fno-math-errno", "-fno-trapping-math"):
+            self.assertIn(flag, config.AOT_SAFE_FLAGS)
 
     def test_install_targets_classic_when_pal_is_installed(self):
         self.assertIn(b"Open in AltStore Classic", self.request("")[1])
@@ -249,3 +268,22 @@ class DevTests(unittest.TestCase):
             self.assertEqual(conn.getresponse().status, 403)
         finally:
             conn.close()
+
+    def test_ios_cpu_resolution_and_safe_aot_flags(self):
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(config.resolve_ios_cpu(), "apple-a12")
+            self.assertEqual(
+                config.resolve_ios_cpu(archive_opt="-O2 -mcpu=apple-a18 -DRT_RELAX_FP"),
+                "apple-a18",
+            )
+            self.assertEqual(
+                config.resolve_ios_cpu("apple-a15", archive_opt="-O2 -mcpu=apple-a18"),
+                "apple-a15",
+            )
+        with patch.dict("os.environ", {"PEAKSOULS_IOS_CPU": "apple-a16"}, clear=True):
+            self.assertEqual(config.resolve_ios_cpu(archive_opt="-O2 -mcpu=apple-a18"), "apple-a16")
+            self.assertEqual(config.resolve_ios_cpu("apple-a13"), "apple-a13")
+        with self.assertRaises(ValueError):
+            config.resolve_ios_cpu("apple-a99")
+        for flag in ("-DRT_RELAX_FP", "-fno-stack-protector", "-fno-math-errno", "-fno-trapping-math"):
+            self.assertIn(flag, config.AOT_SAFE_FLAGS)

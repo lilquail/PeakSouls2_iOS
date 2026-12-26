@@ -109,7 +109,8 @@ def compile_one(job: tuple[list[str], Path, Path, list[Path]]) -> tuple[str, boo
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", choices=("windows", "ios"), default="windows")
-    parser.add_argument("--opt", default="-O1", help="Optimization level for generated code_*.c (-O1 fast compile, -O2 release)")
+    parser.add_argument("--opt", default="-O1", help="Optimization level for generated code_*.c (-O1 fast compile, -O2 release, -Os size)")
+    parser.add_argument("--cpu", choices=config.IOS_CPUS, default=None, help="Target Apple Silicon -mcpu for iOS builds (default: PEAKSOULS_IOS_CPU or apple-a12)")
     parser.add_argument("--debug", action="store_true", help="Emit CodeView line tables and PDB (Windows target only)")
     parser.add_argument("--jobs", type=int, default=min(16, max(1, os.cpu_count() or 4)))
     parser.add_argument("--limit", type=int, default=0, help="Only compile first N code_*.c files (for quick compile check)")
@@ -181,16 +182,17 @@ def main() -> int:
             all_objs.append(obj)
             jobs.append(([*common, "-O2", "-Wall", "-Wextra", "-c", str(src), "-o", str(obj)], src, obj, rt_deps))
     else:
+        cpu = config.resolve_ios_cpu(args.cpu)
         hdr_dir = out_root / "headers"
         ensure_ios_headers(hdr_dir)
         prefix = namespace_header(out_root)
-        obj_dir = out_root / ("aot" + args.opt + "-a12-rfp")
+        obj_dir = out_root / f"aot{args.opt}-{cpu}-rfp-nsp"
         obj_dir.mkdir(exist_ok=True)
         common = [
             str(clang),
             "-target", config.TARGET_IOS,
-            "-mcpu=apple-a12",
-            "-DRT_RELAX_FP",
+            f"-mcpu={cpu}",
+            *config.AOT_SAFE_FLAGS,
             "-include", str(prefix),
             "-ffreestanding",
             "-std=gnu11",
@@ -212,7 +214,8 @@ def main() -> int:
         all_objs.append(tbl_obj)
         jobs.append(([*common, "-O1", "-c", str(tbl), "-o", str(tbl_obj)], tbl, tbl_obj, gen_deps + [config.FW_RT / "tables.h"]))
 
-    print(f"Building {len(jobs)} units for {args.target} ({args.opt}, {args.jobs} jobs)...", flush=True)
+    target_desc = f"{args.target}/{cpu}" if args.target == "ios" else args.target
+    print(f"Building {len(jobs)} units for {target_desc} ({args.opt}, {args.jobs} jobs)...", flush=True)
     compiled = 0
     errors: list[str] = []
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
@@ -255,7 +258,8 @@ def main() -> int:
         temporary.unlink(missing_ok=True)
         subprocess.run([str(ar), "rcs", str(temporary), f"@{rsp}"], check=True)
         temporary.replace(lib_out)
-        (out_root / "archive.opt").write_text(f"{args.opt} -mcpu=apple-a12 -DRT_RELAX_FP", encoding="ascii")
+        opt_meta = " ".join((args.opt, f"-mcpu={cpu}", *config.AOT_SAFE_FLAGS))
+        (out_root / "archive.opt").write_text(opt_meta, encoding="ascii")
         t2 = time.perf_counter()
         print(f"Archived {lib_out} ({lib_out.stat().st_size / (1024*1024):.1f} MiB) in {t2 - t1:.2f}s", flush=True)
     return 0

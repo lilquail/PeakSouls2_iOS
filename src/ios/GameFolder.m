@@ -404,7 +404,7 @@ static int gameProgress(void *opaque,uint64_t steps) {
         [text appendFormat:@"ARM64 draws %u, presents %u, shaders %u, textures %u, pipelines %u, hardware BC %u\n",
             stats.draws,stats.presents,stats.shaders_created,stats.tex2d_created,
             renderer.cachedPipelineCount,renderer.supportsBC];
-        char perf[640];
+        char perf[2048];
         if (PSAOTPerfReport(perf,sizeof perf))
             [text appendFormat:@"%@\n",[NSString stringWithUTF8String:perf]];
         [text appendFormat:@"%@\n",renderer.failure ?: @"No Metal error reported."];

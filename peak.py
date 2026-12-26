@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-from tools.config import BUILD, FW as FRAMEWORK, ROOT, find_clang
+from tools.config import AOT_OPT_CHOICES, AOT_OPT_DEFAULT, BUILD, FW as FRAMEWORK, IOS_CPUS, ROOT, find_clang
 from tools import depot_codec
 
 ENV = ROOT / ".venv"
@@ -164,7 +164,9 @@ def main():
     build_cmd.add_argument("--no-cache", action="store_true", help="Ignore build/.cache and rebuild objects.")
     build_cmd.add_argument("--windows", action="store_true", help="Build native Windows runner build/recomp/windows/scholar_recomp.exe.")
     build_cmd.add_argument("--debug", action="store_true", help="Emit CodeView PDB symbols when building the Windows runner.")
-    build_cmd.add_argument("--aot", action="store_true", help="Rebuild build/recomp/ios/libscholar_arm64.a (-Os) before packaging the IPA.")
+    build_cmd.add_argument("--aot", action="store_true", help="Rebuild build/recomp/ios/libscholar_arm64.a before packaging the IPA.")
+    build_cmd.add_argument("--opt", choices=AOT_OPT_CHOICES, default=AOT_OPT_DEFAULT, help="Optimization level for --aot (default: -O2).")
+    build_cmd.add_argument("--cpu", choices=IOS_CPUS, default=None, help="Target Apple Silicon -mcpu for iOS builds (default: PEAKSOULS_IOS_CPU, archive.opt, or apple-a12).")
     build_cmd.add_argument("--no-aot", action="store_true", help="Build launcher/diagnostics IPA without libscholar_arm64.a.")
 
     run_cmd = commands.add_parser("run", help="Incrementally build and launch the Windows bring-up runner.")
@@ -295,7 +297,10 @@ def main():
         raise SystemExit(subprocess.call(cmd, cwd=ROOT))
 
     if args.action == "build" and args.aot:
-        run(PY, "-B", ROOT / "tools/build_recomp.py", "--target", "ios", "--opt=-Os")
+        aot_cmd = [PY, "-B", ROOT / "tools/build_recomp.py", "--target", "ios", f"--opt={args.opt}"]
+        if args.cpu:
+            aot_cmd.append(f"--cpu={args.cpu}")
+        run(*aot_cmd)
 
     fast = getattr(args, "fast", False)
     if not fast:
@@ -306,6 +311,8 @@ def main():
         flags.append("--no-cache")
     if getattr(args, "no_aot", False):
         flags.append("--no-aot")
+    if getattr(args, "cpu", None):
+        flags.append(f"--cpu={args.cpu}")
     run(PY, "-B", ROOT / "tools/build_ios.py", "--framework", FRAMEWORK, "--clang", clang, *flags)
 
 

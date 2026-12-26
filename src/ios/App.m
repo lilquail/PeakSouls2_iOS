@@ -666,7 +666,7 @@ static void psUncaughtException(NSException *exc) {
     // The guest may never get back to PeekMessage. Keep its objects alive,
     // and make the independent UI checkpoint available for copying.
     if (!gameSurface || attempt!=launching || !sceneActive || self.presentedViewController) return;
-    char perf[1024] = {0};
+    char perf[2048] = {0};
     PSAOTPerfReport(perf,sizeof perf);
     NSString *details=[NSString stringWithFormat:
         @"%@\nStop still pending at %u frames\n%s",lastStartupReport ?: @"",attempt->renderer.displayedFrames,perf];

@@ -26,8 +26,30 @@ FONTS_DIR = ROOT / "third_party" / "fonts"
 
 APP_NAME = "PeakSoulsProbe"
 TARGET_IOS = "arm64-apple-ios18.0"
+IOS_CPU_DEFAULT = "apple-a12"
+IOS_CPUS = ("apple-a12", "apple-a13", "apple-a14", "apple-a15", "apple-a16", "apple-a17", "apple-a18")
+AOT_OPT_CHOICES = ("-O1", "-O2", "-Os")
+AOT_OPT_DEFAULT = "-O2"
+# Safe AOT flags shared between generated code_*.c units and specialized AOT units:
+# guest stacks live on R_rsp (no host stack canary needed), and x86 SSE ops never set errno or trap.
+AOT_SAFE_FLAGS = ("-DRT_RELAX_FP", "-fno-stack-protector", "-fno-math-errno", "-fno-trapping-math")
 DEFAULT_GAME_DIR = Path(os.environ.get("PEAKSOULS_GAME") or
                         r"C:\Program Files (x86)\Steam\steamapps\common\Dark Souls II Scholar of the First Sin\Game")
+
+
+def resolve_ios_cpu(cpu: str | None = None, archive_opt: str | None = None) -> str:
+    """Resolve target Apple Silicon -mcpu: CLI arg > PEAKSOULS_IOS_CPU > archive.opt > apple-a12."""
+    chosen = cpu or os.environ.get("PEAKSOULS_IOS_CPU") or ""
+    if not chosen and archive_opt:
+        for tok in archive_opt.split():
+            if tok.startswith("-mcpu="):
+                chosen = tok.split("=", 1)[1]
+                break
+    if not chosen:
+        chosen = IOS_CPU_DEFAULT
+    if chosen not in IOS_CPUS:
+        raise ValueError(f"Unsupported iOS CPU '{chosen}'. Expected one of: {', '.join(IOS_CPUS)}")
+    return chosen
 
 # Central source manifests shared across build_ios.py, build_recomp.py, and test runners.
 DRM_SRCS = tuple(SRC_DRM / f"{n}.c" for n in (
