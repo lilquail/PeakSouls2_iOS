@@ -4,19 +4,26 @@ import subprocess
 import tempfile
 import unittest
 
+from tests import _build
 from tools import config
 
-ROOT = config.ROOT
-CLANG = config.find_clang()
+TESTS_DIR = config.ROOT / "tests"
+RECOMP_SERVICE_TESTS = tuple(
+    TESTS_DIR / f"recomp_services_{name}.c" for name in ("win32", "files", "fmod", "misc")
+)
+# White-box #included directly by the domain test units above so static internals stay visible.
+WHITEBOX_RECOMP_SRCS = {
+    "recomp_win32.c", "recomp_sync.c", "recomp_input.c", "recomp_fmod_event.c",
+}
 
 
-@unittest.skipUnless(os.name == "nt" and CLANG is not None, "Windows LLVM required")
+@unittest.skipUnless(os.name == "nt" and _build.CLANG is not None, "Windows LLVM required")
 class RecompServices(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("PEAKSOULS_TEST_GAME"), "Set PEAKSOULS_TEST_GAME to a matching Game directory")
     def test_guest_render_resolution(self):
         # Share only a disposable profile. The second launch must override
         # the previous window size even when Scholar saved graphics settings.
-        exe = ROOT / "build/recomp/windows/scholar_recomp.exe"
+        exe = config.ROOT / "build/recomp/windows/scholar_recomp.exe"
         game = Path(os.environ["PEAKSOULS_TEST_GAME"]).resolve()
         with tempfile.TemporaryDirectory() as folder:
             for width, height in ((2144, 1206), (1311, 603)):
@@ -51,29 +58,30 @@ class RecompServices(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("PEAKSOULS_TEST_GAME"), "Set PEAKSOULS_TEST_GAME to a matching Game directory")
     def test_new_game_return(self):
         game = Path(os.environ["PEAKSOULS_TEST_GAME"]).resolve()
-        build = ROOT / "build/recomp"
+        build = config.BUILD / "recomp"
         objects = (build / "windows/objs.rsp").read_text(encoding="utf-8").splitlines()
         with tempfile.TemporaryDirectory() as folder:
             rsp = Path(folder) / "loop.rsp"
             rsp.write_text("\n".join(obj for obj in objects if Path(obj.strip('"')).stem != "recomp_main")
                            + "\n", encoding="utf-8")
-            exe = Path(folder) / "loop.exe"
-            subprocess.run([CLANG, "-std=gnu11", "-O1", "-fuse-ld=lld",
-                            "-Wl,/BASE:0x10000000,/DYNAMICBASE:NO,/STACK:67108864",
-                            "-Ithird_party/recomp-framework/win64/runtime", "-Isrc/recomp",
-                            "-Ibuild/recomp/gen", "tests/recomp_new_game.c", f"@{rsp}", "-o", exe],
-                           cwd=ROOT, check=True)
+            exe = _build.compile_host(
+                (TESTS_DIR / "recomp_new_game.c", f"@{rsp}"),
+                Path(folder) / "loop.exe", cwd=config.ROOT,
+                std="gnu11", opt="-O1", lld=True, werror=False,
+                includes=(config.FW_RT, config.SRC_RECOMP, config.GEN_DIR),
+                extra=("-Wl,/BASE:0x10000000,/DYNAMICBASE:NO,/STACK:67108864",),
+            )
             subprocess.run([exe, game, game / "DarkSoulsII.exe"], cwd=folder, check=True, timeout=20)
 
     def test_guest_calls(self):
+        recomp_srcs = tuple(s for s in config.RECOMP_COMMON_SRCS if s.name not in WHITEBOX_RECOMP_SRCS)
         with tempfile.TemporaryDirectory() as folder:
-            exe = Path(folder) / "services.exe"
-            subprocess.run([CLANG, "-std=gnu11", "-O1", "-fuse-ld=lld",
-                            "-Wl,/opt:ref", "-D_CRT_SECURE_NO_WARNINGS",
-                            "-Ithird_party/recomp-framework/win64/runtime", "-Isrc/recomp",
-                            "-Isrc/graphics", "-Isrc/audio",
-                            "tests/recomp_services.c", "src/recomp/recomp_core.c",
-                            *(str(s) for s in config.AUDIO_SRCS),
-                            *(str(s) for s in config.GFX_SRCS),
-                            "-o", exe], cwd=ROOT, check=True)
+            exe = _build.compile_host(
+                (*RECOMP_SERVICE_TESTS, *recomp_srcs, *config.AUDIO_SRCS, *config.GFX_SRCS),
+                Path(folder) / "services.exe", cwd=config.ROOT,
+                std="gnu11", opt="-O1", lld=True, werror=False,
+                defines=("_CRT_SECURE_NO_WARNINGS",),
+                includes=(config.FW_RT, config.SRC_RECOMP, config.SRC_GRAPHICS, config.SRC_AUDIO, TESTS_DIR),
+                extra=("-Wl,/opt:ref",),
+            )
             subprocess.run([exe], cwd=folder, check=True, timeout=15)

@@ -4,10 +4,11 @@ import subprocess
 import tempfile
 import unittest
 
+from tests import _build
 from tools import config
 
 
-@unittest.skipUnless(config.find_clang(), "LLVM required")
+@unittest.skipUnless(_build.CLANG, "LLVM required")
 class LauncherTests(unittest.TestCase):
     def test_setup_and_layout(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -55,6 +56,8 @@ int main(void) {
     return 0;
 }
 """, encoding="utf-8")
-            subprocess.run([config.find_clang(), "-std=c11", "-I", config.SRC_IOS,
-                            fixture, "-o", exe], cwd=config.ROOT, check=True)
+            _build.compile_host(
+                (fixture,), exe, cwd=config.ROOT,
+                opt="", werror=False, includes=(config.SRC_IOS,),
+            )
             subprocess.run([exe], cwd=folder, check=True)

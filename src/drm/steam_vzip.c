@@ -1,4 +1,5 @@
 #include "steam_depot.h"
+#include "steam_wire.h"
 #include "LzmaDec.h"
 
 extern void *malloc(size_t);
@@ -15,10 +16,8 @@ static void release(ISzAllocPtr self,void *p) {
 
 int PSDepotVZip(PSBytes chunk,uint8_t *out,unsigned size) {
     if (!out || !size || size>PS_CHUNK_SIZE || !chunk.p || chunk.n<27 ||
-        __builtin_memcmp(chunk.p,"VZa",3) || __builtin_memcmp(chunk.p+chunk.n-2,"zv",2)) return 0;
-    uint32_t expected;
-    __builtin_memcpy(&expected,chunk.p+chunk.n-6,4);
-    if (expected!=size) return 0;
+        __builtin_memcmp(chunk.p,"VZa",3) || __builtin_memcmp(chunk.p+chunk.n-2,"zv",2) ||
+        ps_le32(chunk.p+chunk.n-6)!=size) return 0;
     const ISzAlloc alloc={allocate,release};
     SizeT packed=chunk.n-22,written=size;
     ELzmaStatus status;

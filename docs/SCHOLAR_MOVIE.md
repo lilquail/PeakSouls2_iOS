@@ -97,11 +97,5 @@ state transitions. It exercises 15,075 simulated game updates, delayed
 skip completion, missing media and interruption in both active states.
 It never plays the movie or touches saves.
 
-For a separate host decoder test, compile [prologue_decode.c](../tests/prologue_decode.c)
-with `src/ios/PrologueDecode.c`, the `src/ios` include path and FFmpeg 7.1
-libraries (avformat, avcodec, swresample, avutil). Pass the local WMV
-path as the only argument. The test checks missing media, cancellation,
-6,030 frames, 12,060,000 stereo sample frames and the peak audio lead.
-It sends no frames to a display or audio device. The iPhone tester
-confirmed playback on Test 122 · 38F02B92.
+The iPhone tester confirmed playback on Test 122 · 38F02B92.
 Audio sync and skipping were not separately verified on the phone.

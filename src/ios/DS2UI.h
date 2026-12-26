@@ -31,13 +31,8 @@ typedef enum {
     PSDS2ButtonIcon = 2,      // DS2 octagonal iron medallion button
 } PSDS2ButtonStyle;
 
-// Draw any custom DS2 vector glyph centered inside rect.
-void PSDrawDS2Glyph(CGContextRef ctx, PSDS2IconKind kind, CGRect rect, unsigned rgb, double alpha);
 // Draw the atmospheric Dark Souls II mist & ash backdrop.
 void PSDrawDS2Vista(CGContextRef ctx, double width, double height);
-// Draw a tapered silver/iron/gold horizontal hairline rule.
-void PSDrawDS2TaperedRule(CGContextRef ctx, double x, double y, double width,
-                          unsigned rgb, double alpha, BOOL diamond);
 // Create a shadowed DS2-styled label attached to parent.
 UILabel *PSDS2MakeLabel(UIView *parent, UIFont *font, unsigned rgb);
 // Style modal UINavigationController bars in DS2 obsidian, steel-blue tint, hammered iron, and serif.
@@ -46,14 +41,10 @@ void PSStyleDS2NavigationBar(UINavigationController *nav);
 @interface PSDS2GlyphView : UIView
 @property PSDS2IconKind kind;
 @property unsigned colorRGB;
-@property double glyphAlpha;
 + (instancetype)glyph:(PSDS2IconKind)kind color:(unsigned)rgb;
 @end
 
 @interface PSDS2Rule : UIView
-@property unsigned colorRGB;
-@property double ruleAlpha;
-@property BOOL showDiamond;
 + (instancetype)ruleWithColor:(unsigned)rgb alpha:(double)alpha diamond:(BOOL)diamond;
 @end
 
@@ -64,20 +55,17 @@ void PSStyleDS2NavigationBar(UINavigationController *nav);
 
 // DS2 menu window plate with hammered-iron notched corners and optional steel-blue top header band.
 @interface PSDS2Panel : UIView
-@property double fillAlpha;
-@property double headerHeight; // > 0 draws DS2's signature steel-blue header bar across the top
 + (instancetype)panelWithFillAlpha:(double)alpha headerHeight:(double)headerHeight;
 @end
 
 @interface PSDS2Button : UIControl
-@property PSDS2ButtonStyle style;
-@property PSDS2IconKind icon;
-@property unsigned accentRGB;
-@property unsigned titleRGB;
-@property(copy) NSString *title;
 @property double titleSize;
 + (instancetype)buttonWithStyle:(PSDS2ButtonStyle)style title:(NSString *)title
                            icon:(PSDS2IconKind)icon target:(id)target action:(SEL)action;
++ (instancetype)buttonWithStyle:(PSDS2ButtonStyle)style title:(NSString *)title
+                           icon:(PSDS2IconKind)icon accentRGB:(unsigned)accent
+                       titleRGB:(unsigned)inkRGB titleSize:(double)titleSize
+                         target:(id)target action:(SEL)action;
 - (void)setTitle:(NSString *)title icon:(PSDS2IconKind)icon style:(PSDS2ButtonStyle)style
        accentRGB:(unsigned)accent titleRGB:(unsigned)inkRGB;
 @end

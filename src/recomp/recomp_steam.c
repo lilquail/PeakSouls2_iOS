@@ -4,10 +4,13 @@
 // ---------------- STEAM_API64.DLL ----------------
 
 enum {
-    ST_USER = 0, ST_APPS, ST_UTILS, ST_FRIENDS, ST_STATS, ST_MATCH, ST_NET, ST_CLIENT, ST_COUNT
+    ST_USER = 0, ST_APPS, ST_UTILS, ST_FRIENDS, ST_STUB_VTBL, ST_VTBL_COUNT
 };
-static uint64_t g_steam_vtbls[ST_COUNT][64];
-static uint64_t g_steam_objs[ST_COUNT];
+enum {
+    ST_STATS = 4, ST_MATCH, ST_NET, ST_CLIENT, ST_OBJ_COUNT
+};
+static uint64_t g_steam_vtbls[ST_VTBL_COUNT][64];
+static uint64_t g_steam_objs[ST_OBJ_COUNT];
 static const char g_steam_lang[] = "english";
 static const char g_steam_country[] = "US";
 static const char g_steam_name[] = "Player";
@@ -132,9 +135,11 @@ static void steam_utils_get_text_input(CPU *c) {
 void ps_recomp_steam_init(void) {
     uint64_t fn0 = PSRecompHostFn(steam_ret0, "steam!ret0");
     uint64_t fn1 = PSRecompHostFn(steam_session_ready, "steam!session");
-    for (int i = 0; i < ST_COUNT; i++) {
+    for (int i = 0; i < ST_VTBL_COUNT; i++) {
         for (int s = 0; s < 64; s++) g_steam_vtbls[i][s] = fn0;
-        g_steam_objs[i] = (uint64_t)(uintptr_t)g_steam_vtbls[i];
+    }
+    for (int i = 0; i < ST_OBJ_COUNT; i++) {
+        g_steam_objs[i] = (uint64_t)(uintptr_t)g_steam_vtbls[i < ST_STUB_VTBL ? i : ST_STUB_VTBL];
     }
     // ISteamUser: slot 1 = BLoggedOn, slot 2 = GetSteamID
     g_steam_vtbls[ST_USER][1] = fn1;

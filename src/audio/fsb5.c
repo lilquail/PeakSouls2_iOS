@@ -1,6 +1,6 @@
 #include "fsb5.h"
+#include "../graphics/ps_mem.h"
 
-#include <ctype.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,7 +18,6 @@
 
 struct Fsb5Bank {
     atomic_int refcount;
-    uint32_t version;
     uint32_t mode;
     uint32_t num_samples;
     uint64_t data_base;
@@ -28,7 +27,6 @@ struct Fsb5Bank {
     // Memory-backed storage (when fd/handle not used)
     uint8_t *owned_buf;
     const uint8_t *mem_buf;
-    size_t mem_size;
 
     // Disk-backed storage
 #ifdef _WIN32
@@ -57,15 +55,6 @@ static uint32_t fsb5_freq_from_code(uint32_t code) {
         0, 8000, 11000, 11025, 16000, 22050, 24000, 32000, 44100, 48000
     };
     return code < 10 ? table[code] : 48000;
-}
-
-static int ascii_strcasecmp(const char *a, const char *b) {
-    while (*a && *b) {
-        int ca = tolower((unsigned char)*a++);
-        int cb = tolower((unsigned char)*b++);
-        if (ca != cb) return ca - cb;
-    }
-    return tolower((unsigned char)*a) - tolower((unsigned char)*b);
 }
 
 static void fsb5_free_bank(Fsb5Bank *bank) {
@@ -210,26 +199,26 @@ static int fsb5_parse_metadata(Fsb5Bank *bank, const uint8_t *meta, size_t meta_
 }
 
 static int fsb5_parse_header(const uint8_t hdr[60], uint64_t total_size,
-                             uint32_t *ver, uint32_t *num, uint32_t *shdr_size,
+                             uint32_t *num, uint32_t *shdr_size,
                              uint32_t *name_size, uint32_t *data_size, uint32_t *mode,
                              uint64_t *meta_total) {
     if (memcmp(hdr, "FSB5", 4) != 0) return 0;
-    *ver = rd_u32(hdr + 4);
+    uint32_t ver = rd_u32(hdr + 4);
     *num = rd_u32(hdr + 8);
     *shdr_size = rd_u32(hdr + 12);
     *name_size = rd_u32(hdr + 16);
     *data_size = rd_u32(hdr + 20);
     *mode = rd_u32(hdr + 24);
-    if (*ver != 1 || *num > 65536u) return 0;
+    if (ver != 1 || *num > 65536u) return 0;
     *meta_total = 60ULL + *shdr_size + *name_size;
     return *meta_total <= total_size && *meta_total <= (32ULL << 20);
 }
 
 Fsb5Bank *fsb5_open_memory(const uint8_t *data, size_t size, int copy_data) {
-    uint32_t ver, num, shdr_size, name_size, data_size, mode;
+    uint32_t num, shdr_size, name_size, data_size, mode;
     uint64_t meta_total;
     if (!data || size < 60 ||
-        !fsb5_parse_header(data, size, &ver, &num, &shdr_size, &name_size, &data_size, &mode, &meta_total)) {
+        !fsb5_parse_header(data, size, &num, &shdr_size, &name_size, &data_size, &mode, &meta_total)) {
         return NULL;
     }
 
@@ -241,7 +230,6 @@ Fsb5Bank *fsb5_open_memory(const uint8_t *data, size_t size, int copy_data) {
 #else
     bank->file_handle = INVALID_HANDLE_VALUE;
 #endif
-    bank->version = ver;
     bank->mode = mode;
     bank->num_samples = num;
     bank->total_size = size;
@@ -257,7 +245,6 @@ Fsb5Bank *fsb5_open_memory(const uint8_t *data, size_t size, int copy_data) {
     } else {
         bank->mem_buf = data;
     }
-    bank->mem_size = size;
 
     if (!fsb5_parse_metadata(bank, bank->mem_buf, size, shdr_size, name_size, data_size)) {
         fsb5_free_bank(bank);
@@ -304,10 +291,10 @@ Fsb5Bank *fsb5_open_file(const char *path) {
 #endif
 
     uint8_t hdr[60];
-    uint32_t ver, num, shdr_size, name_size, data_size, mode;
+    uint32_t num, shdr_size, name_size, data_size, mode;
     uint64_t meta_total;
     if (fsb5_read_bytes(bank, 0, hdr, 60) != 60 ||
-        !fsb5_parse_header(hdr, bank->total_size, &ver, &num, &shdr_size, &name_size, &data_size, &mode, &meta_total)) {
+        !fsb5_parse_header(hdr, bank->total_size, &num, &shdr_size, &name_size, &data_size, &mode, &meta_total)) {
         fsb5_free_bank(bank);
         return NULL;
     }
@@ -323,7 +310,6 @@ Fsb5Bank *fsb5_open_file(const char *path) {
         return NULL;
     }
 
-    bank->version = ver;
     bank->mode = mode;
     bank->num_samples = num;
     int ok = fsb5_parse_metadata(bank, meta, (size_t)meta_total, shdr_size, name_size, data_size);
@@ -363,7 +349,7 @@ const Fsb5Sample *fsb5_get_sample(const Fsb5Bank *bank, uint32_t index) {
 int fsb5_find_sample(const Fsb5Bank *bank, const char *name) {
     if (!bank || !name || !name[0]) return -1;
     for (uint32_t i = 0; i < bank->num_samples; ++i) {
-        if (bank->samples[i].name[0] && ascii_strcasecmp(bank->samples[i].name, name) == 0) {
+        if (bank->samples[i].name[0] && ps_ascii_casecmp(bank->samples[i].name, name) == 0) {
             return (int)i;
         }
     }

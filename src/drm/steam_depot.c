@@ -6,15 +6,6 @@ extern void qsort(void *,size_t,size_t,int (*)(const void *,const void *));
 extern void *malloc(size_t);
 extern void free(void *);
 
-static uint32_t u32(const uint8_t *p) {
-    uint32_t v;
-    __builtin_memcpy(&v,p,4);
-    return v;
-}
-static unsigned u16(const uint8_t *p) { return p[0]+256u*p[1]; }
-static int equal(Input b,const char *s) {
-    return b.n==__builtin_strlen(s) && !__builtin_memcmp(b.p,s,b.n);
-}
 static int digit(unsigned c) { return c>='0' && c<='9'; }
 static int lower(unsigned c) { return c>='a' && c<='z'; }
 
@@ -40,8 +31,8 @@ int PSDepotHost(PSBytes host) {
 
 // Steam content_manifest.proto, little-endian v5 sections.
 static int section(Input *data,uint32_t magic,Input *out) {
-    if (data->n<8 || u32(data->p)!=magic) return 0;
-    unsigned n=u32(data->p+4);
+    if (data->n<8 || ps_le32(data->p)!=magic) return 0;
+    unsigned n=ps_le32(data->p+4);
     if (n>data->n-8) return 0;
     *out=(Input){data->p+8,n};
     data->p+=8+n;
@@ -176,7 +167,7 @@ int PSDepotParse(PSDepotPlan *plan,PSBytes data,PSDecodeName decode,const void *
     Input in={data.p,data.n},payload,meta,sig;
     if (!data.p || data.n>2*1024*1024 || !section(&in,0x71f617d0,&payload) ||
         !section(&in,0x1f4812be,&meta) || !section(&in,0x1b81b817,&sig) ||
-        in.n!=4 || u32(in.p)!=0x32c415ab) return 0;
+        in.n!=4 || ps_le32(in.p)!=0x32c415ab) return 0;
     uint64_t values[6]={0};
     unsigned seen=0;
     while (meta.n) {
@@ -278,9 +269,6 @@ static int quoted(Input *p,Input *value) {
     p->n-=end+1;
     return 1;
 }
-static int hex(unsigned c) {
-    return digit(c) ? (int)c-'0' : c>='a' && c<='f' ? (int)c-'a'+10 : -1;
-}
 int PSClientUpdate(PSBytes data,PSClientPackage *pkg) {
     const char sectionName[]="\"bins_win64\"",prefix[]="bins_win64.zip.";
     if (!data.p || data.n>65536) return 0;
@@ -301,12 +289,12 @@ int PSClientUpdate(PSBytes data,PSClientPackage *pkg) {
         if (p.n && *p.p=='}') return seen==7 && pkg->size>4096;
         Input k,v;
         if (!quoted(&p,&k) || !quoted(&p,&v)) return 0;
-        if (equal(k,"file")) {
+        if (ps_bytes_eq(k,"file")) {
             if ((seen&1) || v.n!=sizeof prefix-1+40 || __builtin_memcmp(v.p,prefix,sizeof prefix-1)) return 0;
-            for (unsigned i=sizeof prefix-1;i<v.n;i++) if (hex(v.p[i])<0) return 0;
+            for (unsigned i=sizeof prefix-1;i<v.n;i++) if (ps_hex_nibble(v.p[i],0)<0) return 0;
             __builtin_memcpy(pkg->file,v.p,v.n);
             seen|=1;
-        } else if (equal(k,"size")) {
+        } else if (ps_bytes_eq(k,"size")) {
             if ((seen&2) || v.n>9) return 0;
             for (unsigned i=0;i<v.n;i++) {
                 if (!digit(v.p[i])) return 0;
@@ -314,10 +302,10 @@ int PSClientUpdate(PSBytes data,PSClientPackage *pkg) {
             }
             if (pkg->size>128*1024*1024) return 0;
             seen|=2;
-        } else if (equal(k,"sha2")) {
+        } else if (ps_bytes_eq(k,"sha2")) {
             if ((seen&4) || v.n!=64) return 0;
             for (unsigned i=0;i<32;i++) {
-                int a=hex(v.p[i*2]),b=hex(v.p[i*2+1]);
+                int a=ps_hex_nibble(v.p[i*2],0),b=ps_hex_nibble(v.p[i*2+1],0);
                 if (a<0 || b<0) return 0;
                 pkg->sha[i]=(uint8_t)(a*16+b);
             }
@@ -331,25 +319,25 @@ int PSClientUpdate(PSBytes data,PSClientPackage *pkg) {
 int PSZipFind(PSBytes zip,const char *name,PSZipEntry *entry) {
     if (!zip.p || zip.n<22) return 0;
     const uint8_t *end=zip.p+zip.n-22;
-    if (u32(end)!=0x06054b50 || u32(end+4) || u16(end+20)) return 0;
-    unsigned count=u16(end+10),pos=u32(end+16);
-    if (count!=u16(end+8) || (!name && count!=1) || count>1024 ||
-        pos>zip.n-22 || u32(end+12)!=zip.n-22-pos) return 0;
+    if (ps_le32(end)!=0x06054b50 || ps_le32(end+4) || ps_le16(end+20)) return 0;
+    unsigned count=ps_le16(end+10),pos=ps_le32(end+16);
+    if (count!=ps_le16(end+8) || (!name && count!=1) || count>1024 ||
+        pos>zip.n-22 || ps_le32(end+12)!=zip.n-22-pos) return 0;
     unsigned central=pos;
     int found=0;
     for (unsigned i=0;i<count;i++) {
         if (zip.n-22-pos<46) return 0;
         const uint8_t *row=zip.p+pos;
-        unsigned n=u16(row+28),length=46+n+u16(row+30)+u16(row+32);
-        if (u32(row)!=0x02014b50 || length>zip.n-22-pos) return 0;
+        unsigned n=ps_le16(row+28),length=46+n+ps_le16(row+30)+ps_le16(row+32);
+        if (ps_le32(row)!=0x02014b50 || length>zip.n-22-pos) return 0;
         pos+=length;
-        if (name && !equal((Input){row+46,n},name)) continue;
-        unsigned offset=u32(row+42),packed=u32(row+20),size=u32(row+24),method=u16(row+10);
-        if (found || (u16(row+8)&1) || (method && method!=8) || !size ||
+        if (name && !ps_bytes_eq((Input){row+46,n},name)) continue;
+        unsigned offset=ps_le32(row+42),packed=ps_le32(row+20),size=ps_le32(row+24),method=ps_le16(row+10);
+        if (found || (ps_le16(row+8)&1) || (method && method!=8) || !size ||
             (!method && packed!=size) || offset>central || central-offset<30) return 0;
         const uint8_t *local=zip.p+offset;
-        unsigned header=30+n+u16(local+28);
-        if (u32(local)!=0x04034b50 || u16(local+8)!=method || u16(local+26)!=n ||
+        unsigned header=30+n+ps_le16(local+28);
+        if (ps_le32(local)!=0x04034b50 || ps_le16(local+8)!=method || ps_le16(local+26)!=n ||
             header>central-offset || __builtin_memcmp(local+30,row+46,n) ||
             packed>central-offset-header) return 0;
         *entry=(PSZipEntry){{local+header,packed},size,method};

@@ -272,17 +272,11 @@ enum {
     OP_DCL_RESOURCE     = 88,
     OP_DCL_CONSTANTBUF  = 89,
     OP_DCL_SAMPLER      = 90,
-    OP_DCL_INPUT        = 95,
     OP_DCL_INPUT_SGV    = 96,
-    OP_DCL_INPUT_SIV    = 97,
     OP_DCL_INPUT_PS     = 98,
     OP_DCL_INPUT_PS_SGV = 99,
     OP_DCL_INPUT_PS_SIV = 100,
-    OP_DCL_OUTPUT       = 101,
-    OP_DCL_OUTPUT_SGV   = 102,
-    OP_DCL_OUTPUT_SIV   = 103,
     OP_DCL_TEMPS        = 104,
-    OP_DCL_GLOBAL_FLAGS = 106,
     OP_DERIV_RTX_COARSE = 122,
     OP_DERIV_RTX_FINE   = 123,
     OP_DERIV_RTY_COARSE = 124,
@@ -547,6 +541,13 @@ static int decode_operand(const uint8_t *shex, size_t total, size_t *pos, Operan
     return 0;
 }
 
+static int decode_operands(const uint8_t *shex, size_t total, size_t *pos, Operand *out, int count) {
+    for (int i = 0; i < count; ++i) {
+        if (decode_operand(shex, total, pos, &out[i]) != 0) return -1;
+    }
+    return 0;
+}
+
 // Advance *p to the next non-customdata instruction, skipping extended opcode tokens.
 // Returns 1 if an instruction was yielded, 0 at end of stream, -1 on malformed length.
 static int next_shex_inst(const uint8_t *shex, size_t word_cnt, size_t *p,
@@ -626,6 +627,16 @@ static int parse_sig(const uint8_t *sig, size_t len, SigEntry *out, uint32_t max
 
 static const char LANES[4] = { 'x', 'y', 'z', 'w' };
 
+typedef enum ValKind {
+    VAL_FLOAT = 0,
+    VAL_INT   = 1,
+    VAL_UINT  = 2
+} ValKind;
+
+static inline int mask_count(uint8_t mask) {
+    return __builtin_popcount(mask & 0xfu);
+}
+
 static int mask_to_lanes(uint8_t mask, char *out) {
     int n = 0;
     for (int i = 0; i < 4; ++i) {
@@ -635,12 +646,24 @@ static int mask_to_lanes(uint8_t mask, char *out) {
     return n;
 }
 
-static const char *vec_type(const char *base, int n) {
-    if (n <= 1) return base;
-    if (ps_streq(base, "float")) return n == 2 ? "float2" : (n == 3 ? "float3" : "float4");
-    if (ps_streq(base, "int"))   return n == 2 ? "int2"   : (n == 3 ? "int3"   : "int4");
-    if (ps_streq(base, "uint"))  return n == 2 ? "uint2"  : (n == 3 ? "uint3"  : "uint4");
-    return base;
+static int fmt_res_swz(uint8_t mask, const Operand *res, char out[5]) {
+    int n = 0;
+    for (int lane = 0; lane < 4; ++lane) {
+        if (mask & (1u << lane)) out[n++] = LANES[res->swz[lane]];
+    }
+    out[n] = '\0';
+    return n;
+}
+
+static const char *vec_type(ValKind kind, int n) {
+    static const char *const VEC_TYPES[3][4] = {
+        { "float", "float2", "float3", "float4" },
+        { "int",   "int2",   "int3",   "int4"   },
+        { "uint",  "uint2",  "uint3",  "uint4"  }
+    };
+    if (n < 1) n = 1;
+    if (n > 4) n = 4;
+    return VEC_TYPES[kind][n - 1];
 }
 
 static void fmt_float_word(uint32_t word, char *buf, size_t cap) {
@@ -658,12 +681,6 @@ static void fmt_float_word(uint32_t word, char *buf, size_t cap) {
             return;
     }
 }
-
-typedef enum ValKind {
-    VAL_FLOAT = 0,
-    VAL_INT   = 1,
-    VAL_UINT  = 2
-} ValKind;
 
 static void fmt_src(const Operand *op, uint8_t active_mask, ValKind kind,
                     char *out, size_t cap) {
@@ -694,7 +711,7 @@ static void fmt_src(const Operand *op, uint8_t active_mask, ValKind kind,
         if (n == 1) {
             buf_fmt(out, cap, "%s", parts[0]);
         } else {
-            const char *vt = vec_type(kind == VAL_FLOAT ? "float" : (kind == VAL_INT ? "int" : "uint"), n);
+            const char *vt = vec_type(kind, n);
             if (n == 2) buf_fmt(out, cap, "%s(%s, %s)", vt, parts[0], parts[1]);
             else if (n == 3) buf_fmt(out, cap, "%s(%s, %s, %s)", vt, parts[0], parts[1], parts[2]);
             else buf_fmt(out, cap, "%s(%s, %s, %s, %s)", vt, parts[0], parts[1], parts[2], parts[3]);
@@ -738,11 +755,11 @@ static void fmt_src(const Operand *op, uint8_t active_mask, ValKind kind,
         else if (op->neg) buf_fmt(out, cap, "(-%s)", raw);
         else buf_fmt(out, cap, "%s", raw);
     } else if (kind == VAL_INT) {
-        const char *vt = vec_type("int", n);
+        const char *vt = vec_type(VAL_INT, n);
         if (op->neg) buf_fmt(out, cap, "(-as_type<%s>(%s))", vt, raw);
         else buf_fmt(out, cap, "as_type<%s>(%s)", vt, raw);
     } else {
-        const char *vt = vec_type("uint", n);
+        const char *vt = vec_type(VAL_UINT, n);
         buf_fmt(out, cap, "as_type<%s>(%s)", vt, raw);
     }
 }
@@ -788,6 +805,53 @@ static void emit_assign(StrBuf *sb, int indent, const Operand *dst, int sat, con
     fmt_indent(sb, indent);
     if (sat) sb_appendf(sb, "%s = saturate(%s);\n", dstr, expr);
     else     sb_appendf(sb, "%s = %s;\n", dstr, expr);
+}
+
+static void emit_tex_assign(StrBuf *sb, int indent, const Operand *dst, int sat,
+                            uint32_t tid, const char *call, const char *rswz, int rn, int need_null) {
+    char expr[512];
+    if (rswz) {
+        if (need_null) {
+            if (rn <= 1)
+                buf_fmt(expr, sizeof(expr), "(is_null_texture(t%u) ? 0.0f : (%s).%s)", tid, call, rswz);
+            else
+                buf_fmt(expr, sizeof(expr), "(is_null_texture(t%u) ? %s(0.0f) : (%s).%s)",
+                        tid, vec_type(VAL_FLOAT, rn), call, rswz);
+        } else {
+            buf_fmt(expr, sizeof(expr), "(%s).%s", call, rswz);
+        }
+    } else {
+        if (rn <= 1)
+            buf_fmt(expr, sizeof(expr), "(is_null_texture(t%u) ? 0.0f : %s)", tid, call);
+        else
+            buf_fmt(expr, sizeof(expr), "%s(is_null_texture(t%u) ? 0.0f : %s)",
+                    vec_type(VAL_FLOAT, rn), tid, call);
+    }
+    emit_assign(sb, indent, dst, sat, expr);
+}
+
+static const char *unary_float_fn(uint32_t op) {
+    static const struct { uint16_t op; const char *fn; } UNARY_OPS[] = {
+        { OP_RSQ,              "rsqrt" },
+        { OP_SQRT,             "sqrt"  },
+        { OP_LOG,              "log2"  },
+        { OP_EXP,              "exp2"  },
+        { OP_FRC,              "fract" },
+        { OP_ROUND_NE,         "rint"  },
+        { OP_ROUND_NI,         "floor" },
+        { OP_ROUND_PI,         "ceil"  },
+        { OP_ROUND_Z,          "trunc" },
+        { OP_DERIV_RTX,        "dfdx"  },
+        { OP_DERIV_RTX_COARSE, "dfdx"  },
+        { OP_DERIV_RTX_FINE,   "dfdx"  },
+        { OP_DERIV_RTY,        "dfdy"  },
+        { OP_DERIV_RTY_COARSE, "dfdy"  },
+        { OP_DERIV_RTY_FINE,   "dfdy"  },
+    };
+    for (size_t i = 0; i < sizeof(UNARY_OPS) / sizeof(UNARY_OPS[0]); ++i) {
+        if (UNARY_OPS[i].op == op) return UNARY_OPS[i].fn;
+    }
+    return NULL;
 }
 
 int PSDxbcToMsl(
@@ -971,90 +1035,79 @@ int PSDxbcToMsl(
     int step;
     while ((step = next_shex_inst(shex, word_cnt, &p, &tok, &q, &end_p, err_out, err_cap)) > 0) {
         uint32_t op = tok & 0x7ffu;
-        if (op == OP_DCL_TEMPS) {
-            if (q < end_p) temp_count = shex_word(shex, q);
-        } else if (op == OP_DP4 && rdi.prev_clip_slot != 0xffu) {
-            Operand args[3];
-            if (decode_operand(shex, end_p, &q, &args[0]) == 0 &&
-                decode_operand(shex, end_p, &q, &args[1]) == 0 &&
-                decode_operand(shex, end_p, &q, &args[2]) == 0) {
-                int lane = previous_clip_lane(&rdi, args);
-                if (lane >= 0) prev_clip_mask |= 1u << lane;
-            }
-        } else if (op == OP_DCL_CONSTANTBUF) {
-            Operand cb;
-            if (decode_operand(shex, end_p, &q, &cb) == 0 && cb.type == OPER_CBUFFER && cb.idx_val[0] < 16) {
-                info.cb_mask |= (1u << cb.idx_val[0]);
-            }
-        } else if (op == OP_DCL_RESOURCE) {
-            uint32_t dim = (tok >> 11) & 0x1fu;
-            Operand t;
-            if (decode_operand(shex, end_p, &q, &t) == 0 && t.type == OPER_RESOURCE && t.idx_val[0] < 32) {
-                info.srv_mask |= (1u << t.idx_val[0]);
-                info.srv_dim[t.idx_val[0]] = (uint8_t)dim;
-            }
-        } else if (op == OP_DCL_SAMPLER) {
-            Operand s;
-            if (decode_operand(shex, end_p, &q, &s) == 0 && s.type == OPER_SAMPLER && s.idx_val[0] < 16) {
-                info.sampler_mask |= (1u << s.idx_val[0]);
-            }
-        } else if (op == OP_DCL_INPUT_PS) {
-            uint32_t interp = (tok >> 11) & 0xfu;
-            Operand inp;
-            if (decode_operand(shex, end_p, &q, &inp) == 0 && inp.type == OPER_INPUT && inp.idx_val[0] < 32) {
-                ps_interp[inp.idx_val[0]] = (uint8_t)interp;
-            }
-        } else if (op == OP_DCL_INPUT_PS_SGV) {
-            Operand inp;
-            if (decode_operand(shex, end_p, &q, &inp) == 0 && q < end_p && shex_word(shex, q) == SV_IS_FRONT_FACE) {
-                uint32_t r = inp.idx_val[0];
-                if (r < 32 && (!(ps_sig_seen & (1u << r)) || (ps_sig_live & (1u << r)))) {
-                    ff_in_reg = (int)r;
-                    info.uses_front_face = 1;
+        Operand args[3];
+        switch (op) {
+            case OP_DCL_TEMPS:
+                if (q < end_p) temp_count = shex_word(shex, q);
+                break;
+            case OP_DP4:
+                if (rdi.prev_clip_slot != 0xffu && decode_operands(shex, end_p, &q, args, 3) == 0) {
+                    int lane = previous_clip_lane(&rdi, args);
+                    if (lane >= 0) prev_clip_mask |= 1u << lane;
                 }
-            }
-        } else if (op == OP_DCL_INPUT_PS_SIV) {
-            Operand inp;
-            if (decode_operand(shex, end_p, &q, &inp) == 0 && q < end_p && shex_word(shex, q) == SV_POSITION) {
-                uint32_t r = inp.idx_val[0];
-                if (r < 32 && (!(ps_sig_seen & (1u << r)) || (ps_sig_live & (1u << r)))) {
-                    pos_in_reg = (int)r;
-                    info.uses_position_in = 1;
+                break;
+            case OP_DCL_CONSTANTBUF:
+                if (decode_operand(shex, end_p, &q, &args[0]) == 0 &&
+                    args[0].type == OPER_CBUFFER && args[0].idx_val[0] < 16)
+                    info.cb_mask |= (1u << args[0].idx_val[0]);
+                break;
+            case OP_DCL_RESOURCE:
+                if (decode_operand(shex, end_p, &q, &args[0]) == 0 &&
+                    args[0].type == OPER_RESOURCE && args[0].idx_val[0] < 32) {
+                    info.srv_mask |= (1u << args[0].idx_val[0]);
+                    info.srv_dim[args[0].idx_val[0]] = (uint8_t)((tok >> 11) & 0x1fu);
                 }
-            }
-        } else if (op == OP_DCL_INPUT_SGV) {
-            Operand inp;
-            if (decode_operand(shex, end_p, &q, &inp) == 0 && q < end_p && shex_word(shex, q) == SV_VERTEX_ID) {
-                vid_in_reg = (int)inp.idx_val[0];
-                info.uses_vertex_id = 1;
-            }
-        } else if (op == OP_SAMPLE_C || op == OP_SAMPLE_C_LZ) {
-            Operand dst, coord, res;
-            if (decode_operand(shex, end_p, &q, &dst) == 0 &&
-                decode_operand(shex, end_p, &q, &coord) == 0 &&
-                decode_operand(shex, end_p, &q, &res) == 0 &&
-                res.type == OPER_RESOURCE && res.idx_val[0] < 32) {
-                info.depth_srv_mask |= (1u << res.idx_val[0]);
-            }
-        } else if (op == OP_LD) {
-            Operand dst, coord, res;
-            if (decode_operand(shex, end_p, &q, &dst) == 0 &&
-                decode_operand(shex, end_p, &q, &coord) == 0 &&
-                decode_operand(shex, end_p, &q, &res) == 0 &&
-                res.type == OPER_RESOURCE && res.idx_val[0] < 32) {
-                info.ld_srv_mask |= (1u << res.idx_val[0]);
-            }
-        } else if (op == OP_SAMPLE) {
-            Operand dst, coord, res;
-            if (decode_operand(shex, end_p, &q, &dst) == 0 &&
-                decode_operand(shex, end_p, &q, &coord) == 0 &&
-                decode_operand(shex, end_p, &q, &res) == 0 &&
-                res.type == OPER_RESOURCE && res.idx_val[0] < 32 &&
-                info.srv_dim[res.idx_val[0]] == PS_DXBC_DIM_TEXTURE2D) {
-                has_implicit_2d_sample = 1;
-            }
-        } else if (op == OP_BFI) {
-            uses_bfi = 1;
+                break;
+            case OP_DCL_SAMPLER:
+                if (decode_operand(shex, end_p, &q, &args[0]) == 0 &&
+                    args[0].type == OPER_SAMPLER && args[0].idx_val[0] < 16)
+                    info.sampler_mask |= (1u << args[0].idx_val[0]);
+                break;
+            case OP_DCL_INPUT_PS:
+                if (decode_operand(shex, end_p, &q, &args[0]) == 0 &&
+                    args[0].type == OPER_INPUT && args[0].idx_val[0] < 32)
+                    ps_interp[args[0].idx_val[0]] = (uint8_t)((tok >> 11) & 0xfu);
+                break;
+            case OP_DCL_INPUT_PS_SGV:
+            case OP_DCL_INPUT_PS_SIV:
+                if (decode_operand(shex, end_p, &q, &args[0]) == 0 && q < end_p) {
+                    uint32_t sv = shex_word(shex, q);
+                    uint32_t r = args[0].idx_val[0];
+                    if (r < 32 && (!(ps_sig_seen & (1u << r)) || (ps_sig_live & (1u << r)))) {
+                        if (op == OP_DCL_INPUT_PS_SGV && sv == SV_IS_FRONT_FACE) {
+                            ff_in_reg = (int)r;
+                            info.uses_front_face = 1;
+                        } else if (op == OP_DCL_INPUT_PS_SIV && sv == SV_POSITION) {
+                            pos_in_reg = (int)r;
+                            info.uses_position_in = 1;
+                        }
+                    }
+                }
+                break;
+            case OP_DCL_INPUT_SGV:
+                if (decode_operand(shex, end_p, &q, &args[0]) == 0 && q < end_p &&
+                    shex_word(shex, q) == SV_VERTEX_ID) {
+                    vid_in_reg = (int)args[0].idx_val[0];
+                    info.uses_vertex_id = 1;
+                }
+                break;
+            case OP_SAMPLE_C:
+            case OP_SAMPLE_C_LZ:
+            case OP_LD:
+            case OP_SAMPLE:
+                if (decode_operands(shex, end_p, &q, args, 3) == 0 &&
+                    args[2].type == OPER_RESOURCE && args[2].idx_val[0] < 32) {
+                    uint32_t tid = args[2].idx_val[0];
+                    if (op == OP_SAMPLE_C || op == OP_SAMPLE_C_LZ) info.depth_srv_mask |= (1u << tid);
+                    else if (op == OP_LD) info.ld_srv_mask |= (1u << tid);
+                    else if (info.srv_dim[tid] == PS_DXBC_DIM_TEXTURE2D) has_implicit_2d_sample = 1;
+                }
+                break;
+            case OP_BFI:
+                uses_bfi = 1;
+                break;
+            default:
+                break;
         }
     }
     if (step < 0) return -1;
@@ -1310,6 +1363,14 @@ int PSDxbcToMsl(
 
         char s0[160], s1[160], s2[160], s3[160], expr[512];
 
+        const char *ufn = unary_float_fn(op);
+        if (ufn) {
+            fmt_src(&a[1], a[0].mask, VAL_FLOAT, s0, sizeof(s0));
+            buf_fmt(expr, sizeof(expr), "%s(%s)", ufn, s0);
+            emit_assign(&sb, indent, &a[0], sat, expr);
+            continue;
+        }
+
         switch (op) {
             case OP_RET: {
                 if (stage == PS_DXBC_VERTEX) {
@@ -1363,13 +1424,12 @@ int PSDxbcToMsl(
             }
 
             case OP_MOVC: {
-                char lanes[5];
-                int n = mask_to_lanes(a[0].mask, lanes);
+                int n = mask_count(a[0].mask);
                 fmt_src(&a[1], a[0].mask, VAL_UINT,  s0, sizeof(s0));
                 fmt_src(&a[2], a[0].mask, VAL_FLOAT, s1, sizeof(s1));
                 fmt_src(&a[3], a[0].mask, VAL_FLOAT, s2, sizeof(s2));
                 if (n == 1) buf_fmt(expr, sizeof(expr), "((%s != 0u) ? %s : %s)", s0, s1, s2);
-                else buf_fmt(expr, sizeof(expr), "select(%s, %s, %s != %s(0u))", s2, s1, s0, vec_type("uint", n));
+                else buf_fmt(expr, sizeof(expr), "select(%s, %s, %s != %s(0u))", s2, s1, s0, vec_type(VAL_UINT, n));
                 emit_assign(&sb, indent, &a[0], sat, expr);
                 break;
             }
@@ -1408,12 +1468,11 @@ int PSDxbcToMsl(
             case OP_DP3:
             case OP_DP4: {
                 uint8_t dmask = (op == OP_DP2) ? 0x3u : (op == OP_DP3 ? 0x7u : 0xfu);
-                char lanes[5];
-                int n = mask_to_lanes(a[0].mask, lanes);
+                int n = mask_count(a[0].mask);
                 fmt_src(&a[1], dmask, VAL_FLOAT, s0, sizeof(s0));
                 fmt_src(&a[2], dmask, VAL_FLOAT, s1, sizeof(s1));
                 if (n == 1) buf_fmt(expr, sizeof(expr), "dot(%s, %s)", s0, s1);
-                else buf_fmt(expr, sizeof(expr), "%s(dot(%s, %s))", vec_type("float", n), s0, s1);
+                else buf_fmt(expr, sizeof(expr), "%s(dot(%s, %s))", vec_type(VAL_FLOAT, n), s0, s1);
                 emit_assign(&sb, indent, &a[0], sat, expr);
                 if (op == OP_DP4 && info.shader_role == PS_DXBC_ROLE_VELOMAP_VS) {
                     int lane = previous_clip_lane(&rdi, a);
@@ -1427,44 +1486,9 @@ int PSDxbcToMsl(
                 break;
             }
 
-            case OP_RSQ:
-            case OP_SQRT:
-            case OP_LOG:
-            case OP_EXP:
-            case OP_FRC:
-            case OP_ROUND_NE:
-            case OP_ROUND_NI:
-            case OP_ROUND_PI:
-            case OP_ROUND_Z:
-            case OP_DERIV_RTX:
-            case OP_DERIV_RTX_COARSE:
-            case OP_DERIV_RTX_FINE:
-            case OP_DERIV_RTY:
-            case OP_DERIV_RTY_COARSE:
-            case OP_DERIV_RTY_FINE:
             case OP_RCP: {
-                const char *fn = "rsqrt";
-                switch (op) {
-                    case OP_RSQ: fn = "rsqrt"; break;
-                    case OP_SQRT: fn = "sqrt"; break;
-                    case OP_LOG: fn = "log2"; break;
-                    case OP_EXP: fn = "exp2"; break;
-                    case OP_FRC: fn = "fract"; break;
-                    case OP_ROUND_NE: fn = "rint"; break;
-                    case OP_ROUND_NI: fn = "floor"; break;
-                    case OP_ROUND_PI: fn = "ceil"; break;
-                    case OP_ROUND_Z: fn = "trunc"; break;
-                    case OP_DERIV_RTX:
-                    case OP_DERIV_RTX_COARSE:
-                    case OP_DERIV_RTX_FINE: fn = "dfdx"; break;
-                    case OP_DERIV_RTY:
-                    case OP_DERIV_RTY_COARSE:
-                    case OP_DERIV_RTY_FINE: fn = "dfdy"; break;
-                    case OP_RCP: fn = NULL; break;
-                }
                 fmt_src(&a[1], a[0].mask, VAL_FLOAT, s0, sizeof(s0));
-                if (fn) buf_fmt(expr, sizeof(expr), "%s(%s)", fn, s0);
-                else buf_fmt(expr, sizeof(expr), "(1.0f / %s)", s0);
+                buf_fmt(expr, sizeof(expr), "(1.0f / %s)", s0);
                 emit_assign(&sb, indent, &a[0], sat, expr);
                 break;
             }
@@ -1473,9 +1497,7 @@ int PSDxbcToMsl(
                 int has_sin = (a[0].type != OPER_NULL);
                 int has_cos = (a[1].type != OPER_NULL);
                 if (has_sin && has_cos && a[0].mask == a[1].mask) {
-                    char lanes[5];
-                    int n = mask_to_lanes(a[0].mask, lanes);
-                    const char *vt = vec_type("float", n);
+                    const char *vt = vec_type(VAL_FLOAT, mask_count(a[0].mask));
                     fmt_src(&a[2], a[0].mask, VAL_FLOAT, s0, sizeof(s0));
                     fmt_indent(&sb, indent);
                     sb_appendf(&sb, "{ %s _cos; %s _sin = sincos(%s, _cos);\n", vt, vt, s0);
@@ -1483,14 +1505,12 @@ int PSDxbcToMsl(
                     emit_assign(&sb, indent + 1, &a[1], sat, "_cos");
                     fmt_indent(&sb, indent); sb_puts(&sb, "}\n");
                 } else if (has_sin && has_cos) {
-                    char lanes0[5], lanes1[5];
-                    int n0 = mask_to_lanes(a[0].mask, lanes0);
-                    int n1 = mask_to_lanes(a[1].mask, lanes1);
                     fmt_src(&a[2], a[0].mask, VAL_FLOAT, s0, sizeof(s0));
                     fmt_src(&a[2], a[1].mask, VAL_FLOAT, s1, sizeof(s1));
                     fmt_indent(&sb, indent);
                     sb_appendf(&sb, "{ %s _sa = %s; %s _sb = %s;\n",
-                               vec_type("float", n0), s0, vec_type("float", n1), s1);
+                               vec_type(VAL_FLOAT, mask_count(a[0].mask)), s0,
+                               vec_type(VAL_FLOAT, mask_count(a[1].mask)), s1);
                     emit_assign(&sb, indent + 1, &a[0], sat, "sin(_sa)");
                     emit_assign(&sb, indent + 1, &a[1], sat, "cos(_sb)");
                     fmt_indent(&sb, indent); sb_puts(&sb, "}\n");
@@ -1506,65 +1526,42 @@ int PSDxbcToMsl(
                 break;
             }
 
-            case OP_LT:
-            case OP_GE:
-            case OP_EQ:
-            case OP_NE: {
-                const char *cmp = (op == OP_LT) ? "<" : (op == OP_GE ? ">=" : (op == OP_EQ ? "==" : "!="));
-                char lanes[5];
-                int n = mask_to_lanes(a[0].mask, lanes);
-                fmt_src(&a[1], a[0].mask, VAL_FLOAT, s0, sizeof(s0));
-                fmt_src(&a[2], a[0].mask, VAL_FLOAT, s1, sizeof(s1));
+            case OP_LT:  case OP_GE:  case OP_EQ:  case OP_NE:
+            case OP_IEQ: case OP_IGE: case OP_ILT: case OP_INE:
+            case OP_ULT: case OP_UGE: {
+                ValKind vk = (op == OP_LT || op == OP_GE || op == OP_EQ || op == OP_NE) ? VAL_FLOAT :
+                             (op == OP_ULT || op == OP_UGE) ? VAL_UINT : VAL_INT;
+                const char *cmp = (op == OP_LT || op == OP_ILT || op == OP_ULT) ? "<" :
+                                  (op == OP_GE || op == OP_IGE || op == OP_UGE) ? ">=" :
+                                  (op == OP_EQ || op == OP_IEQ) ? "==" : "!=";
+                int n = mask_count(a[0].mask);
+                fmt_src(&a[1], a[0].mask, vk, s0, sizeof(s0));
+                fmt_src(&a[2], a[0].mask, vk, s1, sizeof(s1));
                 if (n == 1)
                     buf_fmt(expr, sizeof(expr), "as_type<float>((%s %s %s) ? 0xffffffffu : 0u)", s0, cmp, s1);
                 else
                     buf_fmt(expr, sizeof(expr), "as_type<%s>(select(%s(0u), %s(0xffffffffu), %s %s %s))",
-                            vec_type("float", n), vec_type("uint", n), vec_type("uint", n), s0, cmp, s1);
-                emit_assign(&sb, indent, &a[0], 0, expr);
-                break;
-            }
-
-            case OP_IEQ:
-            case OP_IGE:
-            case OP_ILT:
-            case OP_INE:
-            case OP_ULT:
-            case OP_UGE: {
-                int uns = (op == OP_ULT || op == OP_UGE);
-                const char *cmp = (op == OP_IEQ) ? "==" :
-                                  (op == OP_INE) ? "!=" :
-                                  (op == OP_ILT || op == OP_ULT) ? "<" : ">=";
-                char lanes[5];
-                int n = mask_to_lanes(a[0].mask, lanes);
-                fmt_src(&a[1], a[0].mask, uns ? VAL_UINT : VAL_INT, s0, sizeof(s0));
-                fmt_src(&a[2], a[0].mask, uns ? VAL_UINT : VAL_INT, s1, sizeof(s1));
-                if (n == 1)
-                    buf_fmt(expr, sizeof(expr), "as_type<float>((%s %s %s) ? 0xffffffffu : 0u)", s0, cmp, s1);
-                else
-                    buf_fmt(expr, sizeof(expr), "as_type<%s>(select(%s(0u), %s(0xffffffffu), %s %s %s))",
-                            vec_type("float", n), vec_type("uint", n), vec_type("uint", n), s0, cmp, s1);
+                            vec_type(VAL_FLOAT, n), vec_type(VAL_UINT, n), vec_type(VAL_UINT, n), s0, cmp, s1);
                 emit_assign(&sb, indent, &a[0], 0, expr);
                 break;
             }
 
             case OP_FTOI:
             case OP_FTOU: {
-                char lanes[5];
-                int n = mask_to_lanes(a[0].mask, lanes);
+                int n = mask_count(a[0].mask);
                 fmt_src(&a[1], a[0].mask, VAL_FLOAT, s0, sizeof(s0));
                 buf_fmt(expr, sizeof(expr), "as_type<%s>(%s(%s))",
-                        vec_type("float", n),
-                        vec_type(op == OP_FTOI ? "int" : "uint", n), s0);
+                        vec_type(VAL_FLOAT, n),
+                        vec_type(op == OP_FTOI ? VAL_INT : VAL_UINT, n), s0);
                 emit_assign(&sb, indent, &a[0], 0, expr);
                 break;
             }
 
             case OP_ITOF:
             case OP_UTOF: {
-                char lanes[5];
-                int n = mask_to_lanes(a[0].mask, lanes);
+                int n = mask_count(a[0].mask);
                 fmt_src(&a[1], a[0].mask, op == OP_ITOF ? VAL_INT : VAL_UINT, s0, sizeof(s0));
-                buf_fmt(expr, sizeof(expr), "%s(%s)", vec_type("float", n), s0);
+                buf_fmt(expr, sizeof(expr), "%s(%s)", vec_type(VAL_FLOAT, n), s0);
                 emit_assign(&sb, indent, &a[0], sat, expr);
                 break;
             }
@@ -1574,25 +1571,23 @@ int PSDxbcToMsl(
             case OP_IMIN:
             case OP_UMAX:
             case OP_UMIN: {
-                int uns = (op == OP_UMAX || op == OP_UMIN);
-                char lanes[5];
-                int n = mask_to_lanes(a[0].mask, lanes);
-                fmt_src(&a[1], a[0].mask, uns ? VAL_UINT : VAL_INT, s0, sizeof(s0));
-                fmt_src(&a[2], a[0].mask, uns ? VAL_UINT : VAL_INT, s1, sizeof(s1));
+                ValKind vk = (op == OP_UMAX || op == OP_UMIN) ? VAL_UINT : VAL_INT;
+                int n = mask_count(a[0].mask);
+                fmt_src(&a[1], a[0].mask, vk, s0, sizeof(s0));
+                fmt_src(&a[2], a[0].mask, vk, s1, sizeof(s1));
                 if (op == OP_IADD)
-                    buf_fmt(expr, sizeof(expr), "as_type<%s>(%s + %s)", vec_type("float", n), s0, s1);
+                    buf_fmt(expr, sizeof(expr), "as_type<%s>(%s + %s)", vec_type(VAL_FLOAT, n), s0, s1);
                 else
                     buf_fmt(expr, sizeof(expr), "as_type<%s>(%s(%s, %s))",
-                            vec_type("float", n), (op == OP_IMAX || op == OP_UMAX) ? "max" : "min", s0, s1);
+                            vec_type(VAL_FLOAT, n), (op == OP_IMAX || op == OP_UMAX) ? "max" : "min", s0, s1);
                 emit_assign(&sb, indent, &a[0], 0, expr);
                 break;
             }
 
             case OP_INEG: {
-                char lanes[5];
-                int n = mask_to_lanes(a[0].mask, lanes);
+                int n = mask_count(a[0].mask);
                 fmt_src(&a[1], a[0].mask, VAL_INT, s0, sizeof(s0));
-                buf_fmt(expr, sizeof(expr), "as_type<%s>(-%s)", vec_type("float", n), s0);
+                buf_fmt(expr, sizeof(expr), "as_type<%s>(-%s)", vec_type(VAL_FLOAT, n), s0);
                 emit_assign(&sb, indent, &a[0], 0, expr);
                 break;
             }
@@ -1600,12 +1595,11 @@ int PSDxbcToMsl(
             case OP_IMAD:
             case OP_UMAD: {
                 ValKind vk = (op == OP_UMAD) ? VAL_UINT : VAL_INT;
-                char lanes[5];
-                int n = mask_to_lanes(a[0].mask, lanes);
+                int n = mask_count(a[0].mask);
                 fmt_src(&a[1], a[0].mask, vk, s0, sizeof(s0));
                 fmt_src(&a[2], a[0].mask, vk, s1, sizeof(s1));
                 fmt_src(&a[3], a[0].mask, vk, s2, sizeof(s2));
-                buf_fmt(expr, sizeof(expr), "as_type<%s>(%s * %s + %s)", vec_type("float", n), s0, s1, s2);
+                buf_fmt(expr, sizeof(expr), "as_type<%s>(%s * %s + %s)", vec_type(VAL_FLOAT, n), s0, s1, s2);
                 emit_assign(&sb, indent, &a[0], 0, expr);
                 break;
             }
@@ -1616,24 +1610,23 @@ int PSDxbcToMsl(
                 int has_hi = (a[0].type != OPER_NULL);
                 int has_lo = (a[1].type != OPER_NULL);
                 uint8_t m = has_lo ? a[1].mask : a[0].mask;
-                char lanes[5];
-                int n = mask_to_lanes(m, lanes);
+                int n = mask_count(m);
                 fmt_src(&a[2], m, vk, s0, sizeof(s0));
                 fmt_src(&a[3], m, vk, s1, sizeof(s1));
                 if (has_hi && has_lo) {
-                    const char *it = vec_type(vk == VAL_UINT ? "uint" : "int", n);
+                    const char *it = vec_type(vk, n);
                     fmt_indent(&sb, indent);
                     sb_appendf(&sb, "{ %s _ma = %s; %s _mb = %s;\n", it, s0, it, s1);
-                    buf_fmt(expr, sizeof(expr), "as_type<%s>(mulhi(_ma, _mb))", vec_type("float", n));
+                    buf_fmt(expr, sizeof(expr), "as_type<%s>(mulhi(_ma, _mb))", vec_type(VAL_FLOAT, n));
                     emit_assign(&sb, indent + 1, &a[0], 0, expr);
-                    buf_fmt(expr, sizeof(expr), "as_type<%s>(_ma * _mb)", vec_type("float", n));
+                    buf_fmt(expr, sizeof(expr), "as_type<%s>(_ma * _mb)", vec_type(VAL_FLOAT, n));
                     emit_assign(&sb, indent + 1, &a[1], 0, expr);
                     fmt_indent(&sb, indent); sb_puts(&sb, "}\n");
                 } else if (has_lo) {
-                    buf_fmt(expr, sizeof(expr), "as_type<%s>(%s * %s)", vec_type("float", n), s0, s1);
+                    buf_fmt(expr, sizeof(expr), "as_type<%s>(%s * %s)", vec_type(VAL_FLOAT, n), s0, s1);
                     emit_assign(&sb, indent, &a[1], 0, expr);
                 } else if (has_hi) {
-                    buf_fmt(expr, sizeof(expr), "as_type<%s>(mulhi(%s, %s))", vec_type("float", n), s0, s1);
+                    buf_fmt(expr, sizeof(expr), "as_type<%s>(mulhi(%s, %s))", vec_type(VAL_FLOAT, n), s0, s1);
                     emit_assign(&sb, indent, &a[0], 0, expr);
                 }
                 break;
@@ -1643,20 +1636,18 @@ int PSDxbcToMsl(
             case OP_OR:
             case OP_XOR: {
                 const char *sym = (op == OP_AND) ? "&" : (op == OP_OR ? "|" : "^");
-                char lanes[5];
-                int n = mask_to_lanes(a[0].mask, lanes);
+                int n = mask_count(a[0].mask);
                 fmt_src(&a[1], a[0].mask, VAL_UINT, s0, sizeof(s0));
                 fmt_src(&a[2], a[0].mask, VAL_UINT, s1, sizeof(s1));
-                buf_fmt(expr, sizeof(expr), "as_type<%s>(%s %s %s)", vec_type("float", n), s0, sym, s1);
+                buf_fmt(expr, sizeof(expr), "as_type<%s>(%s %s %s)", vec_type(VAL_FLOAT, n), s0, sym, s1);
                 emit_assign(&sb, indent, &a[0], 0, expr);
                 break;
             }
 
             case OP_NOT: {
-                char lanes[5];
-                int n = mask_to_lanes(a[0].mask, lanes);
+                int n = mask_count(a[0].mask);
                 fmt_src(&a[1], a[0].mask, VAL_UINT, s0, sizeof(s0));
-                buf_fmt(expr, sizeof(expr), "as_type<%s>(~%s)", vec_type("float", n), s0);
+                buf_fmt(expr, sizeof(expr), "as_type<%s>(~%s)", vec_type(VAL_FLOAT, n), s0);
                 emit_assign(&sb, indent, &a[0], 0, expr);
                 break;
             }
@@ -1664,23 +1655,17 @@ int PSDxbcToMsl(
             case OP_ISHL:
             case OP_ISHR:
             case OP_USHR: {
-                char lanes[5];
-                int n = mask_to_lanes(a[0].mask, lanes);
+                int n = mask_count(a[0].mask);
                 fmt_src(&a[1], a[0].mask, op == OP_ISHR ? VAL_INT : VAL_UINT, s0, sizeof(s0));
                 fmt_src(&a[2], a[0].mask, VAL_UINT, s1, sizeof(s1));
-                if (op == OP_ISHL)
-                    buf_fmt(expr, sizeof(expr), "as_type<%s>(%s << (%s & %s(31u)))",
-                            vec_type("float", n), s0, s1, vec_type("uint", n));
-                else
-                    buf_fmt(expr, sizeof(expr), "as_type<%s>(%s >> (%s & %s(31u)))",
-                            vec_type("float", n), s0, s1, vec_type("uint", n));
+                buf_fmt(expr, sizeof(expr), "as_type<%s>(%s %s (%s & %s(31u)))",
+                        vec_type(VAL_FLOAT, n), s0, (op == OP_ISHL) ? "<<" : ">>", s1, vec_type(VAL_UINT, n));
                 emit_assign(&sb, indent, &a[0], 0, expr);
                 break;
             }
 
             case OP_BFI: {
-                char lanes[5];
-                int n = mask_to_lanes(a[0].mask, lanes);
+                int n = mask_count(a[0].mask);
                 if (n == 1) {
                     fmt_src(&a[1], a[0].mask, VAL_UINT, s0, sizeof(s0));
                     fmt_src(&a[2], a[0].mask, VAL_UINT, s1, sizeof(s1));
@@ -1704,18 +1689,17 @@ int PSDxbcToMsl(
                 break;
             }
 
-            case OP_DISCARD: {
+            case OP_DISCARD:
+            case OP_IF:
+            case OP_BREAKC:
+            case OP_CONTINUEC: {
+                const char *act = (op == OP_DISCARD) ? "discard_fragment();" :
+                                  (op == OP_IF)      ? "{" :
+                                  (op == OP_BREAKC)  ? "break;" : "continue;";
                 fmt_src(&a[0], 1u, VAL_UINT, s0, sizeof(s0));
                 fmt_indent(&sb, indent);
-                sb_appendf(&sb, "if (%s %s 0u) discard_fragment();\n", s0, test_nz ? "!=" : "==");
-                break;
-            }
-
-            case OP_IF: {
-                fmt_src(&a[0], 1u, VAL_UINT, s0, sizeof(s0));
-                fmt_indent(&sb, indent);
-                sb_appendf(&sb, "if (%s %s 0u) {\n", s0, test_nz ? "!=" : "==");
-                indent++;
+                sb_appendf(&sb, "if (%s %s 0u) %s\n", s0, test_nz ? "!=" : "==", act);
+                if (op == OP_IF) indent++;
                 break;
             }
             case OP_ELSE: {
@@ -1725,7 +1709,8 @@ int PSDxbcToMsl(
                 indent++;
                 break;
             }
-            case OP_ENDIF: {
+            case OP_ENDIF:
+            case OP_ENDLOOP: {
                 if (indent > 1) indent--;
                 fmt_indent(&sb, indent);
                 sb_puts(&sb, "}\n");
@@ -1737,32 +1722,14 @@ int PSDxbcToMsl(
                 indent++;
                 break;
             }
-            case OP_ENDLOOP: {
-                if (indent > 1) indent--;
-                fmt_indent(&sb, indent);
-                sb_puts(&sb, "}\n");
-                break;
-            }
             case OP_BREAK: {
                 fmt_indent(&sb, indent);
                 sb_puts(&sb, "break;\n");
                 break;
             }
-            case OP_BREAKC: {
-                fmt_src(&a[0], 1u, VAL_UINT, s0, sizeof(s0));
-                fmt_indent(&sb, indent);
-                sb_appendf(&sb, "if (%s %s 0u) break;\n", s0, test_nz ? "!=" : "==");
-                break;
-            }
             case OP_CONTINUE: {
                 fmt_indent(&sb, indent);
                 sb_puts(&sb, "continue;\n");
-                break;
-            }
-            case OP_CONTINUEC: {
-                fmt_src(&a[0], 1u, VAL_UINT, s0, sizeof(s0));
-                fmt_indent(&sb, indent);
-                sb_appendf(&sb, "if (%s %s 0u) continue;\n", s0, test_nz ? "!=" : "==");
                 break;
             }
 
@@ -1779,53 +1746,30 @@ int PSDxbcToMsl(
                 int has_bias = (op == OP_SAMPLE_B);
 
                 char rswz[5];
-                int rn = 0;
-                for (int lane = 0; lane < 4; ++lane) {
-                    if (a[0].mask & (1u << lane)) rswz[rn++] = LANES[a[2].swz[lane]];
-                }
-                rswz[rn] = '\0';
+                int rn = fmt_res_swz(a[0].mask, &a[2], rswz);
 
                 char call[320];
                 if (is_cmp) {
                     fmt_src(&a[1], 0x3u, VAL_FLOAT, s0, sizeof(s0));
                     fmt_src(&a[4], 0x1u, VAL_FLOAT, s1, sizeof(s1));
-                    if (op == OP_SAMPLE_C_LZ)
-                        buf_fmt(call, sizeof(call), "t%u.sample_compare(s%u, %s, %s, level(0))", tid, sid, s0, s1);
-                    else
-                        buf_fmt(call, sizeof(call), "t%u.sample_compare(s%u, %s, %s)", tid, sid, s0, s1);
-                    if (rn <= 1)
-                        buf_fmt(expr, sizeof(expr), "(is_null_texture(t%u) ? 0.0f : %s)", tid, call);
-                    else
-                        buf_fmt(expr, sizeof(expr), "%s(is_null_texture(t%u) ? 0.0f : %s)",
-                                vec_type("float", rn), tid, call);
-                    emit_assign(&sb, indent, &a[0], sat, expr);
+                    buf_fmt(call, sizeof(call), "t%u.sample_compare(s%u, %s, %s%s)",
+                            tid, sid, s0, s1, (op == OP_SAMPLE_C_LZ) ? ", level(0)" : "");
+                    emit_tex_assign(&sb, indent, &a[0], sat, tid, call, NULL, rn, 1);
                     break;
                 } else if (dim == PS_DXBC_DIM_TEXTURE1DARRAY) {
                     fmt_src(&a[1], 0x1u, VAL_FLOAT, s0, sizeof(s0));
                     fmt_src(&a[1], 0x2u, VAL_FLOAT, s1, sizeof(s1));
                     buf_fmt(call, sizeof(call), "t%u.sample(s%u, %s, uint(rint(%s)))", tid, sid, s0, s1);
-                } else if (dim == PS_DXBC_DIM_TEXTURECUBE || dim == PS_DXBC_DIM_TEXTURE3D) {
-                    fmt_src(&a[1], 0x7u, VAL_FLOAT, s0, sizeof(s0));
-                    if (has_lod) {
-                        fmt_src(&a[4], 0x1u, VAL_FLOAT, s1, sizeof(s1));
-                        buf_fmt(call, sizeof(call), "t%u.sample(s%u, %s, level(%s))", tid, sid, s0, s1);
-                    } else if (has_bias) {
-                        fmt_src(&a[4], 0x1u, VAL_FLOAT, s1, sizeof(s1));
-                        buf_fmt(call, sizeof(call), "t%u.sample(s%u, %s, bias(%s))", tid, sid, s0, s1);
-                    } else {
-                        buf_fmt(call, sizeof(call), "t%u.sample(s%u, %s)", tid, sid, s0);
-                    }
                 } else {
-                    fmt_src(&a[1], 0x3u, VAL_FLOAT, s0, sizeof(s0));
-                    if (has_lod) {
+                    int is_3d = (dim == PS_DXBC_DIM_TEXTURECUBE || dim == PS_DXBC_DIM_TEXTURE3D);
+                    fmt_src(&a[1], is_3d ? 0x7u : 0x3u, VAL_FLOAT, s0, sizeof(s0));
+                    if (has_lod || has_bias) {
                         fmt_src(&a[4], 0x1u, VAL_FLOAT, s1, sizeof(s1));
-                        buf_fmt(call, sizeof(call), "t%u.sample(s%u, %s, level(%s))", tid, sid, s0, s1);
-                    } else if (has_bias) {
-                        fmt_src(&a[4], 0x1u, VAL_FLOAT, s1, sizeof(s1));
-                        buf_fmt(call, sizeof(call), "t%u.sample(s%u, %s, bias(%s))", tid, sid, s0, s1);
-                    } else if (stage == PS_DXBC_VERTEX) {
+                        buf_fmt(call, sizeof(call), "t%u.sample(s%u, %s, %s(%s))",
+                                tid, sid, s0, has_lod ? "level" : "bias", s1);
+                    } else if (!is_3d && stage == PS_DXBC_VERTEX) {
                         buf_fmt(call, sizeof(call), "t%u.sample(s%u, %s, level(0.0f))", tid, sid, s0);
-                    } else if (info.has_mip_bias && dim == PS_DXBC_DIM_TEXTURE2D) {
+                    } else if (!is_3d && info.has_mip_bias && dim == PS_DXBC_DIM_TEXTURE2D) {
                         buf_fmt(call, sizeof(call), "t%u.sample(s%u, %s, bias(ps_mip_bias))", tid, sid, s0);
                     } else {
                         buf_fmt(call, sizeof(call), "t%u.sample(s%u, %s)", tid, sid, s0);
@@ -1838,37 +1782,19 @@ int PSDxbcToMsl(
                 // dummy could return 1.0) and for any slot also accessed with OP_LD.
                 int need_null = tid >= 32 ||
                                 (((info.depth_srv_mask | info.ld_srv_mask) & (1u << tid)) != 0);
-                if (need_null) {
-                    if (rn <= 1)
-                        buf_fmt(expr, sizeof(expr), "(is_null_texture(t%u) ? 0.0f : (%s).%s)", tid, call, rswz);
-                    else
-                        buf_fmt(expr, sizeof(expr), "(is_null_texture(t%u) ? %s(0.0f) : (%s).%s)",
-                                tid, vec_type("float", rn), call, rswz);
-                } else {
-                    buf_fmt(expr, sizeof(expr), "(%s).%s", call, rswz);
-                }
-                emit_assign(&sb, indent, &a[0], sat, expr);
+                emit_tex_assign(&sb, indent, &a[0], sat, tid, call, rswz, rn, need_null);
                 break;
             }
 
             case OP_LD: {
                 uint32_t tid = a[2].idx_val[0];
                 char rswz[5];
-                int rn = 0;
-                for (int lane = 0; lane < 4; ++lane) {
-                    if (a[0].mask & (1u << lane)) rswz[rn++] = LANES[a[2].swz[lane]];
-                }
-                rswz[rn] = '\0';
+                int rn = fmt_res_swz(a[0].mask, &a[2], rswz);
                 fmt_src(&a[1], 0x3u, VAL_INT, s0, sizeof(s0));
                 fmt_src(&a[1], 0x8u, VAL_INT, s1, sizeof(s1));
                 char call[320];
                 buf_fmt(call, sizeof(call), "t%u.read(uint2(%s), uint(%s))", tid, s0, s1);
-                if (rn <= 1)
-                    buf_fmt(expr, sizeof(expr), "(is_null_texture(t%u) ? 0.0f : (%s).%s)", tid, call, rswz);
-                else
-                    buf_fmt(expr, sizeof(expr), "(is_null_texture(t%u) ? %s(0.0f) : (%s).%s)",
-                            tid, vec_type("float", rn), call, rswz);
-                emit_assign(&sb, indent, &a[0], sat, expr);
+                emit_tex_assign(&sb, indent, &a[0], sat, tid, call, rswz, rn, 1);
                 break;
             }
 

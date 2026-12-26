@@ -34,18 +34,15 @@ enum {
 - (id)initWithInterfaceOrientations:(NSUInteger)interfaceOrientations;
 @end
 
-static inline UIColor *PSInk(unsigned rgb) {
-    return [UIColor colorWithRed:(rgb >> 16) / 255.0
-                           green:((rgb >> 8) & 255) / 255.0
-                            blue:(rgb & 255) / 255.0
-                           alpha:1];
-}
-
 static inline UIColor *PSInkAlpha(unsigned rgb, double alpha) {
     return [UIColor colorWithRed:(rgb >> 16) / 255.0
                            green:((rgb >> 8) & 255) / 255.0
                             blue:(rgb & 255) / 255.0
                            alpha:alpha];
+}
+
+static inline UIColor *PSInk(unsigned rgb) {
+    return PSInkAlpha(rgb, 1.0);
 }
 
 static inline CGRect PSBox(double x, double y, double w, double h) {
@@ -192,6 +189,17 @@ static inline PSRenderSize PSSelectedNativeSize(UIView *view) {
     // The launcher can still be portrait when a landscape game starts.
     CGSize px = view.window.windowScene.screen.nativeBounds.size;
     return PSNativeRenderSize((unsigned)px.width, (unsigned)px.height, PSPrefLandscapeGame(), PSPrefViewport());
+}
+static inline NSString *PSRenderScaleName(unsigned preset, unsigned percent) {
+    switch (preset) {
+    case PS_720P:           return @"720p";
+    case PS_HALF:           return @"50%";
+    case PS_TWO_THIRDS:     return @"2/3";
+    case PS_THREE_QUARTERS: return @"75%";
+    case PS_NATIVE:         return @"Native";
+    case PS_CUSTOM:         return percent ? [NSString stringWithFormat:@"%u%%", percent] : @"Custom";
+    default:                return @"720p";
+    }
 }
 static inline NSString *PSRenderSizeLabel(PSRenderSize render, PSRenderSize output) {
     if (output.width > render.width || output.height > render.height)

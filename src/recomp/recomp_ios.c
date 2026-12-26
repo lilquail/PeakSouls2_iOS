@@ -1,6 +1,7 @@
 // Thread entry for the compiled game. The UI owns both the renderer and cancel flag.
 #include "recomp_ios.h"
 #include "recomp_rt.h"
+#include "../graphics/ps_lock.h"
 #include "../ios/Prologue.h"
 #include <fcntl.h>
 #include <signal.h>
@@ -11,10 +12,6 @@
 #include <time.h>
 #include <unistd.h>
 
-extern int PSRecompReserveImage(void);
-typedef struct { uint32_t _os_unfair_lock_opaque; } ps_ios_unfair_lock_t;
-extern void os_unfair_lock_lock(ps_ios_unfair_lock_t *lock);
-extern void os_unfair_lock_unlock(ps_ios_unfair_lock_t *lock);
 static atomic_flag launched=ATOMIC_FLAG_INIT;
 static const unsigned *cancelFlag;
 static _Atomic unsigned exiting, status, reusable;
@@ -24,20 +21,13 @@ static _Atomic uint64_t g_kuser_traps;
 
 enum { PS_LOG_RING_SIZE = 16384 };
 static _Atomic int g_log_fd = -1;
-static ps_ios_unfair_lock_t g_log_lock = {0};
+static PSFastLock g_log_lock = PS_FAST_LOCK_INIT;
 static char g_log_ring[PS_LOG_RING_SIZE];
 static unsigned g_log_pos, g_log_len;
 static uint64_t g_log_t0_ns;
 static char g_last_crash[512];
 static _Atomic unsigned g_fault_count;
 static _Atomic unsigned g_fault_ready;
-
-static void log_spin_lock(void) {
-    os_unfair_lock_lock(&g_log_lock);
-}
-static void log_spin_unlock(void) {
-    os_unfair_lock_unlock(&g_log_lock);
-}
 
 static void log_ring_append_locked(const char *buf, unsigned len) {
     for (unsigned i = 0; i < len; ++i) {
@@ -61,14 +51,14 @@ void PSAOTLogBegin(const char *path) {
     int old_fd = atomic_exchange_explicit(&g_log_fd, -1, memory_order_acq_rel);
     if (old_fd >= 0) close(old_fd);
 
-    log_spin_lock();
+    ps_fast_lock(&g_log_lock);
     g_log_pos = 0;
     g_log_len = 0;
     g_log_t0_ns = PSRecompMonotonicNs();
     g_last_crash[0] = '\0';
     atomic_store_explicit(&g_fault_ready, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_fault_count, 0u, memory_order_relaxed);
-    log_spin_unlock();
+    ps_fast_unlock(&g_log_lock);
 
     if (path && path[0]) {
         int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -91,11 +81,11 @@ void PSAOTLogLine(const char *tag, const char *msg) {
     unsigned len = (unsigned)n < sizeof line ? (unsigned)n : (unsigned)(sizeof line - 1u);
     line[len - 1u] = '\n';
 
-    log_spin_lock();
+    ps_fast_lock(&g_log_lock);
     log_ring_append_locked(line, len);
     int fd = atomic_load_explicit(&g_log_fd, memory_order_acquire);
     if (fd >= 0) raw_write_all(fd, line, len);
-    log_spin_unlock();
+    ps_fast_unlock(&g_log_lock);
 }
 
 void PSAOTLogFlush(void) {
@@ -106,7 +96,7 @@ void PSAOTLogFlush(void) {
 unsigned PSAOTLogRead(char *out, unsigned capacity) {
     if (!out || !capacity) return 0;
     out[0] = '\0';
-    log_spin_lock();
+    ps_fast_lock(&g_log_lock);
     unsigned avail = g_log_len;
     unsigned take = avail < capacity - 1u ? avail : capacity - 1u;
     unsigned start = (g_log_pos + PS_LOG_RING_SIZE - take) % PS_LOG_RING_SIZE;
@@ -114,7 +104,7 @@ unsigned PSAOTLogRead(char *out, unsigned capacity) {
         out[i] = g_log_ring[(start + i) % PS_LOG_RING_SIZE];
     }
     out[take] = '\0';
-    log_spin_unlock();
+    ps_fast_unlock(&g_log_lock);
     return take;
 }
 
@@ -135,8 +125,6 @@ uint64_t PSAOTKuserTraps(void) {
     return atomic_load_explicit(&g_kuser_traps, memory_order_relaxed);
 }
 
-extern void PSRecompFmodReport(char *out, unsigned capacity);
-extern void PSRecompWaitReport(char *out, unsigned capacity);
 // The translated call pushes one guest return address. The game owns skip
 // input, phase transitions and the decision to play the prologue at all.
 void movie_start(CPU *c) { c->rax = !PSAOTCancelled() && PSMovieStart(PSRecompGameDir()); c->rsp += 8; }

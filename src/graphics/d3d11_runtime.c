@@ -1,9 +1,6 @@
 #include "d3d11_runtime.h"
 #include "ps_mem.h"
 
-#define rt_zero ps_zero
-#define rt_copy ps_copy
-
 // Exact Windows GUIDs verified against DarkSoulsII.exe (0x1411d6300, 0x141162068)
 const uint8_t PS_IID_IDXGIFactory[16] = {
     0xec,0x66,0x71,0x7b, 0xc7,0x21, 0xae,0x44, 0xb2,0x1a, 0xc9,0xae,0x32,0x1a,0xe3,0x69
@@ -41,7 +38,7 @@ static PSHandleId obj_alloc(PSD3D11Runtime *rt, PSObjKind kind, PSHandleId paren
         return 0;
     }
     PSD3D11Object *o = &rt->objects[id];
-    rt_zero(o, sizeof(*o));
+    ps_zero(o, sizeof(*o));
     o->kind = kind;
     o->refs = 1;
     o->parent = parent;
@@ -105,18 +102,13 @@ static uint32_t default_dsv_format(uint32_t fmt) {
 
 // ---- Lifecycle ----
 void PSD3D11Init(PSD3D11Runtime *rt, const PSD3D11Backend *backend, uint32_t display_w, uint32_t display_h) {
-    rt_zero(rt, sizeof(*rt));
-    rt_zero(rt->blend_used, sizeof(rt->blend_used));
-    rt_zero(rt->swapchain_used, sizeof(rt->swapchain_used));
+    ps_zero(rt, sizeof(*rt));
     rt->next_unused = 1;
     if (backend) rt->backend = *backend;
     rt->display_width  = display_w ? display_w : 1280u;
     rt->display_height = display_h ? display_h : 720u;
     rt->immediate.sample_mask = 0xffffffffu;
-    rt->immediate.blend_factor[0] = 1.0f;
-    rt->immediate.blend_factor[1] = 1.0f;
-    rt->immediate.blend_factor[2] = 1.0f;
-    rt->immediate.blend_factor[3] = 1.0f;
+    for (unsigned i = 0; i < 4; ++i) rt->immediate.blend_factor[i] = 1.0f;
 }
 
 void PSD3D11Shutdown(PSD3D11Runtime *rt) {
@@ -127,12 +119,12 @@ void PSD3D11Shutdown(PSD3D11Runtime *rt) {
         if (rt->objects[i].kind != PS_OBJ_FREE) {
             PSObjKind k = rt->objects[i].kind;
             if (rt->backend.destroy_object) rt->backend.destroy_object(rt->backend.user, i, k);
-            rt_zero(&rt->objects[i], sizeof(rt->objects[i]));
+            ps_zero(&rt->objects[i], sizeof(rt->objects[i]));
             if (rt->stats.live_objects) rt->stats.live_objects--;
         }
     }
-    rt_zero(rt->blend_used, sizeof(rt->blend_used));
-    rt_zero(rt->swapchain_used, sizeof(rt->swapchain_used));
+    ps_zero(rt->blend_used, sizeof(rt->blend_used));
+    ps_zero(rt->swapchain_used, sizeof(rt->swapchain_used));
     rt->next_unused = 1;
     rt->free_head = 0;
     rt->device_id = 0;
@@ -277,7 +269,7 @@ static uint32_t create_swapchain_backbuffers(PSD3D11Runtime *rt, PSHandleId dev_
     uint32_t n = scs->desc.BufferCount;
     if (n == 0 || n > PS_D3D11_MAX_BACKBUF) return PS_E_INVALIDARG;
     PSD3D11Tex2DDesc td;
-    rt_zero(&td, sizeof(td));
+    ps_zero(&td, sizeof(td));
     td.Width = scs->desc.Width ? scs->desc.Width : rt->display_width;
     td.Height = scs->desc.Height ? scs->desc.Height : rt->display_height;
     td.MipLevels = 1;
@@ -325,7 +317,7 @@ uint32_t PSDxgiCreateSwapChain(PSD3D11Runtime *rt, PSHandleId factory, PSHandleI
     if (!id) return PS_E_OUTOFMEMORY;
     rt->swapchain_used[slot - 1u] = 1;
     PSD3D11SwapChainState *scs = &rt->swapchain_pool[slot - 1u];
-    rt_zero(scs, sizeof(*scs));
+    ps_zero(scs, sizeof(*scs));
     rt->objects[id].u.swapchain_idx = slot;
     scs->desc = *desc;
     scs->desc.BufferCount = count;
@@ -418,6 +410,21 @@ uint32_t PSDxgiDeviceGetAdapter(PSD3D11Runtime *rt, PSHandleId dxgi_dev, PSHandl
 }
 
 // ---- D3D11.0 Device ----
+static inline int valid_dev(PSD3D11Runtime *rt, PSHandleId dev) {
+    PSD3D11Object *d = obj_ptr(rt, dev);
+    return d && d->kind == PS_OBJ_DEVICE;
+}
+
+static uint32_t commit_create(PSD3D11Runtime *rt, PSHandleId id, int ok, uint32_t *stat, PSHandleId *out) {
+    if (!ok) {
+        PSD3D11Release(rt, id);
+        return PS_E_FAIL;
+    }
+    if (stat) (*stat)++;
+    *out = id;
+    return PS_S_OK;
+}
+
 uint32_t PSD3D11CreateDevice(PSD3D11Runtime *rt, PSHandleId adapter, uint32_t flags,
                              uint32_t *out_feature_level, PSHandleId *out_dev, PSHandleId *out_ctx) {
     if (!rt) return PS_E_INVALIDARG;
@@ -438,45 +445,32 @@ uint32_t PSD3D11CreateDevice(PSD3D11Runtime *rt, PSHandleId adapter, uint32_t fl
 
 uint32_t PSD3D11CreateBuffer(PSD3D11Runtime *rt, PSHandleId dev, const PSD3D11BufferDesc *desc,
                              const PSD3D11SubresourceData *init, PSHandleId *out_buf) {
-    PSD3D11Object *d = obj_ptr(rt, dev);
-    if (!d || d->kind != PS_OBJ_DEVICE || !desc || !desc->ByteWidth || !out_buf) return PS_E_INVALIDARG;
+    if (!valid_dev(rt, dev) || !desc || !desc->ByteWidth || !out_buf) return PS_E_INVALIDARG;
     if ((desc->BindFlags & PS_D3D_BIND_CB) && (desc->ByteWidth & 15u)) return PS_E_INVALIDARG;
     if (desc->Usage == PS_D3D_USAGE_IMMUTABLE && (!init || !init->pSysMem)) return PS_E_INVALIDARG;
     *out_buf = 0;
     PSHandleId id = obj_alloc(rt, PS_OBJ_BUFFER, 0);
     if (!id) return PS_E_OUTOFMEMORY;
     rt->objects[id].u.buf = *desc;
-    if (rt->backend.create_buffer && !rt->backend.create_buffer(rt->backend.user, id, desc, init)) {
-        PSD3D11Release(rt, id);
-        return PS_E_FAIL;
-    }
-    rt->stats.buffers_created++;
-    *out_buf = id;
-    return PS_S_OK;
+    int ok = !rt->backend.create_buffer || rt->backend.create_buffer(rt->backend.user, id, desc, init);
+    return commit_create(rt, id, ok, &rt->stats.buffers_created, out_buf);
 }
 
 uint32_t PSD3D11CreateTexture1D(PSD3D11Runtime *rt, PSHandleId dev, const PSD3D11Tex1DDesc *desc,
                                 const PSD3D11SubresourceData *init, PSHandleId *out_tex) {
-    PSD3D11Object *d = obj_ptr(rt, dev);
-    if (!d || d->kind != PS_OBJ_DEVICE || !desc || !desc->Width || !desc->ArraySize || !out_tex)
+    if (!valid_dev(rt, dev) || !desc || !desc->Width || !desc->ArraySize || !out_tex)
         return PS_E_INVALIDARG;
     *out_tex = 0;
     PSHandleId id = obj_alloc(rt, PS_OBJ_TEX1D, 0);
     if (!id) return PS_E_OUTOFMEMORY;
     rt->objects[id].u.tex1d = *desc;
-    if (rt->backend.create_tex1d && !rt->backend.create_tex1d(rt->backend.user, id, desc, init)) {
-        PSD3D11Release(rt, id);
-        return PS_E_FAIL;
-    }
-    rt->stats.tex1d_created++;
-    *out_tex = id;
-    return PS_S_OK;
+    int ok = !rt->backend.create_tex1d || rt->backend.create_tex1d(rt->backend.user, id, desc, init);
+    return commit_create(rt, id, ok, &rt->stats.tex1d_created, out_tex);
 }
 
 uint32_t PSD3D11CreateTexture2D(PSD3D11Runtime *rt, PSHandleId dev, const PSD3D11Tex2DDesc *desc,
                                 const PSD3D11SubresourceData *init, PSHandleId *out_tex) {
-    PSD3D11Object *d = obj_ptr(rt, dev);
-    if (!d || d->kind != PS_OBJ_DEVICE || !desc || !desc->Width || !desc->Height || !desc->ArraySize || !out_tex)
+    if (!valid_dev(rt, dev) || !desc || !desc->Width || !desc->Height || !desc->ArraySize || !out_tex)
         return PS_E_INVALIDARG;
     if ((desc->MiscFlags & PS_D3D_MISC_CUBE) && (desc->ArraySize < 6 || (desc->ArraySize % 6u) != 0))
         return PS_E_INVALIDARG;
@@ -484,38 +478,27 @@ uint32_t PSD3D11CreateTexture2D(PSD3D11Runtime *rt, PSHandleId dev, const PSD3D1
     PSHandleId id = obj_alloc(rt, PS_OBJ_TEX2D, 0);
     if (!id) return PS_E_OUTOFMEMORY;
     rt->objects[id].u.tex2d = *desc;
-    if (rt->backend.create_tex2d && !rt->backend.create_tex2d(rt->backend.user, id, desc, init)) {
-        PSD3D11Release(rt, id);
-        return PS_E_FAIL;
-    }
-    rt->stats.tex2d_created++;
-    *out_tex = id;
-    return PS_S_OK;
+    int ok = !rt->backend.create_tex2d || rt->backend.create_tex2d(rt->backend.user, id, desc, init);
+    return commit_create(rt, id, ok, &rt->stats.tex2d_created, out_tex);
 }
 
 uint32_t PSD3D11CreateTexture3D(PSD3D11Runtime *rt, PSHandleId dev, const PSD3D11Tex3DDesc *desc,
                                 const PSD3D11SubresourceData *init, PSHandleId *out_tex) {
-    PSD3D11Object *d = obj_ptr(rt, dev);
-    if (!d || d->kind != PS_OBJ_DEVICE || !desc || !desc->Width || !desc->Height || !desc->Depth || !out_tex)
+    if (!valid_dev(rt, dev) || !desc || !desc->Width || !desc->Height || !desc->Depth || !out_tex)
         return PS_E_INVALIDARG;
     *out_tex = 0;
     PSHandleId id = obj_alloc(rt, PS_OBJ_TEX3D, 0);
     if (!id) return PS_E_OUTOFMEMORY;
     rt->objects[id].u.tex3d = *desc;
-    if (rt->backend.create_tex3d && !rt->backend.create_tex3d(rt->backend.user, id, desc, init)) {
-        PSD3D11Release(rt, id);
-        return PS_E_FAIL;
-    }
-    *out_tex = id;
-    return PS_S_OK;
+    int ok = !rt->backend.create_tex3d || rt->backend.create_tex3d(rt->backend.user, id, desc, init);
+    return commit_create(rt, id, ok, NULL, out_tex);
 }
 
 static uint32_t create_view_common(PSD3D11Runtime *rt, PSHandleId dev, PSHandleId res,
                                    PSObjKind kind, uint32_t req_bind,
                                    const PSD3D11ViewDesc *desc, PSHandleId *out_view) {
-    PSD3D11Object *d = obj_ptr(rt, dev);
     PSD3D11Object *r = obj_ptr(rt, res);
-    if (!d || d->kind != PS_OBJ_DEVICE || !r || !is_resource_kind(r->kind) || !out_view)
+    if (!valid_dev(rt, dev) || !r || !is_resource_kind(r->kind) || !out_view)
         return PS_E_INVALIDARG;
     uint32_t bind = (r->kind == PS_OBJ_BUFFER) ? r->u.buf.BindFlags :
                     (r->kind == PS_OBJ_TEX1D)  ? r->u.tex1d.BindFlags :
@@ -526,7 +509,7 @@ static uint32_t create_view_common(PSD3D11Runtime *rt, PSHandleId dev, PSHandleI
     if (desc) {
         vd = *desc;
     } else {
-        rt_zero(&vd, sizeof(vd));
+        ps_zero(&vd, sizeof(vd));
         uint32_t base_fmt = (r->kind == PS_OBJ_TEX1D) ? r->u.tex1d.Format :
                             (r->kind == PS_OBJ_TEX2D) ? r->u.tex2d.Format :
                             (r->kind == PS_OBJ_TEX3D) ? r->u.tex3d.Format : PS_FMT_UNKNOWN;
@@ -551,12 +534,8 @@ static uint32_t create_view_common(PSD3D11Runtime *rt, PSHandleId dev, PSHandleI
     PSHandleId id = obj_alloc(rt, kind, res);
     if (!id) return PS_E_OUTOFMEMORY;
     rt->objects[id].u.view = vd;
-    if (rt->backend.create_view && !rt->backend.create_view(rt->backend.user, id, kind, res, &vd)) {
-        PSD3D11Release(rt, id);
-        return PS_E_FAIL;
-    }
-    *out_view = id;
-    return PS_S_OK;
+    int ok = !rt->backend.create_view || rt->backend.create_view(rt->backend.user, id, kind, res, &vd);
+    return commit_create(rt, id, ok, NULL, out_view);
 }
 
 uint32_t PSD3D11CreateSRV(PSD3D11Runtime *rt, PSHandleId dev, PSHandleId res,
@@ -576,21 +555,17 @@ uint32_t PSD3D11CreateDSV(PSD3D11Runtime *rt, PSHandleId dev, PSHandleId res,
 
 static uint32_t create_shader_common(PSD3D11Runtime *rt, PSHandleId dev, PSObjKind kind,
                                      const void *dxbc, size_t len, PSHandleId *out_sh) {
-    PSD3D11Object *d = obj_ptr(rt, dev);
-    if (!d || d->kind != PS_OBJ_DEVICE || !dxbc || len < 32 || !out_sh) return PS_E_INVALIDARG;
+    if (!valid_dev(rt, dev) || !dxbc || len < 32 || !out_sh) return PS_E_INVALIDARG;
     *out_sh = 0;
+
+    PSHandleId id = obj_alloc(rt, kind, 0);
+    if (!id) return PS_E_OUTOFMEMORY;
 
     uint8_t stage = (kind == PS_OBJ_VS) ? PS_DXBC_VERTEX : PS_DXBC_PIXEL;
     uint64_t h1 = 0, h2 = 0;
     PSDxbcHash128(dxbc, len, stage, &h1, &h2);
     if (rt->backend.reuse_shader &&
-        rt->backend.reuse_shader(rt->backend.user, 0, kind, h1, h2) > 0) {
-        PSHandleId id = obj_alloc(rt, kind, 0);
-        if (!id) return PS_E_OUTOFMEMORY;
-        if (!rt->backend.reuse_shader(rt->backend.user, id, kind, h1, h2)) {
-            PSD3D11Release(rt, id);
-            return PS_E_FAIL;
-        }
+        rt->backend.reuse_shader(rt->backend.user, id, kind, h1, h2) > 0) {
         rt->stats.shaders_created++;
         *out_sh = id;
         return PS_S_OK;
@@ -604,21 +579,15 @@ static uint32_t create_shader_common(PSD3D11Runtime *rt, PSHandleId dev, PSObjKi
                          &msl_len, &info, rt->last_error, sizeof(rt->last_error));
     if (rc != 0 || (kind == PS_OBJ_VS && info.stage != PS_DXBC_VERTEX) ||
         (kind == PS_OBJ_PS && info.stage != PS_DXBC_PIXEL)) {
+        recycle_object(rt, id);
         rt->stats.shader_errors++;
         rt->stats.errors++;
         return PS_E_INVALIDARG;
     }
 
-    PSHandleId id = obj_alloc(rt, kind, 0);
-    if (!id) return PS_E_OUTOFMEMORY;
-    if (rt->backend.create_shader &&
-        !rt->backend.create_shader(rt->backend.user, id, kind, dxbc, len, rt->msl_scratch, msl_len, &info)) {
-        PSD3D11Release(rt, id);
-        return PS_E_FAIL;
-    }
-    rt->stats.shaders_created++;
-    *out_sh = id;
-    return PS_S_OK;
+    int ok = !rt->backend.create_shader ||
+             rt->backend.create_shader(rt->backend.user, id, kind, dxbc, len, rt->msl_scratch, msl_len, &info);
+    return commit_create(rt, id, ok, &rt->stats.shaders_created, out_sh);
 }
 
 uint32_t PSD3D11CreateVertexShader(PSD3D11Runtime *rt, PSHandleId dev, const void *dxbc, size_t len, PSHandleId *out_vs) {
@@ -630,22 +599,16 @@ uint32_t PSD3D11CreatePixelShader(PSD3D11Runtime *rt, PSHandleId dev, const void
 }
 
 uint32_t PSD3D11CreateInputLayout(PSD3D11Runtime *rt, PSHandleId dev, const PSD3D11InputLayoutDesc *desc, PSHandleId *out_layout) {
-    PSD3D11Object *d = obj_ptr(rt, dev);
-    if (!d || d->kind != PS_OBJ_DEVICE || !desc || desc->Count > 16 || !out_layout) return PS_E_INVALIDARG;
+    if (!valid_dev(rt, dev) || !desc || desc->Count > 16 || !out_layout) return PS_E_INVALIDARG;
     *out_layout = 0;
     PSHandleId id = obj_alloc(rt, PS_OBJ_INPUT_LAYOUT, 0);
     if (!id) return PS_E_OUTOFMEMORY;
-    if (rt->backend.create_input_layout && !rt->backend.create_input_layout(rt->backend.user, id, desc)) {
-        PSD3D11Release(rt, id);
-        return PS_E_FAIL;
-    }
-    *out_layout = id;
-    return PS_S_OK;
+    int ok = !rt->backend.create_input_layout || rt->backend.create_input_layout(rt->backend.user, id, desc);
+    return commit_create(rt, id, ok, NULL, out_layout);
 }
 
 uint32_t PSD3D11CreateBlendState(PSD3D11Runtime *rt, PSHandleId dev, const PSD3D11BlendDesc *desc, PSHandleId *out) {
-    PSD3D11Object *d = obj_ptr(rt, dev);
-    if (!d || d->kind != PS_OBJ_DEVICE || !desc || !out) return PS_E_INVALIDARG;
+    if (!valid_dev(rt, dev) || !desc || !out) return PS_E_INVALIDARG;
     *out = 0;
     uint16_t slot = 0;
     for (uint16_t i = 0; i < PS_D3D11_MAX_BLEND_STATES; ++i) {
@@ -661,12 +624,8 @@ uint32_t PSD3D11CreateBlendState(PSD3D11Runtime *rt, PSHandleId dev, const PSD3D
     rt->blend_used[slot - 1u] = 1;
     rt->blend_pool[slot - 1u] = *desc;
     rt->objects[id].u.blend_idx = slot;
-    if (rt->backend.create_blend_state && !rt->backend.create_blend_state(rt->backend.user, id, desc)) {
-        PSD3D11Release(rt, id);
-        return PS_E_FAIL;
-    }
-    *out = id;
-    return PS_S_OK;
+    int ok = !rt->backend.create_blend_state || rt->backend.create_blend_state(rt->backend.user, id, desc);
+    return commit_create(rt, id, ok, NULL, out);
 }
 
 const PSD3D11BlendDesc *PSD3D11GetBlendDesc(const PSD3D11Runtime *rt, PSHandleId id) {
@@ -759,53 +718,37 @@ uint32_t PSD3D11CtxGetQueryData(PSD3D11Runtime *rt, PSHandleId id, uint32_t flag
 }
 
 uint32_t PSD3D11CreateDepthStencilState(PSD3D11Runtime *rt, PSHandleId dev, const PSD3D11DepthStencilDesc *desc, PSHandleId *out) {
-    PSD3D11Object *d = obj_ptr(rt, dev);
-    if (!d || d->kind != PS_OBJ_DEVICE || !desc || !out) return PS_E_INVALIDARG;
+    if (!valid_dev(rt, dev) || !desc || !out) return PS_E_INVALIDARG;
     *out = 0;
     PSHandleId id = obj_alloc(rt, PS_OBJ_DS_STATE, 0);
     if (!id) return PS_E_OUTOFMEMORY;
     rt->objects[id].u.ds = *desc;
-    if (rt->backend.create_ds_state && !rt->backend.create_ds_state(rt->backend.user, id, desc)) {
-        PSD3D11Release(rt, id);
-        return PS_E_FAIL;
-    }
-    *out = id;
-    return PS_S_OK;
+    int ok = !rt->backend.create_ds_state || rt->backend.create_ds_state(rt->backend.user, id, desc);
+    return commit_create(rt, id, ok, NULL, out);
 }
 
 uint32_t PSD3D11CreateRasterizerState(PSD3D11Runtime *rt, PSHandleId dev, const PSD3D11RasterizerDesc *desc, PSHandleId *out) {
-    PSD3D11Object *d = obj_ptr(rt, dev);
-    if (!d || d->kind != PS_OBJ_DEVICE || !desc || !out) return PS_E_INVALIDARG;
+    if (!valid_dev(rt, dev) || !desc || !out) return PS_E_INVALIDARG;
     *out = 0;
     PSHandleId id = obj_alloc(rt, PS_OBJ_RS_STATE, 0);
     if (!id) return PS_E_OUTOFMEMORY;
     rt->objects[id].u.rs = *desc;
-    if (rt->backend.create_rs_state && !rt->backend.create_rs_state(rt->backend.user, id, desc)) {
-        PSD3D11Release(rt, id);
-        return PS_E_FAIL;
-    }
-    *out = id;
-    return PS_S_OK;
+    int ok = !rt->backend.create_rs_state || rt->backend.create_rs_state(rt->backend.user, id, desc);
+    return commit_create(rt, id, ok, NULL, out);
 }
 
 uint32_t PSD3D11CreateSamplerState(PSD3D11Runtime *rt, PSHandleId dev, const PSD3D11SamplerDesc *desc, PSHandleId *out) {
-    PSD3D11Object *d = obj_ptr(rt, dev);
-    if (!d || d->kind != PS_OBJ_DEVICE || !desc || !out) return PS_E_INVALIDARG;
+    if (!valid_dev(rt, dev) || !desc || !out) return PS_E_INVALIDARG;
     *out = 0;
     PSHandleId id = obj_alloc(rt, PS_OBJ_SAMPLER, 0);
     if (!id) return PS_E_OUTOFMEMORY;
     rt->objects[id].u.sampler = *desc;
-    if (rt->backend.create_sampler && !rt->backend.create_sampler(rt->backend.user, id, desc)) {
-        PSD3D11Release(rt, id);
-        return PS_E_FAIL;
-    }
-    *out = id;
-    return PS_S_OK;
+    int ok = !rt->backend.create_sampler || rt->backend.create_sampler(rt->backend.user, id, desc);
+    return commit_create(rt, id, ok, NULL, out);
 }
 
 uint32_t PSD3D11CreateQuery(PSD3D11Runtime *rt, PSHandleId dev, uint32_t query_type, PSHandleId *out_query) {
-    PSD3D11Object *d = obj_ptr(rt, dev);
-    if (!d || d->kind != PS_OBJ_DEVICE || !out_query) return PS_E_INVALIDARG;
+    if (!valid_dev(rt, dev) || !out_query) return PS_E_INVALIDARG;
     *out_query = 0;
     PSHandleId id = obj_alloc(rt, PS_OBJ_QUERY, 0);
     if (!id) return PS_E_OUTOFMEMORY;
@@ -816,8 +759,7 @@ uint32_t PSD3D11CreateQuery(PSD3D11Runtime *rt, PSHandleId dev, uint32_t query_t
 }
 
 uint32_t PSD3D11CheckFormatSupport(PSD3D11Runtime *rt, PSHandleId dev, uint32_t format, uint32_t *out_support) {
-    PSD3D11Object *d = obj_ptr(rt, dev);
-    if (!d || d->kind != PS_OBJ_DEVICE || !out_support) return PS_E_INVALIDARG;
+    if (!valid_dev(rt, dev) || !out_support) return PS_E_INVALIDARG;
     // D3D11_FORMAT_SUPPORT bits. Resource formats and typed views have
     // different capabilities. No multisampling or automatic mip generation.
     enum {
@@ -1041,6 +983,20 @@ void PSD3D11CtxIASetPrimitiveTopology(PSD3D11Runtime *rt, PSHandleId ctx, uint32
     rt->immediate.topology = topology;
 }
 
+static void unbind_conflicting_srvs(PSD3D11Runtime *rt, PSHandleId *srvs, uint32_t *srv_mask,
+                                    const PSD3D11Object *dsv_obj,
+                                    const PSD3D11Object *const rtv_objs[PS_D3D11_MAX_RTV], uint32_t rtv_count) {
+    uint32_t m = *srv_mask;
+    while (m) {
+        uint32_t i = (uint32_t)__builtin_ctz(m);
+        m &= m - 1u;
+        if (srv_conflicts_outputs(obj_ptr(rt, srvs[i]), dsv_obj, rtv_objs, rtv_count)) {
+            bind_slot(rt, &srvs[i], 0);
+            *srv_mask &= ~(1u << i);
+        }
+    }
+}
+
 void PSD3D11CtxOMSetRenderTargets(PSD3D11Runtime *rt, PSHandleId ctx, uint32_t count, const PSHandleId *rtvs, PSHandleId dsv) {
     if (!valid_ctx(rt, ctx)) return;
     if (count > PS_D3D11_MAX_RTV) count = PS_D3D11_MAX_RTV;
@@ -1059,31 +1015,15 @@ void PSD3D11CtxOMSetRenderTargets(PSD3D11Runtime *rt, PSHandleId ctx, uint32_t c
         const PSD3D11Object *dsv_obj = obj_ptr(rt, st->dsv);
         const PSD3D11Object *rtv_objs[PS_D3D11_MAX_RTV];
         for (uint32_t r = 0; r < count; ++r) rtv_objs[r] = obj_ptr(rt, st->rtv[r]);
-        uint32_t vmask = st->vs_srv_mask;
-        while (vmask) {
-            uint32_t i = (uint32_t)__builtin_ctz(vmask);
-            vmask &= vmask - 1u;
-            if (srv_conflicts_outputs(obj_ptr(rt, st->vs_srv[i]), dsv_obj, rtv_objs, count)) {
-                bind_slot(rt, &st->vs_srv[i], 0);
-                st->vs_srv_mask &= ~(1u << i);
-            }
-        }
-        uint32_t pmask = st->ps_srv_mask;
-        while (pmask) {
-            uint32_t i = (uint32_t)__builtin_ctz(pmask);
-            pmask &= pmask - 1u;
-            if (srv_conflicts_outputs(obj_ptr(rt, st->ps_srv[i]), dsv_obj, rtv_objs, count)) {
-                bind_slot(rt, &st->ps_srv[i], 0);
-                st->ps_srv_mask &= ~(1u << i);
-            }
-        }
+        unbind_conflicting_srvs(rt, st->vs_srv, &st->vs_srv_mask, dsv_obj, rtv_objs, count);
+        unbind_conflicting_srvs(rt, st->ps_srv, &st->ps_srv_mask, dsv_obj, rtv_objs, count);
     }
 }
 
 void PSD3D11CtxOMSetBlendState(PSD3D11Runtime *rt, PSHandleId ctx, PSHandleId state, const float factor[4], uint32_t mask) {
     if (!valid_ctx(rt, ctx)) return;
     bind_slot(rt, &rt->immediate.blend_state, state);
-    if (factor) rt_copy(rt->immediate.blend_factor, factor, sizeof(rt->immediate.blend_factor));
+    if (factor) ps_copy(rt->immediate.blend_factor, factor, sizeof(rt->immediate.blend_factor));
     else for (unsigned i = 0; i < 4; ++i) rt->immediate.blend_factor[i] = 1.0f;
     rt->immediate.sample_mask = mask;
 }
@@ -1103,14 +1043,14 @@ void PSD3D11CtxRSSetViewports(PSD3D11Runtime *rt, PSHandleId ctx, uint32_t count
     if (!valid_ctx(rt, ctx)) return;
     if (count > 8) count = 8;
     rt->immediate.vp_count = count;
-    if (count && vps) rt_copy(rt->immediate.vp, vps, count * sizeof(PSD3D11Viewport));
+    if (count && vps) ps_copy(rt->immediate.vp, vps, count * sizeof(PSD3D11Viewport));
 }
 
 void PSD3D11CtxRSSetScissorRects(PSD3D11Runtime *rt, PSHandleId ctx, uint32_t count, const PSD3D11Rect *rects) {
     if (!valid_ctx(rt, ctx)) return;
     if (count > 8) count = 8;
     rt->immediate.scissor_count = count;
-    if (count && rects) rt_copy(rt->immediate.scissor, rects, count * sizeof(PSD3D11Rect));
+    if (count && rects) ps_copy(rt->immediate.scissor, rects, count * sizeof(PSD3D11Rect));
 }
 
 uint32_t PSD3D11CtxUpdateSubresource(PSD3D11Runtime *rt, PSHandleId ctx, PSHandleId res, uint32_t subres,
@@ -1135,7 +1075,7 @@ uint32_t PSD3D11CtxMap(PSD3D11Runtime *rt, PSHandleId ctx, PSHandleId res, uint3
         if (!rt->backend.map_resource(rt->backend.user, res, subres, map_type, out))
             return PS_E_FAIL;
     } else {
-        rt_zero(out, sizeof(*out));
+        ps_zero(out, sizeof(*out));
     }
     r->mapped = 1;
     rt->stats.maps++;
@@ -1205,6 +1145,10 @@ void PSD3D11CtxDrawIndexedInstanced(PSD3D11Runtime *rt, PSHandleId ctx, uint32_t
     submit_draw(rt, ctx, &a);
 }
 
+static void clear_slots(PSD3D11Runtime *rt, PSHandleId *slots, uint32_t count) {
+    for (uint32_t i = 0; i < count; ++i) bind_slot(rt, &slots[i], 0);
+}
+
 void PSD3D11CtxClearState(PSD3D11Runtime *rt, PSHandleId ctx) {
     if (!valid_ctx(rt, ctx)) return;
     PSD3D11PipelineState *s = &rt->immediate;
@@ -1216,33 +1160,17 @@ void PSD3D11CtxClearState(PSD3D11Runtime *rt, PSHandleId ctx) {
     bind_slot(rt, &s->rs_state, 0);
     bind_slot(rt, &s->ib, 0);
     bind_slot(rt, &s->dsv, 0);
-    for (uint32_t i = 0; i < PS_D3D11_MAX_CB; ++i) {
-        bind_slot(rt, &s->vs_cb[i], 0);
-        bind_slot(rt, &s->ps_cb[i], 0);
-    }
-    for (uint32_t i = 0; i < PS_D3D11_MAX_SRV; ++i) {
-        bind_slot(rt, &s->vs_srv[i], 0);
-        bind_slot(rt, &s->ps_srv[i], 0);
-    }
-    s->vs_srv_mask = 0;
-    s->ps_srv_mask = 0;
-    for (uint32_t i = 0; i < PS_D3D11_MAX_SAMPLER; ++i) {
-        bind_slot(rt, &s->vs_sampler[i], 0);
-        bind_slot(rt, &s->ps_sampler[i], 0);
-    }
-    for (uint32_t i = 0; i < PS_D3D11_MAX_VB; ++i) {
-        bind_slot(rt, &s->vb[i], 0);
-        s->vb_stride[i] = 0;
-        s->vb_offset[i] = 0;
-    }
-    for (uint32_t i = 0; i < PS_D3D11_MAX_RTV; ++i) bind_slot(rt, &s->rtv[i], 0);
-    s->rtv_count = 0;
-    s->topology = 0;
-    s->vp_count = 0;
-    s->scissor_count = 0;
+    clear_slots(rt, s->vs_cb, PS_D3D11_MAX_CB);
+    clear_slots(rt, s->ps_cb, PS_D3D11_MAX_CB);
+    clear_slots(rt, s->vs_srv, PS_D3D11_MAX_SRV);
+    clear_slots(rt, s->ps_srv, PS_D3D11_MAX_SRV);
+    clear_slots(rt, s->vs_sampler, PS_D3D11_MAX_SAMPLER);
+    clear_slots(rt, s->ps_sampler, PS_D3D11_MAX_SAMPLER);
+    clear_slots(rt, s->vb, PS_D3D11_MAX_VB);
+    clear_slots(rt, s->rtv, PS_D3D11_MAX_RTV);
+    ps_zero(s, sizeof(*s));
     s->sample_mask = 0xffffffffu;
     for (unsigned i = 0; i < 4; ++i) s->blend_factor[i] = 1.0f;
-    s->stencil_ref = 0;
 }
 
 void PSD3D11CtxFlush(PSD3D11Runtime *rt, PSHandleId ctx) {

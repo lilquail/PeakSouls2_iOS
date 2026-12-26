@@ -1,4 +1,6 @@
 #import "GameFolder.h"
+#import "StartupReport.h"
+#import "UIHelpers.h"
 #ifdef PS_AOT
 #include "Prologue.h"
 #endif
@@ -64,61 +66,59 @@ static void loadImage(PSGameFolder *result, NSObject *target, int fd, long long 
     }
 }
 
-static void inspectFile(PSGameFolder *result, NSURL *root, BOOL archive, NSObject *target) {
-    NSString *name=archive ? @"GameDataEbl.bdt" : @"DarkSoulsII.exe";
+static BOOL withCoordinatedFile(NSURL *root, NSString *name, void (^body)(int fd, long long size)) {
     NSURL *file=[root URLByAppendingPathComponent:name isDirectory:0];
-    result->message=archive ? @"Archive unavailable" : @"EXE unavailable";
-    if (!file) return;
-    NSFileCoordinator *coordinator=[NSFileCoordinator new];
-    [coordinator coordinateReadingItemAtURL:file options:0 error:0 byAccessor:^(NSURL *url){
+    if (!file) return 0;
+    __block BOOL opened=0;
+    [[NSFileCoordinator new] coordinateReadingItemAtURL:file options:0 error:0 byAccessor:^(NSURL *url){
         if (!url.isFileURL || !url.fileSystemRepresentation) return;
         int fd=open(url.fileSystemRepresentation,O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
         if (fd<0) return;
-        long long size=lseek(fd,0,SEEK_END);
-        uint8_t pages[3*PS_GAME_PAGE];
-        if (!archive) {
-            @autoreleasepool { loadImage(result,target,fd,size); }
-        } else {
-            result->message=@"Archive size differs";
-            for (unsigned index=0;index<3;++index) {
-                uint64_t offset=PSGameOffset(index,size);
-                if (!offset) break;
-                result->message=@"Archive read failed";
-                uint8_t *page=pages+index*PS_GAME_PAGE;
-                if (!readAt(fd,offset,page,PS_GAME_PAGE)) break;
-                result->message=@"Archive data differs";
-                if (!PSGameSample(index,page,PS_GAME_PAGE)) break;
-                ++result->pages;
-            }
-            if (result->pages==3) result->passed=1;
-        }
+        opened=1;
+        body(fd,lseek(fd,0,SEEK_END));
         close(fd);
     }];
+    return opened;
+}
+
+static void inspectFile(PSGameFolder *result, NSURL *root, BOOL archive, NSObject *target) {
+    result->message=archive ? @"Archive unavailable" : @"EXE unavailable";
+    withCoordinatedFile(root, archive ? @"GameDataEbl.bdt" : @"DarkSoulsII.exe", ^(int fd, long long size){
+        if (!archive) {
+            @autoreleasepool { loadImage(result,target,fd,size); }
+            return;
+        }
+        uint8_t pages[3*PS_GAME_PAGE];
+        result->message=@"Archive size differs";
+        for (unsigned index=0;index<3;++index) {
+            uint64_t offset=PSGameOffset(index,size);
+            if (!offset) break;
+            result->message=@"Archive read failed";
+            uint8_t *page=pages+index*PS_GAME_PAGE;
+            if (!readAt(fd,offset,page,PS_GAME_PAGE)) break;
+            result->message=@"Archive data differs";
+            if (!PSGameSample(index,page,PS_GAME_PAGE)) break;
+            ++result->pages;
+        }
+        if (result->pages==3) result->passed=1;
+    });
 }
 
 static BOOL runWithSteamClient(NSURL *root, PSLaunchImage *game, BOOL (^body)(void)) {
-    NSURL *file=[root URLByAppendingPathComponent:@"steamclient64.dll" isDirectory:0];
-    if (!file) return 0;
-    __block BOOL opened=0;
-    NSFileCoordinator *coordinator=[NSFileCoordinator new];
-    [coordinator coordinateReadingItemAtURL:file options:0 error:0 byAccessor:^(NSURL *url){
-        if (!url.isFileURL || !url.fileSystemRepresentation) return;
-        int fd=open(url.fileSystemRepresentation,O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
-        if (fd<0) return;
-        long long size=lseek(fd,0,SEEK_END);
+    __block BOOL ok=0;
+    withCoordinatedFile(root, @"steamclient64.dll", ^(int fd, long long size){
         if (size>4096 && (uint64_t)size<=PS_CLIENT_MAX_BYTES &&
             readAt(fd,0,game->clientHeader,sizeof game->clientHeader)) {
             game->clientLength=(unsigned)size;
             game->clientFd=fd;
             game->readClient=readAt;
-            opened=1;
+            ok=1;
             body();
             game->clientFd=-1;
             game->readClient=0;
         }
-        close(fd);
-    }];
-    return opened;
+    });
+    return ok;
 }
 
 // Called roughly 500 times per launch. Cancellation stays responsive here,
@@ -131,18 +131,10 @@ static int gameProgress(void *opaque,uint64_t steps) {
 
 @implementation PSGameFolder
 + (NSURL *)saveFolder {
-    NSFileManager *manager=[NSFileManager defaultManager];
-    NSURL *documents=[manager URLForDirectory:NSDocumentDirectory
-        inDomain:NSUserDomainMask appropriateForURL:nil create:1 error:0];
-    NSURL *saves=[documents URLByAppendingPathComponent:@"Saves" isDirectory:1];
-    if (!saves || ![manager createDirectoryAtURL:saves withIntermediateDirectories:1
-                                     attributes:nil error:0]) return nil;
-    return saves;
+    return PSDocumentsDir(@"Saves", 1);
 }
 + (NSURL *)installedFolder:(BOOL)client {
-    NSURL *documents=[[NSFileManager defaultManager] URLForDirectory:NSDocumentDirectory
-        inDomain:NSUserDomainMask appropriateForURL:nil create:1 error:0];
-    return [documents URLByAppendingPathComponent:client ? @"Steam" : @"Game" isDirectory:1];
+    return [PSDocumentsDir(nil, 1) URLByAppendingPathComponent:client ? @"Steam" : @"Game" isDirectory:1];
 }
 + (void)useInstalledFolder:(BOOL)client {
     // Rebuild local URLs on each launch. iOS can relocate the app container.
@@ -309,18 +301,14 @@ static int gameProgress(void *opaque,uint64_t steps) {
         [NSURL URLByResolvingBookmarkData:archiveBookmark options:NSURLBookmarkResolutionWithoutUI
                     relativeToURL:nil bookmarkDataIsStale:&stale error:0];
     if (stale || !game.isFileURL || (!installedGame && ![game startAccessingSecurityScopedResource])) return;
-    NSURL *support=[[NSFileManager defaultManager] URLForDirectory:NSApplicationSupportDirectory
-        inDomain:NSUserDomainMask appropriateForURL:nil create:1 error:0];
-    NSURL *work=[support URLByAppendingPathComponent:@"PeakSouls" isDirectory:1];
+    NSURL *work=PSAppSupportDir(@"PeakSouls", 1);
     NSURL *saves=[PSGameFolder saveFolder];
-    if (!saves || !work || ![[NSFileManager defaultManager] createDirectoryAtURL:work
-            withIntermediateDirectories:1 attributes:nil error:0]) {
+    if (!saves || !work) {
         message=@"Couldn’t open PeakSouls/Saves or private app storage. Check Files and free space.";
         if (!installedGame) [game stopAccessingSecurityScopedResource];
         return;
     }
-    NSURL *logURL=[work URLByAppendingPathComponent:@"last_session.log" isDirectory:0];
-    PSAOTLogBegin(logURL.fileSystemRepresentation);
+    PSAOTLogBegin(PSSessionLogURL(0).fileSystemRepresentation);
     PSAOTLogLine("boot", "prepareGameDisplay");
     [observer performSelectorOnMainThread:@selector(prepareGameDisplay:) withObject:self waitUntilDone:1];
     if (!renderer || renderer.failure) {
@@ -396,8 +384,8 @@ static int gameProgress(void *opaque,uint64_t steps) {
     PSEntryReport *e=&launch.entry;
     NSString *appID=launch.appQueries ? [NSString stringWithFormat:@"%u",launch.appID] : @"not queried";
     NSMutableString *text=[NSMutableString stringWithCapacity:1024];
-    [text appendFormat:@"PeakSouls " PS_DEVICE_TEST " · %@ | Scholar startup · iOS %@\n%@\n",
-        revision,[UIDevice currentDevice].systemVersion,[self launchNote]];
+    [text appendFormat:@"%@\n%@\n",
+        PSReportHeader(revision, @"Scholar startup"),[self launchNote]];
 #ifdef PS_AOT
     if (reachedAOT && renderer) {
         PSD3D11Stats stats=renderer.runtime->stats;
@@ -440,14 +428,8 @@ static int gameProgress(void *opaque,uint64_t steps) {
         e->relaunchStep,e->stop==PS_ENTRY_TERMINATE,e->exitCode];
 #ifdef PS_AOT
     if (reachedAOT) {
-        char logBuf[4096];
-        if (PSAOTLogRead(logBuf,sizeof logBuf)) {
-            const char *start = logBuf;
-            // The ring can wrap in the middle of a UTF-8 character.
-            while (((unsigned char)*start & 0xC0) == 0x80) ++start;
-            [text appendFormat:@"\n\nSession log:\n%@",
-                [NSString stringWithUTF8String:start] ?: [NSString stringWithFormat:@"%s",start]];
-        }
+        NSString *logText = PSReadLiveSessionLog();
+        if (logText.length) [text appendFormat:@"\n\nSession log:\n%@", logText];
     }
 #endif
     return [NSString stringWithString:text];

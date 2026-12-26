@@ -1,8 +1,161 @@
 #import "StartupReport.h"
 #import "UITheme.h"
 #import "DS2UI.h"
+#ifdef PS_AOT
+#include "recomp_ios.h"
+#if __has_include(<mach/mach.h>)
+#include <mach/mach.h>
+_Static_assert(TASK_VM_INFO==22 && TASK_VM_INFO_REV1_COUNT==38 &&
+               offsetof(task_vm_info_data_t,phys_footprint)==144,"Unexpected TASK_VM_INFO layout");
+#else
+extern unsigned mach_task_self_;
+extern int task_info(unsigned task, unsigned flavor, int *out, unsigned *count);
+#endif
+#endif
 
 NSString *const PSStartupReportKey = @"PSLastScholarStartup";
+
+@implementation UIViewController (PSPresentation)
+- (void)ps_runWhenReady:(void (^)(void))block {
+    if (!block) return;
+    if (self.presentedViewController) {
+        [self performSelector:@selector(ps_runWhenReady:) withObject:[block copy] afterDelay:0.25];
+        return;
+    }
+    block();
+}
+@end
+
+void PSSaveStartupReport(NSString *report) {
+    if (report.length)
+        [[NSUserDefaults standardUserDefaults] setObject:report forKey:PSStartupReportKey];
+}
+
+NSString *PSLoadStartupReport(void) {
+    return [[NSUserDefaults standardUserDefaults] stringForKey:PSStartupReportKey];
+}
+
+#ifdef PS_AOT
+void PSSampleFootprint(PSMemorySample *m) {
+    int words[38] = {0};
+    unsigned count = 38;
+    if (task_info(mach_task_self_, 22, words, &count) == 0 && count >= 38) {
+        unsigned long long bytes = (unsigned long long)(unsigned)words[36] |
+                                   ((unsigned long long)(unsigned)words[37] << 32);
+        m->current = bytes;
+        if (bytes > m->peak) m->peak = bytes;
+        m->valid = 1;
+    }
+}
+
+NSString *PSFormatMiB(unsigned long long bytes) {
+    return bytes ? [NSString stringWithFormat:@"%.1f MiB", bytes / 1048576.0] : @"N/A";
+}
+
+NSString *PSReadLiveSessionLog(void) {
+    char logBuf[4096];
+    return PSAOTLogRead(logBuf, sizeof logBuf) ? PSSafeUTF8String(logBuf) : nil;
+}
+
+static NSString *psLogField(char *buf, const char *tag) {
+    char *start = strstr(buf, tag);
+    if (!start) return nil;
+    start += __builtin_strlen(tag);
+    char *end = strstr(start, "\n");
+    if (!end || end == start) return nil;
+    *end = 0;
+    NSString *value = [NSString stringWithUTF8String:start];
+    *end = '\n';
+    return value;
+}
+
+NSString *PSRecoverUnfinishedSessionLog(NSString *revision) {
+    const char *path = PSSessionLogURL(0).fileSystemRepresentation;
+    if (!path) return nil;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return nil;
+    // Keep the original build and session identity, even after an IPA update.
+    // The shutdown/crash marker is at the END even for a long play session.
+    char head[768], buf[4096];
+    long nHead = read(fd, head, sizeof head - 1);
+    head[nHead > 0 ? nHead : 0] = 0;
+    NSString *header = psLogField(head, "[report] ");
+    if (header.length)
+        header = [header stringByReplacingOccurrencesOfString:@" | iOS "
+                                                   withString:@" | Recovered crash log · iOS "];
+    NSString *tag = psLogField(head, "[run] ");
+    long long length = lseek(fd, 0, SEEK_END);
+    BOOL clipped = length >= (long long)sizeof buf;
+    if (lseek(fd, clipped ? length - (long long)sizeof buf + 1 : 0, SEEK_SET) < 0) {
+        close(fd);
+        return nil;
+    }
+    long total = 0;
+    while (total < (long)(sizeof buf - 1)) {
+        long n = read(fd, buf + total, (unsigned long)(sizeof buf - 1 - (unsigned long)total));
+        if (n <= 0) break;
+        total += n;
+    }
+    close(fd);
+    if (total <= 0) return nil;
+    buf[total] = '\0';
+    // Clean sessions always finish with "[ui] folderReady done".
+    if (strstr(buf, "[ui] folderReady done")) return nil;
+    // Mark recovered so subsequent normal launches don't re-pop the same report.
+    int wfd = open(path, O_WRONLY | O_APPEND);
+    if (wfd >= 0) {
+        const char marker[] = "[ui] folderReady done (recovered)\n";
+        (void)write(wfd, marker, sizeof marker - 1);
+        close(wfd);
+    }
+    char *tail = buf;
+    if (clipped) {
+        char *line = strstr(buf, "\n");
+        if (line) tail = line + 1;
+    }
+    if (!header.length) header = PSReportHeader(revision, @"Recovered crash log");
+    NSString *saved = PSLoadStartupReport();
+    // A previous launch's report can outlive a crash during initial setup.
+    BOOL matches = tag.length && saved.length && strstr(saved.UTF8String, tag.UTF8String);
+    NSString *snapshot = matches ? [NSString stringWithFormat:@"\nLast checkpoint\n%@", saved] : @"";
+    NSString *reason = strstr(tail, "[fault]") ? @"Native fault recorded." :
+        strstr(tail, "[objc-exc]") ? @"Objective-C exception recorded." :
+        strstr(tail, "[aot-fatal]") ? @"Compiled game error recorded." :
+        @"No fault was recorded. The last event alone does not identify the cause.";
+    return [NSString stringWithFormat:
+        @"%@\nPrevious session ended before returning to the launcher. %@\n\nSession log:\n%@%@",
+        header, reason, PSSafeUTF8String(tail), snapshot];
+}
+
+NSString *PSFormatLiveReport(NSString *revision, NSString *status, unsigned elapsedSec,
+                             unsigned displayedFrames, PSMemorySample mem,
+                             NSString *sessionTag, NSString *timingReport) {
+    char perf[1024] = {0};
+    PSAOTPerfReport(perf, sizeof perf);
+    return [NSString stringWithFormat:
+        @"%@\n%@ at %u s.\nDisplayed %u frames, footprint %@, sampled peak %@.\n%@\n%@\n%s",
+        PSReportHeader(revision, @"Scholar startup"), status, elapsedSec,
+        displayedFrames, PSFormatMiB(mem.current), PSFormatMiB(mem.peak),
+        sessionTag, timingReport, perf];
+}
+#endif
+
+void PSHandleUncaughtException(NSException *exc, NSString *revision) {
+    NSString *stack = [exc.callStackSymbols componentsJoinedByString:@"\n"];
+    NSString *report = [NSString stringWithFormat:
+        @"%@\nName: %@\nReason: %@\n\nStack:\n%@",
+        PSReportHeader(revision, @"Uncaught Objective-C Exception"),
+        exc.name ?: @"(unknown)", exc.reason ?: @"(none)", stack ?: @"(unavailable)"];
+#ifdef PS_AOT
+    const char *utf8 = report.UTF8String;
+    if (utf8) PSAOTLogLine("objc-exc", utf8);
+    PSAOTLogFlush();
+    NSString *logText = PSReadLiveSessionLog();
+    if (logText.length)
+        report = [NSString stringWithFormat:@"%@\n\nSession log:\n%@", report, logText];
+#endif
+    PSSaveStartupReport(report);
+}
 
 BOOL PSWriteReportToPasteboard(NSString *text) {
     if (!text.length) return 0; // Assigning nil would empty the clipboard.
@@ -25,44 +178,24 @@ BOOL PSWriteReportToPasteboard(NSString *text) {
     UILabel *logHeader;
     PSDS2Button *dsCopy, *dsShare;
 }
-- (UILabel *)caption:(NSString *)text size:(double)size bold:(BOOL)bold color:(unsigned)color {
-    UILabel *label = [UILabel new];
-    label.text = text;
-    label.textColor = PSInk(color);
-    label.font = bold ? PSFontBodyBold(size) : PSFontBody(size);
-    label.adjustsFontSizeToFitWidth = 1;
-    label.minimumScaleFactor = 0.75;
-    PSApplyTextShadow(label, 0.85);
-    [self.view addSubview:label];
-    return label;
-}
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = PSInk(PS_COLOR_PAPER);
     self.navigationItem.title = @"SCHOLAR STARTUP";
-    self.navigationItem.leftBarButtonItem =
+    self.navigationItem.rightBarButtonItem =
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:0 target:self action:@selector(finishReport)];
-    self.navigationItem.leftBarButtonItem.tintColor = PSInk(PS_COLOR_GOLD);
+    self.navigationItem.rightBarButtonItem.tintColor = PSInk(PS_COLOR_GOLD);
 
-    UIBarButtonItem *shareItem = [[UIBarButtonItem alloc]
-        initWithImage:[UIImage systemImageNamed:@"square.and.arrow.up"] style:0 target:self action:@selector(shareReport)];
-    UIBarButtonItem *copyItem = [[UIBarButtonItem alloc]
-        initWithImage:[UIImage systemImageNamed:@"doc.on.doc"] style:0 target:self action:@selector(copyDetails)];
-    self.navigationItem.rightBarButtonItems = @[shareItem, copyItem];
-
-    outcome = [self caption:summary ?: @"Last completed startup report" size:16.5 bold:1 color:PS_COLOR_BRIGHT];
+    outcome = PSDS2MakeLabel(self.view, PSFontBodyBold(16.5), PS_COLOR_BRIGHT);
+    outcome.text = summary ?: @"Last completed startup report";
     outcome.numberOfLines = 3;
 
     logFrame = [PSDS2Panel panelWithFillAlpha:0.94 headerHeight:34.0];
     [self.view addSubview:logFrame];
     logIcon = [PSDS2GlyphView glyph:PSDS2IconScroll color:PS_COLOR_IRON_HI];
     [logFrame addSubview:logIcon];
-    logHeader = [UILabel new];
+    logHeader = PSDS2MakeLabel(logFrame, PSFontBodyBold(15.0), PS_COLOR_BRIGHT);
     logHeader.text = @"Startup Log";
-    logHeader.font = PSFontBodyBold(15.0);
-    logHeader.textColor = PSInk(PS_COLOR_BRIGHT);
-    PSApplyTextShadow(logHeader, 0.85);
-    [logFrame addSubview:logHeader];
 
     body = [UITextView new];
     body.backgroundColor = [UIColor clearColor];
@@ -73,21 +206,16 @@ BOOL PSWriteReportToPasteboard(NSString *text) {
     body.text = details;
     [logFrame addSubview:body];
 
-    feedback = [self caption:@"Reopen from Options → Last Startup Report." size:14.0 bold:0 color:PS_COLOR_QUIET];
+    feedback = PSDS2MakeLabel(self.view, PSFontBody(14.0), PS_COLOR_QUIET);
+    feedback.text = @"Reopen from Options → Last Startup Report.";
     feedback.numberOfLines = 2;
 
     dsCopy = [PSDS2Button buttonWithStyle:PSDS2ButtonPrimary title:@"COPY DETAILS" icon:PSDS2IconCopy
+                                accentRGB:PS_COLOR_CRIMSON titleRGB:0xf6f0e2 titleSize:14.0
                                    target:self action:@selector(copyDetails)];
-    dsCopy.titleSize = 14.0;
-    [dsCopy setTitle:@"COPY DETAILS" icon:PSDS2IconCopy style:PSDS2ButtonPrimary
-           accentRGB:PS_COLOR_CRIMSON titleRGB:0xf6f0e2];
-
     dsShare = [PSDS2Button buttonWithStyle:PSDS2ButtonSecondary title:@"Share" icon:PSDS2IconShare
+                                 accentRGB:PS_COLOR_IRON titleRGB:PS_COLOR_BRIGHT titleSize:15.0
                                     target:self action:@selector(shareReport)];
-    dsShare.titleSize = 15.0;
-    [dsShare setTitle:@"Share" icon:PSDS2IconShare style:PSDS2ButtonSecondary
-            accentRGB:PS_COLOR_IRON titleRGB:PS_COLOR_BRIGHT];
-
     [self.view addSubview:dsCopy];
     [self.view addSubview:dsShare];
 }

@@ -77,17 +77,6 @@ static inline void PSMetalJitterClipOffset(float jx, float jy,
     if (clipYOut) *clipYOut = cy;
 }
 
-// Current-to-previous motion in input pixels (positive right & down) with
-// camera jitter removed once: prevPx - currPx + jCurr - jPrev.
-static inline void PSMetalUnjitterMotion(float prevPxX, float prevPxY,
-                                         float currPxX, float currPxY,
-                                         float jCurrX, float jCurrY,
-                                         float jPrevX, float jPrevY,
-                                         float *mvXOut, float *mvYOut) {
-    if (mvXOut) *mvXOut = (prevPxX - currPxX) + (jCurrX - jPrevX);
-    if (mvYOut) *mvYOut = (prevPxY - currPxY) + (jCurrY - jPrevY);
-}
-
 // Compile these scalar functions as both C and Metal. The object's NDC delta
 // already includes camera motion. Replace the camera vector, never add to it.
 // The signed half-pixel footprint includes rounding error from RGBA16Float.
@@ -126,15 +115,9 @@ static inline int PSMetalVelocityTarget(const PSD3D11Tex2DDesc *desc,
 }
 
 // Apple WWDC22 temporal mip bias: log2(renderW / outputW) - 1.0f (e.g. -2.0 at 2x).
-// Spatial mip bias is log2(renderW / outputW) (-1.0 at 2x).
 static inline float PSMetalTemporalMipBias(uint32_t renderW, uint32_t outputW) {
     if (!renderW || !outputW || renderW >= outputW) return 0.0f;
     return PSMetalLog2f((float)renderW / (float)outputW) - 1.0f;
-}
-
-static inline float PSMetalSpatialMipBias(uint32_t renderW, uint32_t outputW) {
-    if (!renderW || !outputW || renderW >= outputW) return 0.0f;
-    return PSMetalLog2f((float)renderW / (float)outputW);
 }
 
 // Validate descriptor & content dimensions against MetalFX device scale limits
@@ -194,19 +177,6 @@ static inline int PSMetalGammaDraw(const PSDxbcShaderInfo *ps) {
     return ps && ps->srv_mask == 3u && ps->ld_srv_mask == 1u &&
            ps->srv_dim[0] == PS_DXBC_DIM_TEXTURE2D &&
            ps->srv_dim[1] == PS_DXBC_DIM_TEXTURE1DARRAY;
-}
-
-// A scene can reach the swapchain through different post-processing passes.
-// The resolve owns the current motion textures regardless of the color path.
-typedef enum {
-    PSMetalPresentColor, PSMetalPresentGamma, PSMetalPresentMotion, PSMetalPresentMovie
-} PSMetalPresentPass;
-
-static inline PSMetalPresentPass PSMetalChoosePresentPass(int movie, int motionRequested,
-                                                          int resolvedThisFrame, int gammaReady) {
-    if (movie) return PSMetalPresentMovie;
-    if (motionRequested && resolvedThisFrame) return PSMetalPresentMotion;
-    return gammaReady ? PSMetalPresentGamma : PSMetalPresentColor;
 }
 
 // Scale a guest viewport (in active render pixels) into native output pixels.
@@ -284,7 +254,7 @@ typedef struct PSMetalCameraReproj {
     float activeH;
     float prevJitterX, prevJitterY;
     uint32_t useObjects;
-    uint32_t debugView;
+    uint32_t pad;
 } PSMetalCameraReproj;
 
 static inline int PSMetalBuildCameraReproj(const PSMetalCameraPose *curr,
@@ -350,7 +320,7 @@ static inline int PSMetalBuildCameraReproj(const PSMetalCameraPose *curr,
     out->activeW = (float)activeW;
     out->activeH = (float)activeH;
     out->prevJitterX = out->prevJitterY = 0.0f;
-    out->useObjects = out->debugView = 0;
+    out->useObjects = out->pad = 0;
     return 1;
 }
 
@@ -395,20 +365,12 @@ typedef struct PSMetalTemporalStats {
     uint32_t worldFrames;
     uint32_t temporalResolves;
     uint32_t worldComposites;
-    uint32_t motionViews, motionViewsOutsideGamma;
     uint32_t historyResets;
     uint32_t cameraCuts;
-    uint32_t velomapDraws;
-    uint32_t velomapFrames;
     uint32_t rigidDraws, skinnedDraws, objectFrames;
-    uint32_t cmbDraws;
     uint32_t fxaaSkipped;
     uint32_t nativeUIDraws;
     uint32_t gammaFolded;
-    uint32_t gateOuterOpen;
-    uint32_t gateOuterClosed;
-    uint32_t gateInnerOpen;
-    uint32_t gateInnerClosed;
 } PSMetalTemporalStats;
 
 typedef struct PSMetalTemporalState {
@@ -424,7 +386,6 @@ typedef struct PSMetalTemporalState {
     uint8_t prevHadWorld;
     uint8_t currHasWorld;
     uint8_t resolvedThisFrame;
-    uint32_t frameVelomapDraws;
     PSMetalCameraPose currCam;
     PSMetalCameraPose prevCam;
     PSMetalTemporalStats stats;
@@ -482,7 +443,6 @@ static inline void PSMetalTemporalBeginWorldFrame(PSMetalTemporalState *st,
 
 static inline void PSMetalTemporalEndFrame(PSMetalTemporalState *st) {
     if (!st) return;
-    if (st->frameVelomapDraws) st->stats.velomapFrames++;
     if (st->currHasWorld && (!st->enabled || st->resolvedThisFrame)) {
         st->prevCam = st->currCam;
         st->prevHadWorld = 1u;
@@ -491,7 +451,6 @@ static inline void PSMetalTemporalEndFrame(PSMetalTemporalState *st) {
         st->resetPending = 1u;
     }
     st->currHasWorld = 0u;
-    st->frameVelomapDraws = 0u;
     st->resolvedThisFrame = 0u;
 }
 

@@ -76,19 +76,17 @@ unsigned PSGuardPoll(PSGuard *g,uint64_t now,uint8_t *out,unsigned capacity) {
         return 0;
     }
     if (g->pending || now<g->next || !out) return 0;
-    unsigned n=4+g->count;
-    for (uint64_t k=g->client;k>=128;k>>=7) ++n;
-    if (capacity<n) return 0;
-    uint64_t id=g->client;
-    *out++=8;
-    while (id>=128) { *out++=(uint8_t)(128|(id&127)); id>>=7; }
-    *out++=(uint8_t)id;
-    *out++=18;
-    *out++=(uint8_t)g->count;
-    __builtin_memcpy(out,g->request,g->count);
+    uint8_t tmp[80];
+    WireOut w={tmp,0,sizeof tmp};
+    if (!wire_u64(&w,1,g->client) || !wire_bytes(&w,2,g->request,g->count) || capacity<w.n) {
+        PSClearPrivate(tmp,sizeof tmp);
+        return 0;
+    }
+    __builtin_memcpy(out,tmp,w.n);
+    PSClearPrivate(tmp,sizeof tmp);
     g->pending=1;
     g->next=now; // Remember the actual send time, even after a long app switch.
-    return n;
+    return w.n;
 }
 
 // Only an interrupted status poll can be replaced. Keep the original

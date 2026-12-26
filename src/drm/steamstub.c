@@ -6,6 +6,84 @@ static int gameFactory(Machine *, U64 *);
 static int gamePipe(Machine *, U64 *);
 static int gameClientMethod(Machine *, U64, U64, U64 *);
 
+#define EXPORT_LIST(X) \
+    X(PS_K32, GetModuleHandleW) X(PS_K32, GetModuleHandleA) X(PS_K32, GetProcAddress) \
+    X(PS_K32, LoadLibraryA) X(PS_K32, VirtualAlloc) X(PS_K32, IsBadReadPtr) X(PS_K32, VirtualProtect) \
+    X(PS_K32, FreeLibrary) X(PS_K32, DeleteCriticalSection) X(PS_K32, InterlockedFlushSList) \
+    X(PS_K32, InitializeCriticalSectionAndSpinCount) X(PS_K32, SetUnhandledExceptionFilter) \
+    X(PS_K32, EncodePointer) X(PS_K32, GetSystemInfo) X(PS_K32, VirtualQuery) \
+    X(PS_K32, GetOEMCP) X(PS_K32, GetConsoleCP) X(PS_K32, GetFileType) X(PS_K32, GetConsoleMode) \
+    X(PS_K32, HeapSize) X(PS_K32, TlsAlloc) X(PS_K32, TlsGetValue) X(PS_K32, TlsSetValue) \
+    X(PS_K32, TlsFree) X(PS_K32, VirtualFree) X(PS_K32, LoadLibraryExW) \
+    X(PS_K32, GetCurrentThreadId) X(PS_K32, GetCurrentProcessId) X(PS_K32, GetTickCount) \
+    X(PS_K32, GetSystemTimeAsFileTime) X(PS_K32, QueryPerformanceCounter) \
+    X(PS_K32, GetLastError) X(PS_K32, SetLastError) X(PS_K32, GetProcessHeap) X(PS_K32, HeapAlloc) \
+    X(PS_K32, EnterCriticalSection) X(PS_K32, LeaveCriticalSection) X(PS_K32, GetStartupInfoW) \
+    X(PS_K32, GetStdHandle) X(PS_K32, GetCommandLineA) X(PS_K32, GetCommandLineW) \
+    X(PS_K32, GetModuleFileNameW) X(PS_K32, GetACP) X(PS_K32, AreFileApisANSI) \
+    X(PS_K32, IsValidCodePage) X(PS_K32, GetCPInfo) X(PS_K32, GetStringTypeW) \
+    X(PS_K32, MultiByteToWideChar) X(PS_K32, WideCharToMultiByte) X(PS_K32, InitializeSListHead) \
+    X(PS_K32, GetEnvironmentStringsW) X(PS_K32, FreeEnvironmentStringsW) X(PS_K32, HeapFree) \
+    X(PS_K32, InitializeCriticalSection) X(PS_K32, IsDebuggerPresent) X(PS_K32, OpenProcess) \
+    X(PS_K32, GetExitCodeProcess) X(PS_K32, CloseHandle) X(PS_K32, CreateFileW) \
+    X(PS_K32, GetFileSize) X(PS_K32, ReadFile) X(PS_K32, GetModuleHandleExA) \
+    X(PS_K32, OutputDebugStringA) X(PS_K32, GetCurrentDirectoryW) X(PS_K32, GetFileAttributesExW) \
+    X(PS_K32, TerminateProcess) X(PS_K32, GetCurrentThread) \
+    X(PS_KERNELBASE, LCMapStringEx) X(PS_KERNELBASE, InitializeCriticalSectionEx) \
+    X(PS_KERNELBASE, FlsAlloc) X(PS_KERNELBASE, FlsSetValue) X(PS_KERNELBASE, FlsGetValue) \
+    X(PS_NTDLL, NtSetInformationThread) \
+    X(PS_ADVAPI, RegQueryValueExW) X(PS_ADVAPI, RegCloseKey) \
+    X(PS_ADVAPI, RegOpenKeyExW) X(PS_ADVAPI, RegOpenKeyExA) \
+    X(PS_SHELL, ShellExecuteA) \
+    X(PS_CRT, calloc) X(PS_CRT, free) \
+    X(PS_USER32, MessageBoxA) X(PS_USER32, GetForegroundWindow) \
+    X(PS_USER32, GetActiveWindow) X(PS_USER32, GetShellWindow)
+
+enum ExportId {
+#define EXP_ENUM(mod, name) EXP_##name,
+    EXPORT_LIST(EXP_ENUM)
+#undef EXP_ENUM
+    EXP_COUNT
+};
+
+static const struct { uint8_t mod; const char *name; } exportSpecs[EXP_COUNT] = {
+#define EXP_SPEC(mod, name) { (uint8_t)(mod), #name },
+    EXPORT_LIST(EXP_SPEC)
+#undef EXP_SPEC
+};
+
+static U64 exportAddrs[EXP_COUNT];
+static int exportsReady;
+
+static void ensureExports(void) {
+    if (__atomic_load_n(&exportsReady, __ATOMIC_ACQUIRE)) return;
+    for (unsigned i = 0; i < EXP_COUNT; i++)
+        exportAddrs[i] = PSModuleExport(exportSpecs[i].mod, exportSpecs[i].name);
+    __atomic_store_n(&exportsReady, 1, __ATOMIC_RELEASE);
+}
+
+static int findExport(U64 target) {
+    if (!target) return -1;
+    for (unsigned i = 0; i < EXP_COUNT; i++)
+        if (exportAddrs[i] == target) return (int)i;
+    return -1;
+}
+
+static void widenAscii(uint8_t *dst, const void *src, unsigned n) {
+    const uint8_t *s = src;
+    for (unsigned i = 0; i < n; i++) {
+        dst[2*i] = s[i];
+        dst[2*i+1] = 0;
+    }
+}
+
+static void invalidateFastCache(Machine *m) {
+    if (++m->fastGen >= 16384) {
+        m->fastGen = 1;
+        __builtin_memset(m->game->fastCache, 0, sizeof m->game->fastCache);
+    }
+}
+
 // Only accept bounded ASCII or its UTF-16 equivalent for module and export names.
 // Nothing read here escapes to a host loader or the device report.
 static int readName(Machine *m,U64 at,unsigned width,int fold,char *name) {
@@ -20,13 +98,6 @@ static int readName(Machine *m,U64 at,unsigned width,int fold,char *name) {
     return stop(m,PS_ENTRY_ARGUMENT);
 }
 
-static int same(const char *a,const char *b) {
-    while (*a && *a==*b) { a++; b++; }
-    return *a==*b;
-}
-
-// Test 73 exposes just three client DLLs. Both the IPC and HID threads
-// try the same four SDL3 lookups. A miss never searches the host.
 static int exactWide(Machine *m,U64 at,const char *expected) {
     for (unsigned i=0;;i++) {
         U64 ch;
@@ -38,24 +109,24 @@ static int exactWide(Machine *m,U64 at,const char *expected) {
 }
 
 unsigned ps_library_id(const char *name) {
-    if (same(name,"kernel32.dll") || same(name,"kernel32")) return PS_K32;
-    if (same(name,"ntdll.dll") || same(name,"ntdll")) return PS_NTDLL;
-    if (same(name,"msvcrt.dll") || same(name,"msvcrt")) return PS_CRT;
-    if (same(name,"advapi32.dll") || same(name,"advapi32")) return PS_ADVAPI;
-    if (same(name,"shell32.dll") || same(name,"shell32")) return PS_SHELL;
-    if (same(name,"user32.dll") || same(name,"user32")) return PS_USER32;
-    if (same(name,"api-ms-win-core-localization-l1-2-1") || same(name,"api-ms-win-core-localization-l1-2-1.dll") ||
-        same(name,"kernelbase.dll") || same(name,"kernelbase") ||
-        same(name,"api-ms-win-core-synch-l1-2-0") || same(name,"api-ms-win-core-synch-l1-2-0.dll") ||
-        same(name,"api-ms-win-core-fibers-l1-1-1") || same(name,"api-ms-win-core-fibers-l1-1-1.dll") ||
-        same(name,"api-ms-win-core-fibers-l1-1-2") || same(name,"api-ms-win-core-fibers-l1-1-2.dll"))
+    if (ps_streq(name,"kernel32.dll") || ps_streq(name,"kernel32")) return PS_K32;
+    if (ps_streq(name,"ntdll.dll") || ps_streq(name,"ntdll")) return PS_NTDLL;
+    if (ps_streq(name,"msvcrt.dll") || ps_streq(name,"msvcrt")) return PS_CRT;
+    if (ps_streq(name,"advapi32.dll") || ps_streq(name,"advapi32")) return PS_ADVAPI;
+    if (ps_streq(name,"shell32.dll") || ps_streq(name,"shell32")) return PS_SHELL;
+    if (ps_streq(name,"user32.dll") || ps_streq(name,"user32")) return PS_USER32;
+    if (ps_streq(name,"api-ms-win-core-localization-l1-2-1") || ps_streq(name,"api-ms-win-core-localization-l1-2-1.dll") ||
+        ps_streq(name,"kernelbase.dll") || ps_streq(name,"kernelbase") ||
+        ps_streq(name,"api-ms-win-core-synch-l1-2-0") || ps_streq(name,"api-ms-win-core-synch-l1-2-0.dll") ||
+        ps_streq(name,"api-ms-win-core-fibers-l1-1-1") || ps_streq(name,"api-ms-win-core-fibers-l1-1-1.dll") ||
+        ps_streq(name,"api-ms-win-core-fibers-l1-1-2") || ps_streq(name,"api-ms-win-core-fibers-l1-1-2.dll"))
         return PS_KERNELBASE;
     return PS_MODULE_COUNT;
 }
 
 // A single, bounded private reservation. Deliberately exclude every host
 // address and everything outside the guest's data allocation range. A
-// repeated commit preserves existing bytes and counts only new pages.
+// repeated commit preserves existing bytes.
 static int allocate(Machine *m,U64 *result) {
     U64 *regs=m->cpu->regs,at=regs[CX],n=regs[DX];
     unsigned kind=(unsigned)regs[8],flags=(unsigned)regs[9];
@@ -63,24 +134,20 @@ static int allocate(Machine *m,U64 *result) {
     if (kind==0x2000) {
         if (!at) at=0x74000000;
         U64 base=at&~65535ULL;
-        if (m->out->reserved || base<0x74000000 || at>=0x200000000ULL ||
+        if (m->reserved || base<0x74000000 || at>=0x200000000ULL ||
             at-base+n>PS_ENTRY_DATA) return stop(m,PS_ENTRY_ALLOC);
         m->area=base;
-        m->out->reserved=(unsigned)((at-base+n+4095)&~4095ULL);
+        m->reserved=(unsigned)((at-base+n+4095)&~4095ULL);
         *result=base;
         return 1;
     }
-    if (kind!=0x1000 || !range(at,m->area,m->out->reserved,(unsigned)n))
+    if (kind!=0x1000 || !range(at,m->area,m->reserved,(unsigned)n))
         return stop(m,PS_ENTRY_ALLOC);
     unsigned first=(unsigned)(at-m->area)/4096;
     unsigned last=(unsigned)(at-m->area+n-1)/4096;
     for (unsigned i=first;i<=last;i++) {
-        if (!m->cpu->permission[i]) {
-            m->out->committed+=4096;
-            m->cpu->permission[i]=READ_WRITE;
-        }
+        if (!m->cpu->permission[i]) m->cpu->permission[i]=READ_WRITE;
     }
-    m->out->commits++;
     *result=m->area+first*4096;
     return 1;
 }
@@ -103,11 +170,9 @@ static int protectPages(Machine *m) {
         unsigned last=(unsigned)(at-m->base+n-1)/4096;
         unsigned old=m->game->imgProt[first];
         for (unsigned pg=first;pg<=last;pg++) m->game->imgProt[pg]=(uint8_t)mode;
-        if (!ps_store(m,output,4,old)) return 0;
-        m->out->changes++;
-        return 1;
+        return ps_store(m,output,4,old);
     }
-    if (!n || n>PS_ENTRY_DATA || !range(at,m->area,m->out->reserved,(unsigned)n) ||
+    if (!n || n>PS_ENTRY_DATA || !range(at,m->area,m->reserved,(unsigned)n) ||
         !ps_writable(m,output,4)) return stop(m,PS_ENTRY_ARGUMENT);
     unsigned first=(unsigned)(at-m->area)/4096;
     unsigned last=(unsigned)(at-m->area+n-1)/4096;
@@ -115,53 +180,30 @@ static int protectPages(Machine *m) {
     if (mode!=READ_WRITE && output<m->area+4096*(last+1) && output+4>m->area+4096*first)
         return stop(m,PS_ENTRY_ARGUMENT);
     if (!guestProtect(m->cpu,first,last,mode)) return stop(m,PS_ENTRY_PROTECT);
-    if (++m->fastGen>=16384) {
-        m->fastGen=1;
-        __builtin_memset(m->game->fastCache,0,sizeof m->game->fastCache);
+    invalidateFastCache(m);
+    return ps_store(m,output,4,old);
+}
+
+static void zeroPages(Machine *m, unsigned first, unsigned last) {
+    for (unsigned i=first;i<=last;i++) {
+        if (!m->cpu->permission[i]) continue;
+        m->cpu->permission[i]=0;
+        __builtin_memset(m->cpu->pages+i*4096,0,4096);
     }
-    if (!ps_store(m,output,4,old)) return 0;
-    if (!m->out->changes) {
-        m->out->protectBytes=(unsigned)n;
-        m->out->protection=mode;
-    }
-    m->out->changes++;
-    return 1;
+    invalidateFastCache(m);
 }
 
 // A mapped DLL may narrow its own data permissions, then restore them.
 static int decommit(Machine *m) {
     U64 *r=m->cpu->regs,at=r[CX],n=r[DX];
-    if (m->game && (unsigned)r[8]==0x8000 && !n && at==m->area && m->out->reserved) {
-        unsigned pages=m->out->reserved/4096;
-        for (unsigned i=0;i<pages;i++) {
-            if (m->cpu->permission[i]) {
-                m->cpu->permission[i]=0;
-                m->out->committed-=4096;
-                for (unsigned j=0;j<4096;j++) m->cpu->pages[i*4096+j]=0;
-            }
-        }
-        m->out->reserved=0;
-        m->out->decommits++;
-        if (++m->fastGen>=16384) {
-            m->fastGen=1;
-            __builtin_memset(m->game->fastCache,0,sizeof m->game->fastCache);
-        }
+    if ((unsigned)r[8]==0x8000 && !n && at==m->area && m->reserved) {
+        zeroPages(m,0,m->reserved/4096-1);
+        m->reserved=0;
         return 1;
     }
     if ((unsigned)r[8]!=0x4000 || !n || n>PS_ENTRY_DATA ||
-        !range(at,m->area,m->out->reserved,(unsigned)n)) return stop(m,PS_ENTRY_ALLOC);
-    unsigned first=(unsigned)(at-m->area)/4096,last=(unsigned)(at-m->area+n-1)/4096;
-    for (unsigned i=first;i<=last;i++) {
-        if (!m->cpu->permission[i]) continue;
-        m->cpu->permission[i]=0;
-        m->out->committed-=4096;
-        for (unsigned j=0;j<4096;j++) m->cpu->pages[i*4096+j]=0;
-    }
-    if (m->game && ++m->fastGen>=16384) {
-        m->fastGen=1;
-        __builtin_memset(m->game->fastCache,0,sizeof m->game->fastCache);
-    }
-    m->out->decommits++;
+        !range(at,m->area,m->reserved,(unsigned)n)) return stop(m,PS_ENTRY_ALLOC);
+    zeroPages(m,(unsigned)(at-m->area)/4096,(unsigned)(at-m->area+n-1)/4096);
     return 1;
 }
 
@@ -170,26 +212,24 @@ static int critical(Machine *m,U64 at,unsigned operation) {
     if ((at&7) || !ps_writable(m,at,40)) return stop(m,PS_ENTRY_LOCK);
     unsigned i=0;
     U64 *locks=m->cpu->lockAddress;
-    while (i<m->out->locks && locks[i]!=at) i++;
+    while (i<m->locks && locks[i]!=at) i++;
     if (operation==INIT_LOCK || operation==INIT_DEFAULT || operation==INIT_SPIN) {
-        if (i!=m->out->locks || (operation==INIT_LOCK && (unsigned)m->cpu->regs[8]) || i>=128u)
+        if (i!=m->locks || (operation==INIT_LOCK && (unsigned)m->cpu->regs[8]) || i>=128u)
             return stop(m,PS_ENTRY_LOCK);
-        locks[m->out->locks++]=at;
+        locks[m->locks++]=at;
         return ps_store(m,at,8,UINT64_MAX) && ps_store(m,at+8,8,UINT32_MAX) &&
                ps_store(m,at+16,8,0) && ps_store(m,at+24,8,0) &&
                ps_store(m,at+32,8,operation==INIT_DEFAULT ? 0 : (unsigned)m->cpu->regs[DX]);
     }
     U64 depth,owner;
-    if (i==m->out->locks || !ps_load(m,at+12,4,&depth) || !ps_load(m,at+16,8,&owner) ||
+    if (i==m->locks || !ps_load(m,at+12,4,&depth) || !ps_load(m,at+16,8,&owner) ||
         owner!=(depth ? GUEST_TID : 0)) return stop(m,PS_ENTRY_LOCK);
     if (operation==ENTER_LOCK) {
         if (depth>=INT32_MAX) return stop(m,PS_ENTRY_LOCK);
         depth++;
-        m->out->enters++;
     } else {
         if (!depth) return stop(m,PS_ENTRY_LOCK);
         depth--;
-        m->out->leaves++;
     }
     return ps_store(m,at+8,4,depth ? UINT32_MAX-1 : UINT32_MAX) && ps_store(m,at+12,4,depth) &&
            ps_store(m,at+16,8,depth ? GUEST_TID : 0);
@@ -211,13 +251,10 @@ _Static_assert(sizeof program+2<=128,"guest command line capacity");
 
 static void quotedCommand(PSGuestState *cpu,const char *path,unsigned bytes) {
     cpu->command[0]='"';
-    for (unsigned i=0;i<bytes-1;i++) cpu->command[i+1]=(uint8_t)path[i];
+    __builtin_memcpy(cpu->command+1,path,bytes-1);
     cpu->command[bytes]='"';
     cpu->command[bytes+1]=0;
-    for (unsigned i=0;i<bytes+2;i++) {
-        cpu->wideCommand[2*i]=cpu->command[i];
-        cpu->wideCommand[2*i+1]=0;
-    }
+    widenAscii(cpu->wideCommand,cpu->command,bytes+2);
 }
 
 void ps_guest_command(PSGuestState *cpu) {
@@ -234,12 +271,7 @@ static int guestDirectory(Machine *m,unsigned capacity,U64 dest,U64 *result) {
     }
     uint8_t *path=ps_writable(m,dest,2*need);
     if (!path) return stop(m,PS_ENTRY_WRITE);
-    for (unsigned i=0;i<need;i++) {
-        path[i*2]=(uint8_t)GUEST_DIRECTORY[i];
-        path[i*2+1]=0;
-    }
-    m->out->directoryUnits=capacity;
-    m->out->directoryLength=need-1;
+    widenAscii(path,GUEST_DIRECTORY,need);
     *result=need-1;
     return 1;
 }
@@ -281,18 +313,12 @@ static int transform(Machine *m,unsigned operation,U64 src,unsigned count,U64 de
             output[i*to]=(uint8_t)converted[i];
             if (to==2) output[i*2+1]=(uint8_t)(converted[i]>>8);
         }
-        m->out->converted+=n;
     }
     *result=operation==CLASSIFY ? 1 : n;
-    if (operation==DECODE) m->out->decode++;
-    else if (operation==ENCODE) m->out->encode++;
-    else if (operation==CLASSIFY) m->out->types++;
-    else m->out->cases++;
     return 1;
 }
 
-// Support bounded, well-formed UTF-8 only. Leave malformed input and other
-// flag combinations to a later compatibility test. Stage all UTF-16 units
+// Support bounded, well-formed UTF-8 only. Stage all UTF-16 units
 // before validating the destination so failure cannot leave a partial string.
 static int utf8(Machine *m,U64 src,unsigned count,U64 dest,unsigned capacity,U64 *result) {
     if (!src || !count || (count>512 && count!=UINT32_MAX) || capacity>INT32_MAX ||
@@ -333,11 +359,7 @@ static int utf8(Machine *m,U64 src,unsigned count,U64 dest,unsigned capacity,U64
             output[2*i]=(uint8_t)text[i];
             output[2*i+1]=(uint8_t)(text[i]>>8);
         }
-        m->out->converted+=n;
     }
-    m->out->decode++;
-    m->out->utf8Calls++;
-    if (capacity) m->out->utf16Units+=n;
     *result=n;
     return 1;
 }
@@ -373,22 +395,19 @@ static int encodeUtf8(Machine *m,U64 src,unsigned count,U64 dest,unsigned capaci
         if (capacity<n) return stop(m,PS_ENTRY_LOCALE);
         uint8_t *output=ps_writable(m,dest,n);
         if (!output) return stop(m,PS_ENTRY_WRITE);
-        for (unsigned i=0;i<n;i++) output[i]=bytes[i];
-        m->out->converted+=n;
-        m->out->utf8Bytes+=n;
+        __builtin_memcpy(output,bytes,n);
     }
     *result=n;
-    m->out->encode++;
     return 1;
 }
 
 // Arguments 5..9 follow the 32-byte Windows x64 home area. A tail jump
 // retains its caller's return address, so moduleCall supplies the home base.
-static int convertCall(Machine *m,U64 target,U64 home,U64 *result) {
+static int convertCall(Machine *m,int eid,U64 home,U64 *result) {
     U64 *r=m->cpu->regs,src=r[8],args[5]={0};
     unsigned count=(unsigned)r[9],flags=(unsigned)r[DX];
-    int mapping=target==PSModuleExport(PS_KERNELBASE,"LCMapStringEx");
-    int encode=target==PSKernelExport("WideCharToMultiByte");
+    int mapping=eid==EXP_LCMapStringEx;
+    int encode=eid==EXP_WideCharToMultiByte;
     for (unsigned i=0;i<(mapping ? 5u : encode ? 4u : 2u);i++) {
         U64 at=home+32+8*i;
         if (!range(at,STACK_BASE,PS_ENTRY_STACK,8) || !ps_load(m,at,8,&args[i])) return stop(m,PS_ENTRY_ABI);
@@ -417,19 +436,11 @@ static const char gameEnvironment[]="SteamAppId=" PS_SCHOLAR_APP_TEXT "\0" PRIVA
 _Static_assert(sizeof gameEnvironment*2<=256,"guest environment slot capacity");
 
 static U64 guestEnvironment(Machine *m) {
-    unsigned i=m->out->envCopies;
+    unsigned i=m->envCopies;
     if (i>=4) return 0;
-    uint8_t *dest=m->cpu->environment[i];
-    const char *block=gameEnvironment;
-    unsigned bytes=sizeof gameEnvironment;
-    for (unsigned j=0;j<bytes;j++) {
-        dest[2*j]=(uint8_t)block[j];
-        dest[2*j+1]=0;
-        if (!block[j] && j) m->out->envEntries+=block[j-1]!=0;
-    }
-    m->cpu->envLength[i]=bytes*2;
-    m->out->envCopies++;
-    m->out->envBytes+=bytes*2;
+    widenAscii(m->cpu->environment[i],gameEnvironment,sizeof gameEnvironment);
+    m->cpu->envLength[i]=sizeof gameEnvironment*2;
+    m->envCopies++;
     return ENV_BASE+i*4096;
 }
 
@@ -438,38 +449,26 @@ static int freeEnvironment(Machine *m,U64 at) {
     unsigned i=(unsigned)(at-ENV_BASE)/4096;
     if (!m->cpu->envLength[i]) return stop(m,PS_ENTRY_ENV_BLOCK);
     m->cpu->envLength[i]=0;
-    m->out->envFrees++;
     return 1;
 }
 
 static PSHeapBlock *liveBlock(Machine *m,U64 at) {
     unsigned i=ps_block_index(m,at);
-    if (i>=m->out->blocks) return 0;
+    if (i>=m->blocks) return 0;
     PSHeapBlock *block=m->game->blocks+i;
     return block->size && at==PROCESS_DATA+block->offset ? block : 0;
 }
 
-static void retireBlock(Machine *m,PSHeapBlock *block) {
-    m->out->heapFreedBytes+=block->size;
-    block->size=0;
-    m->out->heapFrees++;
-}
-
 static int newBlock(Machine *m,U64 size,U64 *result) {
-    unsigned i=m->out->blocks,at=m->heapNext;
+    unsigned i=m->blocks,at=m->heapNext;
     unsigned limit=sizeof m->game->blocks/sizeof *m->game->blocks;
     if (i>=limit || !size || at>sizeof m->game->heap || size>sizeof m->game->heap-at)
         return stop(m,PS_ENTRY_HEAP);
     m->game->blocks[i]=(PSHeapBlock){at,(unsigned)size};
-    ++m->out->blocks;
+    ++m->blocks;
     m->heapNext=at+(((unsigned)size+15)&~15u);
-    m->out->processBytes+=(unsigned)size;
     *result=PROCESS_DATA+at;
     return 1;
-}
-
-static unsigned guestTick(U64 nanos) {
-    return (unsigned)(nanos/1000000ULL);
 }
 
 enum { CLOCK_COUNTER, CLOCK_WALL, CLOCK_TICK };
@@ -490,14 +489,14 @@ static int gameQuery(Machine *m,U64 home,U64 *result) {
     static const char *const keys[]={"steamclientdll","steamclientdll64","universe","pid","activeuser"};
     U64 *r=m->cpu->regs,at,size,capacity;
     char name[PS_MODULE_NAME];
-    if (!m->activeKey || !m->peer || r[CX]!=m->activeKey || r[8] ||
+    if (!m->activeKey || r[CX]!=m->activeKey || r[8] ||
         !range(home+32,STACK_BASE,PS_ENTRY_STACK,16) ||
         !ps_load(m,home+32,8,&at) || !ps_load(m,home+40,8,&size) ||
         !ps_writable(m,size,4) || !ps_load(m,size,4,&capacity) ||
         (r[9] && !ps_writable(m,r[9],4)) || !readName(m,r[DX],2,1,name))
         return stop(m,PS_ENTRY_REGISTRY);
     unsigned i=0;
-    while (i<5 && !same(name,keys[i])) ++i;
+    while (i<5 && !ps_streq(name,keys[i])) ++i;
     if (i==5) return stop(m,PS_ENTRY_REGISTRY);
     const uint8_t *src=m->peer->activeValues[i];
     unsigned n=4;
@@ -531,7 +530,7 @@ static int guestSteamKey(Machine *m,U64 home,int wide,U64 *result) {
     if (r[CX]!=root || (unsigned)r[8] || (unsigned)r[9]!=access ||
         !ps_writable(m,slot,8)) return stop(m,PS_ENTRY_REGISTRY);
     if (!readName(m,r[DX],wide ? 2 : 1,1,name)) return 0;
-    if (!same(name,wide ? "software\\valve\\steam\\activeprocess" : "software\\valve\\steam"))
+    if (!ps_streq(name,wide ? "software\\valve\\steam\\activeprocess" : "software\\valve\\steam"))
         return stop(m,PS_ENTRY_REGISTRY);
     if (wide) {
         if (m->activeKey) return stop(m,PS_ENTRY_REGISTRY);
@@ -542,7 +541,6 @@ static int guestSteamKey(Machine *m,U64 home,int wide,U64 *result) {
         return 1;
     }
     if (!ps_store(m,slot,8,0)) return 0;
-    m->out->installKeyMiss++;
     *result=2; // ERROR_FILE_NOT_FOUND
     return 1;
 }
@@ -555,34 +553,26 @@ static int guestRelaunch(Machine *m,U64 home,U64 *result) {
     if (r[CX] || r[9] || folder || (unsigned)show!=1 || m->out->relaunchStep)
         return stop(m,PS_ENTRY_RELAUNCH);
     if (!readName(m,r[DX],1,0,verb) || !readName(m,r[8],1,0,url)) return 0;
-    if (!same(verb,"open") || !same(url,"steam://run/" PS_SCHOLAR_APP_TEXT "//")) return stop(m,PS_ENTRY_RELAUNCH);
-    m->out->relaunchStep=m->out->steps;
+    if (!ps_streq(verb,"open") || !ps_streq(url,"steam://run/" PS_SCHOLAR_APP_TEXT "//")) return stop(m,PS_ENTRY_RELAUNCH);
+    m->out->relaunchStep=m->steps;
     m->lastError=1155; // ERROR_NO_ASSOCIATION
     *result=31; // SE_ERR_NOASSOC
     return 1;
 }
 
-// Recognize only the expected messages for each path. Never pass guest
-// text to the OS, logs or clipboard. A changed diagnostic is a new stop.
+// Recognize only the expected message. Never pass guest text to the OS,
+// logs or clipboard. A changed diagnostic is a new stop.
 static int steamDiagnostic(Machine *m,U64 at) {
-    static const char messages[][96]={
-        "[S_API] SteamAPI_Init(): SteamAPI_IsSteamRunning() did not locate a running instance of Steam.\n",
-        "[S_API] SteamAPI_Init(): Could not determine Steam client install directory.\n"
-    };
-    unsigned next=m->out->steamMessages;
-    if (next>=2) return stop(m,PS_ENTRY_DIAGNOSTIC);
-    const char *expected=messages[next];
-    if (m->peer) {
-        if (next || !m->launch->library) return stop(m,PS_ENTRY_DIAGNOSTIC);
-        expected="[S_API] SteamAPI_Init(): Loaded 'C:\\Program Files (x86)\\Steam\\steamclient64.dll' OK.\n";
-    }
+    static const char expected[]=
+        "[S_API] SteamAPI_Init(): Loaded 'C:\\Program Files (x86)\\Steam\\steamclient64.dll' OK.\n";
+    if (m->steamMessages || !m->launch->library) return stop(m,PS_ENTRY_DIAGNOSTIC);
     for (unsigned i=0;;i++) {
         U64 ch;
         if (!ps_load(m,at+i,1,&ch)) return 0;
         if (ch!=(unsigned char)expected[i]) return stop(m,PS_ENTRY_DIAGNOSTIC);
         if (!ch) break;
     }
-    m->out->steamMessages++;
+    m->steamMessages++;
     return 1;
 }
 
@@ -592,7 +582,7 @@ static int loadErrorDialog(Machine *m,U64 at) {
     static const char prefix[]="application load error ";
     char text[PS_MODULE_NAME];
     if (!readName(m,at,1,1,text)) return 0;
-    for (unsigned j=0;j<sizeof prefix-1;j++) if (text[j]!=prefix[j]) return 0;
+    if (__builtin_memcmp(text,prefix,sizeof prefix-1)) return 0;
     const char *tag=text+sizeof prefix-1;
     if (tag[0]<'a' || tag[0]>'z' || tag[1]!=':') return 0;
     U64 code=0;
@@ -605,115 +595,101 @@ static int loadErrorDialog(Machine *m,U64 at) {
     m->launch->loadCode=(unsigned)code;
     return 1;
 }
-// No guest windows exist prior to game window creation. Never forward a
-// guest request to the host window station or display guest dialog text.
-__attribute__((noinline)) static int guestWindowCall(Machine *m,U64 target,U64 *result) {
-    if (target==PSModuleExport(PS_USER32,"MessageBoxA")) {
-        if (!m->cpu->regs[CX] && (unsigned)m->cpu->regs[9]==0x10 && loadErrorDialog(m,m->cpu->regs[DX])) {
+
+static int runtimeCall(Machine *m,int id,U64 target,U64 home,U64 *result) {
+    U64 *r=m->cpu->regs,a=r[CX],b=r[DX],c=r[8];
+    *result=0;
+    int eid=findExport(target);
+    switch (eid) {
+    case EXP_MessageBoxA:
+        if (!a && (unsigned)r[9]==0x10 && loadErrorDialog(m,b)) {
             *result=1; // IDOK is the only button. Let the EXE report its actual exit.
             return 1;
         }
         return stop(m,PS_ENTRY_WINDOW);
-    }
-    if (target==PSModuleExport(PS_USER32,"GetForegroundWindow") ||
-        target==PSModuleExport(PS_USER32,"GetActiveWindow") ||
-        target==PSModuleExport(PS_USER32,"GetShellWindow")) {
-        *result=0;
+    case EXP_GetForegroundWindow: case EXP_GetActiveWindow: case EXP_GetShellWindow:
         return 1;
-    }
-    return stop(m,PS_ENTRY_WINDOW);
-}
-
-static int runtimeCall(Machine *m,int id,U64 target,U64 home,U64 *result) {
-    if (m->game && id==PS_USER32) return guestWindowCall(m,target,result);
-    U64 *r=m->cpu->regs,a=r[CX],b=r[DX],c=r[8];
-    *result=0;
-    if (id==PS_KERNELBASE) {
-        if (target==PSModuleExport(id,"LCMapStringEx")) return convertCall(m,target,home,result);
-        if (target==PSModuleExport(id,"InitializeCriticalSectionEx")) {
-            if (!critical(m,a,INIT_LOCK)) return 0;
-            *result=1;
-        } else if (target==PSModuleExport(id,"FlsAlloc")) {
-            if (m->out->slots>=15) return stop(m,PS_ENTRY_FIBER);
-            *result=++m->out->slots;
+    case EXP_LCMapStringEx: case EXP_MultiByteToWideChar: case EXP_WideCharToMultiByte:
+        return convertCall(m,eid,home,result);
+    case EXP_InitializeCriticalSectionEx:
+        if (!critical(m,a,INIT_LOCK)) return 0;
+        *result=1;
+        return 1;
+    case EXP_FlsAlloc: case EXP_TlsAlloc:
+        if (m->slots>=15) return stop(m,PS_ENTRY_FIBER);
+        *result=++m->slots;
+        return 1;
+    case EXP_FlsSetValue: case EXP_FlsGetValue: case EXP_TlsSetValue: case EXP_TlsGetValue: case EXP_TlsFree: {
+        unsigned index=(unsigned)a;
+        if (!index || index>m->slots) return stop(m,PS_ENTRY_FIBER);
+        if (eid==EXP_FlsGetValue || eid==EXP_TlsGetValue) {
+            *result=m->cpu->fls[index];
+            m->lastError=0;
         } else {
-            unsigned index=(unsigned)a;
-            if (!index || index>m->out->slots) return stop(m,PS_ENTRY_FIBER);
-            if (target==PSModuleExport(id,"FlsSetValue")) {
-                m->cpu->fls[index]=b;
-                m->out->sets++;
-                *result=1;
-            } else if (target==PSModuleExport(id,"FlsGetValue")) {
-                *result=m->cpu->fls[index];
-                m->out->gets++;
-                m->lastError=0;
-            } else return stop(m,PS_ENTRY_SERVICE);
+            m->cpu->fls[index]=eid==EXP_TlsFree ? 0 : b;
+            *result=1;
         }
         return 1;
     }
-    if (id==PS_NTDLL && target==PSModuleExport(id,"NtSetInformationThread")) {
+    case EXP_NtSetInformationThread:
         // This guest has no thread visibility control. Reject the observed
         // request explicitly. Leave debug state, last error and host untouched.
         if (a!=UINT64_MAX-1 || (unsigned)b!=17 || c || (unsigned)r[9])
             return stop(m,PS_ENTRY_THREAD_INFO);
-        m->out->threadUnsupported++;
         *result=0xc00000bbu; // STATUS_NOT_SUPPORTED
         return 1;
-    }
-    if (id==PS_ADVAPI) {
-        if (m->peer && target==PSModuleExport(id,"RegQueryValueExW")) return gameQuery(m,home,result);
-        if (m->peer && target==PSModuleExport(id,"RegCloseKey")) {
-            if (!m->activeKey || a!=m->activeKey) return stop(m,PS_ENTRY_REGISTRY);
-            m->activeKey=0;
-            ++m->launch->closed;
-            return 1;
-        }
-        if (target==PSModuleExport(id,"RegOpenKeyExW")) return guestSteamKey(m,home,1,result);
-        if (target==PSModuleExport(id,"RegOpenKeyExA")) return guestSteamKey(m,home,0,result);
-    }
-    if (id==PS_SHELL && target==PSModuleExport(id,"ShellExecuteA"))
-        return guestRelaunch(m,home,result);
-    if (id==PS_CRT && target==PSModuleExport(id,"free")) {
+    case EXP_RegQueryValueExW: return gameQuery(m,home,result);
+    case EXP_RegCloseKey:
+        if (!m->activeKey || a!=m->activeKey) return stop(m,PS_ENTRY_REGISTRY);
+        m->activeKey=0;
+        ++m->launch->closed;
+        return 1;
+    case EXP_RegOpenKeyExW: return guestSteamKey(m,home,1,result);
+    case EXP_RegOpenKeyExA: return guestSteamKey(m,home,0,result);
+    case EXP_ShellExecuteA: return guestRelaunch(m,home,result);
+    case EXP_free:
         if (!a) return 1;
         if (a!=HEAP_BASE || !m->heapSize) return stop(m,PS_ENTRY_HEAP);
         m->heapSize=0;
-        m->out->crtFrees++;
         return 1;
-    }
-    if (id!=PS_K32) return stop(m,PS_ENTRY_SERVICE);
-    if (m->game && target==PSKernelExport("FreeLibrary")) {
-        if (m->launch->library && a==DIRECT_CLIENT_BASE) {
-            *result=1;
-            return 1;
-        }
+    case EXP_FreeLibrary: {
+        if (m->launch->library && a==DIRECT_CLIENT_BASE) { *result=1; return 1; }
         int module=ps_module_range(m,a,1);
         if (module<0 || PSModuleBase(module)!=a || !m->refs[module])
             return stop(m,PS_ENTRY_LIBRARY);
         if ((module!=PS_K32 && module!=PS_NTDLL) || m->refs[module]>1) --m->refs[module];
         *result=1;
-    } else if (m->game && target==PSKernelExport("DeleteCriticalSection")) {
+        return 1;
+    }
+    case EXP_DeleteCriticalSection:
         if ((a&7) || !ps_writable(m,a,40)) return stop(m,PS_ENTRY_LOCK);
-        for (unsigned i=0;i<m->out->locks;i++) if (m->cpu->lockAddress[i]==a) {
+        for (unsigned i=0;i<m->locks;i++) if (m->cpu->lockAddress[i]==a) {
             m->cpu->lockAddress[i]=0;
             return 1;
         }
         return stop(m,PS_ENTRY_LOCK);
-    } else if (m->game && target==PSKernelExport("InterlockedFlushSList")) {
+    case EXP_InterlockedFlushSList: case EXP_InitializeSListHead:
         if ((a&15) || !ps_writable(m,a,16)) return stop(m,PS_ENTRY_ARGUMENT);
-        if (!ps_store(m,a,8,0) || !ps_store(m,a+8,8,0)) return 0;
-        *result=0;
-    } else if (m->game && target==PSKernelExport("InitializeCriticalSectionAndSpinCount")) {
+        return ps_store(m,a,8,0) && ps_store(m,a+8,8,0);
+    case EXP_InitializeCriticalSectionAndSpinCount:
         if (!critical(m,a,INIT_SPIN)) return 0;
         *result=1;
-    } else if (m->game && target==PSKernelExport("SetUnhandledExceptionFilter")) {
-        *result=0;
-    } else if (m->game && target==PSKernelExport("EncodePointer")) {
+        return 1;
+    case EXP_InitializeCriticalSection: return critical(m,a,INIT_DEFAULT);
+    case EXP_EnterCriticalSection: return critical(m,a,ENTER_LOCK);
+    case EXP_LeaveCriticalSection: return critical(m,a,LEAVE_LOCK);
+    case EXP_SetUnhandledExceptionFilter: case EXP_GetFileType: case EXP_GetConsoleMode: case EXP_IsDebuggerPresent:
+        return 1;
+    case EXP_EncodePointer:
         *result=a^0x5a5a5a5a5a5a5a5aULL;
-    } else if (m->game && target==PSKernelExport("GetSystemInfo")) {
+        return 1;
+    case EXP_GetSystemInfo: {
         static const U64 info[]={9ULL|(4096ULL<<32),65536,0x7ffffffeffffULL,1,1,65536ULL|(6ULL<<32)};
         if (!ps_writable(m,a,sizeof info)) return stop(m,PS_ENTRY_WRITE);
         for (unsigned i=0;i<6;i++) if (!ps_store(m,a+8*i,8,info[i])) return 0;
-    } else if (m->game && target==PSKernelExport("VirtualQuery")) {
+        return 1;
+    }
+    case EXP_VirtualQuery: {
         if (c<48 || !ps_writable(m,b,48)) return stop(m,PS_ENTRY_ARGUMENT);
         U64 baseAddr=a&~4095ULL,allocBase=0,regSize=4096;
         unsigned allocProt=4,state=0x10000,prot=1,type=0; // MEM_FREE default
@@ -731,7 +707,7 @@ static int runtimeCall(Machine *m,int id,U64 target,U64 home,U64 *result) {
                     break;
                 }
             }
-            if (m->game && rva/4096<sizeof m->game->imgProt && m->game->imgProt[rva/4096])
+            if (rva/4096<sizeof m->game->imgProt && m->game->imgProt[rva/4096])
                 prot=m->game->imgProt[rva/4096];
         } else if (range(a,STACK_BASE,PS_ENTRY_STACK,1)) {
             allocBase=STACK_BASE; allocProt=4; state=0x1000; prot=4; type=0x20000;
@@ -739,157 +715,128 @@ static int runtimeCall(Machine *m,int id,U64 target,U64 home,U64 *result) {
         } else if (range(a,PROCESS_DATA,sizeof m->game->heap,1)) {
             allocBase=PROCESS_DATA; allocProt=4; state=0x1000; prot=4; type=0x20000;
             regSize=PROCESS_DATA+sizeof m->game->heap-baseAddr;
-        } else if (m->out->reserved && range(a,m->area,m->out->reserved,1)) {
+        } else if (m->reserved && range(a,m->area,m->reserved,1)) {
             allocBase=m->area; allocProt=4; type=0x20000;
             unsigned p0=(unsigned)(baseAddr-m->area)/4096;
             unsigned pmode=m->cpu->permission[p0];
             state=pmode ? 0x1000 : 0x2000;
             prot=pmode ? pmode : 0;
             unsigned end=p0+1;
-            while (end<m->out->reserved/4096 && m->cpu->permission[end]==pmode) ++end;
+            while (end<m->reserved/4096 && m->cpu->permission[end]==pmode) ++end;
             regSize=(U64)(end-p0)*4096;
         }
         U64 mbi[6]={baseAddr,allocBase,(U64)allocProt,regSize,
                     (U64)state|((U64)prot<<32),(U64)type};
         for (unsigned i=0;i<6;i++) if (!ps_store(m,b+8*i,8,mbi[i])) return 0;
         *result=48;
-    } else if (m->game && target==PSKernelExport("GetOEMCP")) {
-        *result=437;
-    } else if (m->game && target==PSKernelExport("GetConsoleCP")) {
-        *result=437;
-    } else if (m->game && target==PSKernelExport("GetFileType")) {
-        *result=0; // FILE_TYPE_UNKNOWN
-    } else if (m->game && target==PSKernelExport("GetConsoleMode")) {
-        *result=0;
-    } else if (m->game && target==PSKernelExport("HeapSize")) {
+        return 1;
+    }
+    case EXP_GetOEMCP: case EXP_GetConsoleCP: *result=437; return 1;
+    case EXP_HeapSize: {
         PSHeapBlock *block=liveBlock(m,c);
         if (a!=PROCESS_HEAP || ((unsigned)b) || !block) return stop(m,PS_ENTRY_HEAP);
         *result=block->size;
-    } else if (m->game && target==PSKernelExport("TlsAlloc")) {
-        if (m->out->slots>=15) return stop(m,PS_ENTRY_FIBER);
-        *result=++m->out->slots;
-    } else if (m->game && (target==PSKernelExport("TlsGetValue") || target==PSKernelExport("TlsSetValue") || target==PSKernelExport("TlsFree"))) {
-        unsigned index=(unsigned)a;
-        if (!index || index>m->out->slots) return stop(m,PS_ENTRY_FIBER);
-        if (target==PSKernelExport("TlsGetValue")) {
-            m->lastError=0;
-            *result=m->cpu->fls[index];
-        } else if (target==PSKernelExport("TlsSetValue")) {
-            m->cpu->fls[index]=b;
-            *result=1;
-        } else {
-            m->cpu->fls[index]=0;
-            *result=1;
-        }
-    } else if (target==PSKernelExport("VirtualFree")) {
+        return 1;
+    }
+    case EXP_VirtualFree:
         if (!decommit(m)) return 0;
         *result=1;
-    } else if (target==PSKernelExport("LoadLibraryExW")) {
+        return 1;
+    case EXP_LoadLibraryExW: {
         char name[PS_MODULE_NAME];
-        if (m->peer && !b && c==8 && exactWide(m,a,LAUNCHER_DIR "\\steamclient64.dll"))
+        if (!b && c==8 && exactWide(m,a,LAUNCHER_DIR "\\steamclient64.dll"))
             return loadPeer(m,result);
         if (!a || b || (unsigned)c!=0x800) return stop(m,PS_ENTRY_LIBRARY);
         if (!readName(m,a,2,1,name)) return 0;
         unsigned module=ps_library_id(name);
         if (module==PS_MODULE_COUNT) return stop(m,PS_ENTRY_LIBRARY);
         m->refs[module]++;
-        m->out->extended++;
         *result=PSModuleBase(module);
-    } else if (target==PSKernelExport("GetCurrentThreadId")) *result=GUEST_TID;
-    else if (target==PSKernelExport("GetCurrentProcessId")) *result=GAME_PID;
-    else if (target==PSKernelExport("GetTickCount")) {
+        return 1;
+    }
+    case EXP_GetCurrentThreadId: *result=GUEST_TID; return 1;
+    case EXP_GetCurrentProcessId: *result=GAME_PID; return 1;
+    case EXP_GetTickCount: {
         U64 sample=guestClock(m,CLOCK_TICK);
         if (!sample) return stop(m,PS_ENTRY_CLOCK);
-        *result=guestTick(sample);
-        m->out->ticks++;
+        *result=(unsigned)(sample/1000000ULL);
+        return 1;
     }
-    else if (target==PSKernelExport("GetSystemTimeAsFileTime") ||
-             target==PSKernelExport("QueryPerformanceCounter")) {
-        int wall=target==PSKernelExport("GetSystemTimeAsFileTime");
+    case EXP_GetSystemTimeAsFileTime: case EXP_QueryPerformanceCounter: {
+        int wall=eid==EXP_GetSystemTimeAsFileTime;
         U64 sample=guestClock(m,wall ? CLOCK_WALL : CLOCK_COUNTER);
         if (!sample) return stop(m,PS_ENTRY_CLOCK);
         if (!ps_store(m,a,8,sample)) return 0;
-        m->out->clocks++;
         *result=!wall;
-    } else if (target==PSKernelExport("GetLastError")) {
-        if (m->out->relaunchStep) m->out->relaunchError=m->lastError;
-        *result=m->lastError;
+        return 1;
     }
-    else if (target==PSKernelExport("SetLastError")) m->lastError=(unsigned)a;
-    else if (target==PSKernelExport("GetProcessHeap")) *result=PROCESS_HEAP;
-    else if (target==PSKernelExport("HeapAlloc")) {
+    case EXP_GetLastError: *result=m->lastError; return 1;
+    case EXP_SetLastError: m->lastError=(unsigned)a; return 1;
+    case EXP_GetProcessHeap: *result=PROCESS_HEAP; return 1;
+    case EXP_HeapAlloc:
         if (a!=PROCESS_HEAP || ((unsigned)b&~8u)) return stop(m,PS_ENTRY_HEAP);
         return newBlock(m,c,result);
-    } else if (target==PSKernelExport("EnterCriticalSection")) return critical(m,a,ENTER_LOCK);
-    else if (target==PSKernelExport("LeaveCriticalSection")) return critical(m,a,LEAVE_LOCK);
-    else if (target==PSKernelExport("GetStartupInfoW")) {
+    case EXP_HeapFree: {
+        if (a!=PROCESS_HEAP || (unsigned)b) return stop(m,PS_ENTRY_HEAP);
+        PSHeapBlock *block=liveBlock(m,c);
+        if (!block) return stop(m,PS_ENTRY_HEAP);
+        block->size=0;
+        *result=1;
+        return 1;
+    }
+    case EXP_GetStartupInfoW: {
         // GUI guest, no inherited handles or parent-supplied startup options.
         uint8_t *info=ps_writable(m,a,104);
         if (!info) return stop(m,PS_ENTRY_WRITE);
-        for (unsigned i=0;i<104;i++) info[i]=0;
+        __builtin_memset(info,0,104);
         info[0]=104;
-    } else if (target==PSKernelExport("GetStdHandle")) {
+        return 1;
+    }
+    case EXP_GetStdHandle:
         if ((unsigned)a<0xfffffff4u || (unsigned)a>0xfffffff6u) return stop(m,PS_ENTRY_ARGUMENT);
-        m->out->standard++;
-    } else if (target==PSKernelExport("GetCommandLineA")) {
-        m->out->commandA++;
-        *result=CMD_A;
-    } else if (target==PSKernelExport("GetCommandLineW")) {
-        m->out->commandW++;
-        *result=CMD_W;
-    } else if (target==PSKernelExport("GetModuleFileNameW")) {
+        return 1;
+    case EXP_GetCommandLineA: *result=CMD_A; return 1;
+    case EXP_GetCommandLineW: *result=CMD_W; return 1;
+    case EXP_GetModuleFileNameW: {
         static const char client[]=LAUNCHER_DIR "\\steamclient64.dll";
-        if (a && (!m->game || !m->launch->library || a!=DIRECT_CLIENT_BASE))
+        if (a && (!m->launch->library || a!=DIRECT_CLIENT_BASE))
             return stop(m,PS_ENTRY_ARGUMENT);
         const char *name=a ? client : program;
         unsigned length=a ? sizeof client : sizeof program;
         if ((unsigned)c<length) return stop(m,PS_ENTRY_ARGUMENT);
         uint8_t *path=ps_writable(m,b,2*length);
         if (!path) return stop(m,PS_ENTRY_WRITE);
-        for (unsigned i=0;i<length;i++) {
-            path[2*i]=(uint8_t)name[i];
-            path[2*i+1]=0;
-        }
-        m->out->fileNames++;
+        widenAscii(path,name,length);
         *result=length-1;
-    } else if (target==PSKernelExport("GetACP")) *result=1252;
-    else if (target==PSKernelExport("AreFileApisANSI")) *result=1;
-    else if (target==PSKernelExport("IsValidCodePage")) {
+        return 1;
+    }
+    case EXP_GetACP: *result=1252; return 1;
+    case EXP_AreFileApisANSI: *result=1; return 1;
+    case EXP_IsValidCodePage:
         if ((unsigned)a!=1252) return stop(m,PS_ENTRY_LOCALE);
         *result=1;
-    } else if (target==PSKernelExport("GetCPInfo")) {
+        return 1;
+    case EXP_GetCPInfo: {
         if ((unsigned)a!=1252 && (unsigned)a!=0) return stop(m,PS_ENTRY_LOCALE);
         uint8_t *info=ps_writable(m,b,20);
         if (!info) return stop(m,PS_ENTRY_WRITE);
-        for (unsigned i=0;i<20;i++) info[i]=0;
+        __builtin_memset(info,0,20);
         info[0]=1;
         info[4]='?';
-        m->out->cpInfo++;
         *result=1;
-    } else if (target==PSKernelExport("GetStringTypeW")) {
+        return 1;
+    }
+    case EXP_GetStringTypeW:
         if ((unsigned)a!=1 || (unsigned)c>512) return stop(m,PS_ENTRY_LOCALE);
         return transform(m,CLASSIFY,b,(unsigned)c,r[9],(unsigned)c,result);
-    } else if (target==PSKernelExport("MultiByteToWideChar") ||
-               target==PSKernelExport("WideCharToMultiByte")) return convertCall(m,target,home,result);
-    else if (target==PSKernelExport("InitializeSListHead")) {
-        if ((a&15) || !ps_writable(m,a,16)) return stop(m,PS_ENTRY_ARGUMENT);
-        if (!ps_store(m,a,8,0) || !ps_store(m,a+8,8,0)) return 0;
-        m->out->lists++;
-    } else if (target==PSKernelExport("GetEnvironmentStringsW")) {
+    case EXP_GetEnvironmentStringsW:
         *result=guestEnvironment(m);
-        if (!*result) return stop(m,PS_ENTRY_ENV_BLOCK);
-    } else if (target==PSKernelExport("FreeEnvironmentStringsW")) {
+        return *result ? 1 : stop(m,PS_ENTRY_ENV_BLOCK);
+    case EXP_FreeEnvironmentStringsW:
         if (!freeEnvironment(m,a)) return 0;
         *result=1;
-    } else if (target==PSKernelExport("HeapFree")) {
-        if (a!=PROCESS_HEAP || (unsigned)b) return stop(m,PS_ENTRY_HEAP);
-        PSHeapBlock *block=liveBlock(m,c);
-        if (!block) return stop(m,PS_ENTRY_HEAP);
-        retireBlock(m,block);
-        *result=1;
-    } else if (target==PSKernelExport("InitializeCriticalSection")) return critical(m,a,INIT_DEFAULT);
-    else if (target==PSKernelExport("IsDebuggerPresent")) *result=0;
-    else if (target==PSKernelExport("OpenProcess")) {
+        return 1;
+    case EXP_OpenProcess:
         if ((unsigned)a==0x400 && !(unsigned)b && (unsigned)c==GUEST_PID &&
             m->launch->pid && !m->steamProcess) {
             *result=m->steamProcess=0x79110100+8*m->launch->opened++;
@@ -897,16 +844,29 @@ static int runtimeCall(Machine *m,int id,U64 target,U64 home,U64 *result) {
         }
         if ((unsigned)a!=0x400 || (unsigned)b || (unsigned)c) return stop(m,PS_ENTRY_ARGUMENT);
         m->lastError=87; // ERROR_INVALID_PARAMETER for PID zero
-        m->out->idleRejected++;
-    } else if (target==PSKernelExport("GetExitCodeProcess") && a && a==m->steamProcess) {
+        return 1;
+    case EXP_GetExitCodeProcess:
+        if (!a || a!=m->steamProcess) return stop(m,PS_ENTRY_SERVICE);
         if (!ps_store(m,b,4,259)) return 0;
         ++m->launch->alive;
         *result=1;
-    } else if (target==PSKernelExport("CloseHandle") && a && a==m->steamProcess) {
-        m->steamProcess=0;
-        ++m->launch->released;
-        *result=1;
-    } else if (m->launch->library && target==PSKernelExport("CreateFileW")) {
+        return 1;
+    case EXP_CloseHandle:
+        if (a && a==m->steamProcess) {
+            m->steamProcess=0;
+            ++m->launch->released;
+            *result=1;
+            return 1;
+        }
+        if (m->clientFile && a==m->clientFile) {
+            m->clientFile=0;
+            ++m->launch->filesClosed;
+            *result=1;
+            return 1;
+        }
+        return stop(m,PS_ENTRY_SERVICE);
+    case EXP_CreateFileW: {
+        if (!m->launch->library) return stop(m,PS_ENTRY_SERVICE);
         U64 disposition,attributes,template;
         if (m->clientFile || !m->game->clientLength || m->game->clientLength>PS_CLIENT_MAX_BYTES ||
             !m->game->readClient ||
@@ -917,14 +877,15 @@ static int runtimeCall(Machine *m,int id,U64 target,U64 home,U64 *result) {
             disposition!=3 || attributes!=128 || template) return stop(m,PS_ENTRY_ARGUMENT);
         m->filePosition=0;
         *result=m->clientFile=0x79120100+8*m->launch->files++;
-    } else if (m->clientFile && a==m->clientFile && target==PSKernelExport("CloseHandle")) {
-        m->clientFile=0;
-        ++m->launch->filesClosed;
-        *result=1;
-    } else if (m->clientFile && a==m->clientFile && target==PSKernelExport("GetFileSize")) {
+        return 1;
+    }
+    case EXP_GetFileSize:
+        if (!m->clientFile || a!=m->clientFile) return stop(m,PS_ENTRY_SERVICE);
         if (b && !ps_store(m,b,4,0)) return 0;
         *result=m->game->clientLength;
-    } else if (m->clientFile && a==m->clientFile && target==PSKernelExport("ReadFile")) {
+        return 1;
+    case EXP_ReadFile: {
+        if (!m->clientFile || a!=m->clientFile) return stop(m,PS_ENTRY_SERVICE);
         U64 overlap;
         if (!ps_load(m,home+32,8,&overlap) || overlap || !ps_writable(m,r[9],4)) return stop(m,PS_ENTRY_ARGUMENT);
         unsigned left=m->game->clientLength-m->filePosition,n=(unsigned)c;
@@ -938,119 +899,110 @@ static int runtimeCall(Machine *m,int id,U64 target,U64 home,U64 *result) {
         m->filePosition+=n;
         m->launch->bytes+=n;
         *result=1;
-    } else if (m->launch->exports && target==PSKernelExport("GetModuleHandleExA")) {
+        return 1;
+    }
+    case EXP_GetModuleHandleExA:
+        if (!m->peer->exports) return stop(m,PS_ENTRY_SERVICE);
         if ((unsigned)a!=6 || !range(b,DIRECT_CLIENT_BASE,0x10000,1)) return stop(m,PS_ENTRY_ARGUMENT);
         if (!ps_store(m,c,8,DIRECT_CLIENT_BASE)) return 0;
         *result=1;
-    } else if (target==PSKernelExport("OutputDebugStringA")) return steamDiagnostic(m,a);
-    else if (target==PSKernelExport("GetCurrentDirectoryW"))
-        return guestDirectory(m,(unsigned)a,b,result);
-    else if (target==PSKernelExport("GetFileAttributesExW")) {
+        return 1;
+    case EXP_OutputDebugStringA: return steamDiagnostic(m,a);
+    case EXP_GetCurrentDirectoryW: return guestDirectory(m,(unsigned)a,b,result);
+    case EXP_GetFileAttributesExW: {
         // GetFileExInfoStandard uses a 36-byte WIN32_FILE_ATTRIBUTE_DATA.
         // All three directories exist in the guest. The manifest does not.
         // Check the search order without touching a host path or output byte.
         char path[PS_MODULE_NAME];
         if ((unsigned)b || !ps_writable(m,c,36)) return stop(m,PS_ENTRY_ARGUMENT);
         if (!readName(m,a,2,0,path)) return 0;
-        unsigned i=m->out->manifestRequests;
-        if (i>=sizeof manifests/sizeof *manifests || !same(path,manifests[i]))
+        unsigned i=m->manifestRequests;
+        if (i>=sizeof manifests/sizeof *manifests || !ps_streq(path,manifests[i]))
             return stop(m,PS_ENTRY_ARGUMENT);
-        m->out->manifestRequests++;
+        m->manifestRequests++;
         m->lastError=2; // ERROR_FILE_NOT_FOUND, return FALSE
-    } else if (target==PSKernelExport("TerminateProcess")) {
+        return 1;
+    }
+    case EXP_TerminateProcess:
         if (a!=UINT64_MAX) return stop(m,PS_ENTRY_ARGUMENT);
         m->out->exitCode=(unsigned)b;
         return stop(m,PS_ENTRY_TERMINATE);
-    } else if (target==PSKernelExport("GetCurrentThread")) {
+    case EXP_GetCurrentThread:
         *result=UINT64_MAX-1; // Guest pseudo handle, never passed to the OS.
-        m->out->threadHandles++;
+        return 1;
+    default:
+        return stop(m,id==PS_USER32 ? PS_ENTRY_WINDOW : PS_ENTRY_SERVICE);
     }
-    else return stop(m,PS_ENTRY_SERVICE);
-    return 1;
 }
 
 int ps_module_call(Machine *m,U64 target,U64 next,int tail) {
-    int id=ps_module_range(m,target,1);
-    int factory=m->game && m->launch->exports && target==DIRECT_FACTORY;
-    int pipe=m->peer && m->peer->method && target==m->peer->method;
-    int client=m->peer && m->launch->pipeHandle && range(target,DIRECT_CLIENT_BASE,0x10000,1);
-    if (id<0 && !factory && !pipe && !client) return stop(m,PS_ENTRY_IMPORT);
+    unsigned kind=ps_call_kind(m,target);
+    if (!kind) return stop(m,PS_ENTRY_IMPORT);
     U64 *regs=m->cpu->regs,sp=regs[SP],arg=regs[CX],value;
     U64 home=sp+(tail ? 8 : 0);
     if ((home&15) || !range(home,STACK_BASE,PS_ENTRY_STACK,32) ||
         !range(home-8,STACK_BASE,PS_ENTRY_STACK,8)) return stop(m,PS_ENTRY_ABI);
     char name[PS_MODULE_NAME];
-    if (pipe) {
+    if (kind==CALL_PIPE) {
         if (!gamePipe(m,&value)) return 0;
-    } else if (client) {
+    } else if (kind==CALL_CLIENT) {
         if (!gameClientMethod(m,target,home,&value)) return 0;
-    } else if (factory) {
+    } else if (kind==CALL_FACTORY) {
         if (!gameFactory(m,&value)) return 0;
-    } else if (target==m->lookup && !arg && m->launch->factory) {
-        if (!readName(m,regs[DX],1,0,name) || !same(name,"Steam_ReleaseThreadLocalMemory"))
+    } else if (target==m->lookup && !arg && m->peer->factory) {
+        if (!readName(m,regs[DX],1,0,name) || !ps_streq(name,"Steam_ReleaseThreadLocalMemory"))
             return stop(m,PS_ENTRY_ARGUMENT);
         m->lastError=127;
         value=0;
     } else if (target==m->lookup && m->launch->library && arg==DIRECT_CLIENT_BASE) {
-        if (regs[DX]<=65535 || !readName(m,regs[DX],1,0,name) || !same(name,"CreateInterface"))
+        if (regs[DX]<=65535 || !readName(m,regs[DX],1,0,name) || !ps_streq(name,"CreateInterface"))
             return stop(m,PS_ENTRY_EXPORT);
         value=DIRECT_FACTORY;
-        ++m->launch->exports;
-        ++m->out->lookups;
+        ++m->peer->exports;
     } else if (target==m->lookup) {
         int module=ps_module_range(m,arg,1);
         if (module<0 || PSModuleBase(module)!=arg || regs[DX]<=65535)
             return stop(m,PS_ENTRY_ARGUMENT);
         if (!readName(m,regs[DX],1,0,name)) return 0;
         value=PSModuleExport(module,name);
-        if (!value && same(name,"FlsFree")) {
+        if (!value && ps_streq(name,"FlsFree")) {
             m->lastError=127;
             value=0;
         } else if (!value) {
             return stop(m,PS_ENTRY_EXPORT);
         }
-        m->out->lookups++;
-        if (module==PS_CRT) m->out->crtLookups++;
-        if (value==m->ansi && m->out->moduleCalls) m->out->foundAnsi=1;
     } else if (target==m->wide || target==m->ansi || target==m->library) {
         value=m->base;
         if (arg) {
             if (!readName(m,arg,target==m->wide ? 2 : 1,1,name)) return 0;
             unsigned module=ps_library_id(name);
-            if (m->launch->library && target!=m->library && same(name,"steamclient64.dll")) {
+            if (m->launch->library && target!=m->library && ps_streq(name,"steamclient64.dll")) {
                 value=DIRECT_CLIENT_BASE;
-            } else if (target==m->ansi && same(name,"steamclient64.dll")) {
-                if (!m->out->steamModuleMiss) m->out->steamModuleStep=m->out->steps;
-                m->out->steamModuleMiss++;
+            } else if (target==m->ansi && ps_streq(name,"steamclient64.dll")) {
                 m->lastError=126;
                 value=0;
             } else {
-                if (module==PS_MODULE_COUNT) {
+                if (module==PS_MODULE_COUNT)
                     return stop(m,target==m->library ? PS_ENTRY_LIBRARY : PS_ENTRY_ARGUMENT);
-                }
-                if (target==m->library) {
-                    m->refs[module]++;
-                    m->out->loads++;
-                } else if (!m->refs[module]) return stop(m,PS_ENTRY_LIBRARY);
+                if (target==m->library) m->refs[module]++;
+                else if (!m->refs[module]) return stop(m,PS_ENTRY_LIBRARY);
                 value=PSModuleBase(module);
             }
-            if (!m->out->moduleCalls && target==m->wide && module==PS_K32) m->out->firstStep=m->out->steps;
         } else if (target==m->library) return stop(m,PS_ENTRY_ARGUMENT);
-        if (target!=m->library) m->out->moduleCalls++;
-    } else if (target==m->callocAddress) {
-        if (m->out->heapBytes || !arg || !regs[DX] || regs[DX]>PS_ENTRY_DATA/arg)
+    } else if (target==exportAddrs[EXP_calloc]) {
+        if (m->callocUsed || !arg || !regs[DX] || regs[DX]>PS_ENTRY_DATA/arg)
             return stop(m,PS_ENTRY_HEAP);
-        m->out->heapBytes=m->heapSize=(unsigned)(arg*regs[DX]);
+        m->callocUsed=1;
+        m->heapSize=(unsigned)(arg*regs[DX]);
         value=HEAP_BASE;
-    } else if (target==m->alloc) {
+    } else if (target==exportAddrs[EXP_VirtualAlloc]) {
         if (!allocate(m,&value)) return 0;
-    } else if (target==m->probe) {
+    } else if (target==exportAddrs[EXP_IsBadReadPtr]) {
         value=regs[DX]>UINT32_MAX || !ps_readable(m,arg,(unsigned)regs[DX]);
-        m->out->probes++;
-    } else if (target==m->protect) {
+    } else if (target==exportAddrs[EXP_VirtualProtect]) {
         if (!protectPages(m)) return 0;
         value=1;
-    } else if (!runtimeCall(m,id,target,home,&value)) {
+    } else if (!runtimeCall(m,ps_module_range(m,target,1),target,home,&value)) {
         return 0;
     }
 
@@ -1066,13 +1018,11 @@ int ps_module_call(Machine *m,U64 target,U64 next,int tail) {
     return 1;
 }
 
-
 static int loadPeer(Machine *m,U64 *result) {
     PeerRuntime *p=m->peer;
-    if (!p || !p->direct || p->started || !m->game || !m->launch->path || !m->launch->alive ||
+    if (p->started || !m->launch->path || !m->launch->alive ||
         m->activeKey || m->steamProcess) return stop(m,PS_ENTRY_LIBRARY);
     p->started=1;
-    m->launch->attached=3;
     ++m->launch->library;
     *result=DIRECT_CLIENT_BASE;
     return 1;
@@ -1080,21 +1030,21 @@ static int loadPeer(Machine *m,U64 *result) {
 
 static int gameFactory(Machine *m,U64 *result) {
     char name[PS_MODULE_NAME]={0};
-    if (!m->peer || !m->peer->direct || m->cpu->regs[DX] || !readName(m,m->cpu->regs[CX],1,0,name))
+    if (m->cpu->regs[DX] || !readName(m,m->cpu->regs[CX],1,0,name))
         return stop(m,PS_ENTRY_FACTORY);
-    if (!same(name,"SteamClient014") && !same(name,"SteamClient017")) return stop(m,PS_ENTRY_FACTORY);
+    if (!ps_streq(name,"SteamClient014") && !ps_streq(name,"SteamClient017")) return stop(m,PS_ENTRY_FACTORY);
     *result=DIRECT_OBJ_BASE+(U64)GAME_CLIENT*16;
-    if (same(name,"SteamClient014")) {
+    if (ps_streq(name,"SteamClient014")) {
         m->peer->objects[GAME_CLIENT]=m->peer->client=*result;
         m->peer->method=DIRECT_THUNK_BASE+(U64)GAME_CLIENT*128;
     }
-    ++m->launch->factory;
+    ++m->peer->factory;
     return 1;
 }
 
 static int gamePipe(Machine *m,U64 *result) {
     PeerRuntime *p=m->peer;
-    if (!p || !p->direct || m->cpu->regs[CX]!=p->client || m->launch->pipeCalls) return stop(m,PS_ENTRY_ABI);
+    if (m->cpu->regs[CX]!=p->client || m->launch->pipeCalls) return stop(m,PS_ENTRY_ABI);
     ++m->launch->pipeCalls;
     *result=1;
     m->launch->pipeHandle=1;
@@ -1108,7 +1058,7 @@ static int gameClientMethod(Machine *m,U64 target,U64 home,U64 *result) {
     U64 *r=m->cpu->regs,object=r[CX];
     unsigned kind=0,slot=0;
     while (kind<GAME_INTERFACES && p->objects[kind]!=object) ++kind;
-    if (!p || !p->direct || !object || kind==GAME_INTERFACES || !x->pipeHandle || x->pipeReleased)
+    if (!object || kind==GAME_INTERFACES || !x->pipeHandle || x->pipeReleased)
         return stop(m,PS_ENTRY_ABI);
     U64 thunkBase=DIRECT_THUNK_BASE+(U64)kind*128;
     if (!range(target,thunkBase,16*8,8) || (target&7)) return stop(m,PS_ENTRY_ABI);
@@ -1126,33 +1076,31 @@ static int gameClientMethod(Machine *m,U64 target,U64 home,U64 *result) {
         if ((unsigned)r[DX]!=x->pipeHandle || x->connectCalls) return stop(m,PS_ENTRY_ARGUMENT);
         ++x->connectCalls;
         ++x->connectReturns;
-        x->localUser=1;
+        p->localUser=1;
         *result=1;
     } else if (kind==GAME_CLIENT && slot==4) {
-        if ((unsigned)r[DX]!=x->pipeHandle || !x->localUser || x->userReleased ||
-            (unsigned)r[8]!=x->localUser) return stop(m,PS_ENTRY_ARGUMENT);
+        if ((unsigned)r[DX]!=x->pipeHandle || !p->localUser || x->userReleased ||
+            (unsigned)r[8]!=p->localUser) return stop(m,PS_ENTRY_ARGUMENT);
         x->userReleased=1;
         p->objects[GAME_USER]=p->objects[GAME_APPS]=p->objects[GAME_TICKET]=0;
         *result=0;
     } else if (kind==GAME_CLIENT && (slot==5 || slot==12 || slot==15)) {
         char name[PS_MODULE_NAME]={0};
-        if (!x->localUser || x->userReleased || (unsigned)r[DX]!=x->localUser ||
+        if (!p->localUser || x->userReleased || (unsigned)r[DX]!=p->localUser ||
             (unsigned)r[8]!=x->pipeHandle || !readName(m,r[9],1,0,name)) return stop(m,PS_ENTRY_ARGUMENT);
         unsigned requested=0,version=0;
         if (slot==5) {
             requested=GAME_USER;
-            version=same(name,"SteamUser016") ? 16 : same(name,"SteamUser017") ? 17 : same(name,"SteamUser018") ? 18 : 0;
+            version=ps_streq(name,"SteamUser016") ? 16 : ps_streq(name,"SteamUser017") ? 17 : ps_streq(name,"SteamUser018") ? 18 : 0;
             x->userInterface=version;
         } else if (slot==12) {
             requested=GAME_TICKET;
-            version=same(name,"STEAMAPPTICKET_INTERFACE_VERSION001") ? 1 : 0;
-            x->ticketInterface=version;
+            version=ps_streq(name,"STEAMAPPTICKET_INTERFACE_VERSION001") ? 1 : 0;
         } else {
             requested=GAME_APPS;
-            version=same(name,"STEAMAPPS_INTERFACE_VERSION005") ? 5 :
-                    same(name,"STEAMAPPS_INTERFACE_VERSION006") ? 6 :
-                    same(name,"STEAMAPPS_INTERFACE_VERSION007") ? 7 : 0;
-            x->appsInterface=version;
+            version=ps_streq(name,"STEAMAPPS_INTERFACE_VERSION005") ? 5 :
+                    ps_streq(name,"STEAMAPPS_INTERFACE_VERSION006") ? 6 :
+                    ps_streq(name,"STEAMAPPS_INTERFACE_VERSION007") ? 7 : 0;
         }
         if (!version) return stop(m,PS_ENTRY_GAME_CLIENT);
         *result=DIRECT_OBJ_BASE+(U64)requested*16;
@@ -1160,7 +1108,7 @@ static int gameClientMethod(Machine *m,U64 target,U64 home,U64 *result) {
         ++x->interfaces;
     } else if (kind==GAME_CLIENT && slot==9) {
         char name[PS_MODULE_NAME]={0};
-        if ((unsigned)r[DX]!=x->pipeHandle || !readName(m,r[8],1,0,name) || !same(name,"SteamUtils007"))
+        if ((unsigned)r[DX]!=x->pipeHandle || !readName(m,r[8],1,0,name) || !ps_streq(name,"SteamUtils007"))
             return stop(m,PS_ENTRY_ARGUMENT);
         *result=DIRECT_OBJ_BASE+(U64)GAME_UTILS*16;
         p->objects[GAME_UTILS]=*result;
@@ -1173,11 +1121,10 @@ static int gameClientMethod(Machine *m,U64 target,U64 home,U64 *result) {
         *result=x->appID=s->appId;
     } else if (kind==GAME_USER && slot==0) {
         if (x->userReleased) return stop(m,PS_ENTRY_ARGUMENT);
-        *result=x->localUser;
+        *result=p->localUser;
     } else if (kind==GAME_USER && slot==1) {
         if (x->userReleased) return stop(m,PS_ENTRY_ARGUMENT);
-        ++x->loginQueries;
-        *result=x->loggedOn=1;
+        *result=1;
     } else if (kind==GAME_USER && slot==2) {
         if (x->userReleased) return stop(m,PS_ENTRY_ARGUMENT);
         if (!ps_store(m,r[DX],8,s->steamId)) return 0;
@@ -1185,11 +1132,10 @@ static int gameClientMethod(Machine *m,U64 target,U64 home,U64 *result) {
         *result=r[DX];
     } else if (kind==GAME_APPS && (slot==0 || slot==6)) {
         if (x->userReleased || (slot==6 && (unsigned)r[DX]!=PS_SCHOLAR_APP_ID)) return stop(m,PS_ENTRY_ARGUMENT);
-        ++x->licenseQueries;
-        *result=x->subscribed=1;
+        *result=1;
     } else if (kind==GAME_TICKET && slot==0) {
         unsigned n=(unsigned)r[9];
-        if (x->userReleased || !x->localUser || (unsigned)r[DX]!=PS_SCHOLAR_APP_ID ||
+        if (x->userReleased || !p->localUser || (unsigned)r[DX]!=PS_SCHOLAR_APP_ID ||
             !n || n>65536 || !range(home+32,STACK_BASE,PS_ENTRY_STACK,32))
             return stop(m,PS_ENTRY_ARGUMENT);
         uint8_t *buffer=ps_writable(m,r[8],n);
@@ -1209,8 +1155,7 @@ static int gameClientMethod(Machine *m,U64 target,U64 home,U64 *result) {
         if (offSig<50 || offSig>=len) return stop(m,PS_ENTRY_GAME_CLIENT);
         __builtin_memcpy(buffer,s->ticket,len);
         unsigned vals[4]={16u,8u,offSig,len-offSig};
-        for (unsigned j=0;j<4;j++)
-            for (unsigned b=0;b<4;b++) outputs[j][b]=(uint8_t)(vals[j]>>(8*b));
+        for (unsigned j=0;j<4;j++) ps_put32(outputs[j],vals[j]);
         *result=len;
         x->ticketReturned=1;
     } else {
@@ -1220,7 +1165,14 @@ static int gameClientMethod(Machine *m,U64 target,U64 home,U64 *result) {
     return 1;
 }
 
+static void recordFaultOffset(Machine *m) {
+    U64 ip=m->cpu->ip;
+    if (range(ip,m->base,m->plan->imageBytes,1)) m->launch->address=(unsigned)(ip-m->base);
+    else if (range(ip,m->area,m->reserved,1)) m->launch->address=(unsigned)(ip-m->area);
+}
+
 static int gameStart(PSLaunchImage *game, PSLaunchResult *launch, PeerRuntime *peer) {
+    ensureExports();
     const PSImagePlan *p=&game->plan;
     const uint8_t *image=game->bytes;
     const PSImageResult *result=&game->image;
@@ -1236,10 +1188,8 @@ static int gameStart(PSLaunchImage *game, PSLaunchResult *launch, PeerRuntime *p
     U64 base=p->base+(1ULL<<32);
     Machine m={.plan=p,.image=image,.cpu=state,.out=out,.base=base,.imports=result,
         .game=game,.launch=launch,.peer=peer,
-        .wide=PSKernelExport("GetModuleHandleW"),.ansi=PSKernelExport("GetModuleHandleA"),
-        .lookup=PSKernelExport("GetProcAddress"),.library=PSKernelExport("LoadLibraryA"),
-        .alloc=PSKernelExport("VirtualAlloc"),.probe=PSKernelExport("IsBadReadPtr"),
-        .protect=PSKernelExport("VirtualProtect"),.callocAddress=PSModuleExport(PS_CRT,"calloc")};
+        .wide=exportAddrs[EXP_GetModuleHandleW],.ansi=exportAddrs[EXP_GetModuleHandleA],
+        .lookup=exportAddrs[EXP_GetProcAddress],.library=exportAddrs[EXP_LoadLibraryA]};
     m.refs[PS_K32]=m.refs[PS_NTDLL]=1;
     m.fastGen=1;
     __builtin_memset(game->imgProt,0,sizeof game->imgProt);
@@ -1252,8 +1202,9 @@ static int gameStart(PSLaunchImage *game, PSLaunchResult *launch, PeerRuntime *p
         unsigned p0=s->address/4096,p1=(s->address+s->size+4095)/4096;
         for (unsigned pg=p0;pg<p1 && pg<sizeof game->imgProt;pg++) game->imgProt[pg]=prot;
     }
-    if (!m.wide || !m.ansi || !m.lookup || !m.library || !m.alloc || !m.probe || !m.protect ||
-        !m.callocAddress || !result->moduleSlot || !result->procSlot)
+    if (!m.wide || !m.ansi || !m.lookup || !m.library || !exportAddrs[EXP_VirtualAlloc] ||
+        !exportAddrs[EXP_IsBadReadPtr] || !exportAddrs[EXP_VirtualProtect] || !exportAddrs[EXP_calloc] ||
+        !result->moduleSlot || !result->procSlot)
         return stop(&m,PS_ENTRY_LAYOUT);
     ps_guest_command(state);
     launch->started=1;
@@ -1262,25 +1213,25 @@ static int gameStart(PSLaunchImage *game, PSLaunchResult *launch, PeerRuntime *p
     state->regs[SP]=INITIAL_SP;
     const unsigned budget=4000000000u;
     unsigned nextReport=0x400000u;
-    while (out->steps<budget) {
-        if (out->steps>=nextReport) {
-            nextReport=out->steps+0x400000u;
-            if (game->progress && !game->progress(game->observer,out->steps))
-                return stop(&m,PS_ENTRY_CANCELLED);
+    int ok=0;
+    while (m.steps<budget) {
+        if (m.steps>=nextReport) {
+            nextReport=m.steps+0x400000u;
+            if (game->progress && !game->progress(game->observer,m.steps)) {
+                stop(&m,PS_ENTRY_CANCELLED);
+                goto done;
+            }
         }
-        int page=range(state->ip,m.area,out->reserved,1);
-        if (page) {
-            unsigned chunk=nextReport>out->steps ? nextReport-out->steps : 1u;
-            if (budget-out->steps<chunk) chunk=budget-out->steps;
+        if (range(state->ip,m.area,m.reserved,1)) {
+            unsigned chunk=nextReport>m.steps ? nextReport-m.steps : 1u;
+            if (budget-m.steps<chunk) chunk=budget-m.steps;
             int ran=ps_x64_fast_run(&m,chunk);
             if (ran<0) {
-                if (range(state->ip,base,p->imageBytes,1)) launch->address=(unsigned)(state->ip-base);
-                else if (range(state->ip,m.area,out->reserved,1)) launch->address=(unsigned)(state->ip-m.area);
-                return 0;
+                recordFaultOffset(&m);
+                goto done;
             }
-            if (ran>0 && out->steps>=budget) break;
-            if (ran>0 && out->steps>=nextReport) continue;
-            page=range(state->ip,m.area,out->reserved,1);
+            if (ran>0 && m.steps>=budget) break;
+            if (ran>0 && m.steps>=nextReport) continue;
         }
 #ifdef PS_AOT
         // Transfer only at the actual CRT boundary, after the game's own launch checks.
@@ -1288,30 +1239,33 @@ static int gameStart(PSLaunchImage *game, PSLaunchResult *launch, PeerRuntime *p
             launch->ticketReturned && launch->userReleased && launch->pipeReleased && !launch->loadGroup) {
             launch->address=game->compiledEntry;
             game->reachedEntry=1;
-            return 1;
+            ok=1;
+            goto done;
         }
 #endif
         if (!ps_x64_step(&m)) {
-            if (range(state->ip,base,p->imageBytes,1)) launch->address=(unsigned)(state->ip-base);
-            else if (range(state->ip,m.area,out->reserved,1)) launch->address=(unsigned)(state->ip-m.area);
-            return 0;
+            recordFaultOffset(&m);
+            goto done;
         }
-        out->pageSteps+=page;
-        out->steps++;
+        m.steps++;
         U64 sp=state->regs[SP];
-        if (!range(sp,STACK_BASE,PS_ENTRY_STACK,1)) return stop(&m,PS_ENTRY_WRITE);
+        if (!range(sp,STACK_BASE,PS_ENTRY_STACK,1)) {
+            stop(&m,PS_ENTRY_WRITE);
+            goto done;
+        }
         if (sp<INITIAL_SP && INITIAL_SP-sp>out->stackUsed) out->stackUsed=(unsigned)(INITIAL_SP-sp);
     }
-    return stop(&m,PS_ENTRY_LIMIT);
+    stop(&m,PS_ENTRY_LIMIT);
+done:
+    launch->instructions=m.steps;
+    return ok;
 }
 
 static void writeWideReg(uint8_t dst[96],const char *text) {
-    unsigned i=0;
-    for (;text[i] && i<47;i++) {
-        dst[2*i]=(uint8_t)text[i];
-        dst[2*i+1]=0;
-    }
-    dst[2*i]=dst[2*i+1]=0;
+    unsigned len=(unsigned)__builtin_strlen(text);
+    if (len>47) len=47;
+    widenAscii(dst,text,len);
+    dst[2*len]=dst[2*len+1]=0;
 }
 
 int PSLaunchScholarDirect(PSLaunchImage *game,PSLaunchResult *result,const PSNativeSteamSession *steam) {
@@ -1324,12 +1278,10 @@ int PSLaunchScholarDirect(PSLaunchImage *game,PSLaunchResult *result,const PSNat
     writeWideReg(peer.activeValues[0],LAUNCHER_DIR "\\steamclient.dll");
     writeWideReg(peer.activeValues[1],LAUNCHER_DIR "\\steamclient64.dll");
     writeWideReg(peer.activeValues[2],"Public");
-    uint32_t pid=GUEST_PID,user=(uint32_t)steam->steamId;
-    __builtin_memcpy(peer.activeValues[3],&pid,4);
-    __builtin_memcpy(peer.activeValues[4],&user,4);
+    ps_put32(peer.activeValues[3],GUEST_PID);
+    ps_put32(peer.activeValues[4],(uint32_t)steam->steamId);
     result->ready=1;
     gameStart(game,result,&peer);
-    result->instructions=result->entry.steps;
     PSClearPrivate(&peer,sizeof peer);
     return result->started;
 }

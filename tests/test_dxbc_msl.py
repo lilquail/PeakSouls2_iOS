@@ -1,8 +1,6 @@
 """Tests for the freestanding C11 SM4/SM5 DXBC-to-MSL translator (src/graphics/dxbc_msl.c)."""
-from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -10,7 +8,8 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
-from tools.config import ROOT, SRC_GRAPHICS as GRAPHICS, find_clang, find_fxc
+from tests import _build
+from tools import config
 
 MOCK_METAL_STDLIB = r"""
 #pragma once
@@ -210,9 +209,7 @@ VEC_CTOR_RE = re.compile(r"\b(float|int|uint)(2|3|4)\s*\(")
 class DxbcMslTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.clang = find_clang()
-        cls.fxc = find_fxc()
-        if not cls.clang or not cls.fxc:
+        if not _build.CLANG or not _build.FXC:
             raise unittest.SkipTest("Clang or fxc.exe not found")
         cls.td = tempfile.TemporaryDirectory()
         cls.tmp = Path(cls.td.name)
@@ -258,18 +255,11 @@ class DxbcMslTests(unittest.TestCase):
         (cls.tmp / "metal_stdlib").write_text(MOCK_METAL_STDLIB, encoding="ascii")
 
         # Build Win64 test DLL and ARM64 iOS freestanding object in parallel
-        cmds = [
-            [str(cls.clang), "-std=c11", "-O0", "-fuse-ld=lld", "-Wall", "-Wextra", "-Werror",
-             f"-I{GRAPHICS}", "-shared", str(GRAPHICS / "dxbc_msl.c"), str(wrapper),
-             "-o", str(cls.dll_path)],
-            [str(cls.clang), "-target", "arm64-apple-ios18.0", "-ffreestanding",
-             "-Oz", "-Wall", "-Wextra", "-Werror", "-std=gnu11",
-             "-c", str(GRAPHICS / "dxbc_msl.c"), "-o", str(cls.arm64_obj)],
-        ]
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            for r in pool.map(lambda c: subprocess.run(c, capture_output=True, text=True), cmds):
-                if r.returncode != 0:
-                    raise RuntimeError(f"Compile failed:\n{r.stdout}\n{r.stderr}")
+        dxbc_c = config.SRC_GRAPHICS / "dxbc_msl.c"
+        _build.run_parallel([
+            _build.host_cmd((dxbc_c, wrapper), cls.dll_path, lld=True, shared=True, includes=(config.SRC_GRAPHICS,)),
+            _build.ios_obj_cmd(dxbc_c, cls.arm64_obj),
+        ])
 
         cls.dll = ctypes.CDLL(str(cls.dll_path))
         cls.dll.wrap_to_msl.argtypes = [
@@ -282,24 +272,10 @@ class DxbcMslTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         if hasattr(cls, "dll"):
-            ctypes.windll.kernel32.FreeLibrary.argtypes = [ctypes.c_void_p]
-            ctypes.windll.kernel32.FreeLibrary(cls.dll._handle)
+            _build.free_dll(cls.dll)
             del cls.dll
         if hasattr(cls, "td"):
             cls.td.cleanup()
-
-    def compile_hlsl_batch(self, specs):
-        """Compile multiple (source_path, profile, entry) specs in parallel via fxc.exe."""
-        def _one(spec):
-            source_path, profile, entry = spec
-            out = self.tmp / f"{source_path.stem}_{entry}_{profile}.dxbc"
-            subprocess.run(
-                [str(self.fxc), "/nologo", "/WX", "/T", profile, "/E", entry, "/Fo", str(out), str(source_path)],
-                check=True, capture_output=True, text=True,
-            )
-            return out.read_bytes()
-        with ThreadPoolExecutor(max_workers=min(8, max(1, len(specs)))) as pool:
-            return list(pool.map(_one, specs))
 
     def translate(self, dxbc, entry_name):
         out_buf = ctypes.create_string_buffer(65536)
@@ -327,7 +303,7 @@ class DxbcMslTests(unittest.TestCase):
             parts.append(f"namespace sh_{idx}_{name} {{\n{body}\n}}\n")
         cpp = self.tmp / f"check_{batch_name}.cpp"
         cpp.write_text("\n".join(parts), encoding="ascii")
-        clangpp = self.clang.with_name("clang++.exe")
+        clangpp = _build.CLANG.with_name("clang++.exe")
         r = subprocess.run(
             [str(clangpp), "-std=c++14", "-fsyntax-only", "-Wno-unused-variable",
              "-I", str(self.tmp), str(cpp)],
@@ -358,7 +334,7 @@ class DxbcMslTests(unittest.TestCase):
         for lanes in ("xy", "xyzw"):
             source.write_text(template.replace("UVTYPE", f"float{len(lanes)}").replace("SWIZZLE", lanes),
                               encoding="ascii")
-            blob, = self.compile_hlsl_batch([(source, "vs_5_0", "main")])
+            blob, = _build.compile_hlsl_batch([(source, "vs_5_0", "main")], self.tmp)
             msl, info = self.translate(blob, "vsMain")
             self.assertEqual([a.reg for a in info.vs_inputs[:info.vs_input_count]], [0, 2])
             self.assertNotIn("[[attribute(1)]]", msl)
@@ -376,7 +352,7 @@ class DxbcMslTests(unittest.TestCase):
             (hlsl, "vs_5_0", "fullScreenVS"),
             (hlsl, "ps_5_0", "gammaPS"),
         ]
-        dxbcs = self.compile_hlsl_batch(specs)
+        dxbcs = _build.compile_hlsl_batch(specs, self.tmp)
         results = [self.translate(d, s[2]) for d, s in zip(dxbcs, specs)]
         self.typecheck_msl_batch([(s[2], r[0]) for s, r in zip(specs, results)], "ds2_features")
 
@@ -434,7 +410,7 @@ class DxbcMslTests(unittest.TestCase):
             merged.append(body)
         batch_cpp = self.tmp / "check_batched_library.cpp"
         batch_cpp.write_text("\n".join(merged), encoding="ascii")
-        clangpp = self.clang.with_name("clang++.exe")
+        clangpp = _build.CLANG.with_name("clang++.exe")
         r = subprocess.run(
             [str(clangpp), "-std=c++14", "-fsyntax-only", "-Wno-unused-variable",
              "-I", str(self.tmp), str(batch_cpp)],
@@ -452,7 +428,7 @@ class DxbcMslTests(unittest.TestCase):
         };
         float4 main(PSIn inp) : SV_Target0 { return inp.live; }
         """, encoding="ascii")
-        blob, = self.compile_hlsl_batch([(source, "ps_5_0", "main")])
+        blob, = _build.compile_hlsl_batch([(source, "ps_5_0", "main")], self.tmp)
         msl, info = self.translate(blob, "psMain")
         self.assertEqual(info.uses_position_in, 0)
         self.assertNotIn("[[position]]", msl)
@@ -474,7 +450,7 @@ class DxbcMslTests(unittest.TestCase):
             return float4(inp.flatCol.rgb * s + inp.screenUv.x, s + c);
         }
         """, encoding="ascii")
-        blob, = self.compile_hlsl_batch([(source, "ps_5_0", "main")])
+        blob, = _build.compile_hlsl_batch([(source, "ps_5_0", "main")], self.tmp)
         msl, info = self.translate(blob, "psMain")
         self.assertEqual(info.stage, 0)
         self.assertIn("[[user(locn0)]] [[flat]]", msl)
@@ -491,7 +467,7 @@ class DxbcMslTests(unittest.TestCase):
 
         hlsl = self.tmp / "tiny.hlsl"
         hlsl.write_text("float4 main(float4 p : POSITION) : SV_Position { return p; }", encoding="ascii")
-        dxbc = self.compile_hlsl_batch([(hlsl, "vs_5_0", "main")])[0]
+        dxbc = _build.compile_hlsl_batch([(hlsl, "vs_5_0", "main")], self.tmp)[0]
         tiny = ctypes.create_string_buffer(16)
         rc = self.dll.wrap_to_msl(dxbc, len(dxbc), b"main", tiny, 16, ctypes.byref(out_len), None, 0, err, len(err))
         self.assertEqual(rc, -2)
@@ -513,7 +489,7 @@ float4 cutout(In i) : SV_Target0 {
 float4 material(In i) : SV_Target0 { return solid(i) * lighting; }
 """, encoding="ascii")
         entries = ["solid", "cutout", "material"]
-        blobs = self.compile_hlsl_batch([(path, "ps_5_0", name) for name in entries])
+        blobs = _build.compile_hlsl_batch([(path, "ps_5_0", name) for name in entries], self.tmp)
         shaders = []
         for name, blob in zip(entries, blobs):
             msl, info = self.translate(blob, name)
@@ -560,7 +536,7 @@ int main() {
     assert(solid(input,cb,1).motion.w == 0);
 }
 """, encoding="ascii")
-        subprocess.run([self.clang.with_name("clang++.exe"), "-std=c++14", "-I", self.tmp,
+        subprocess.run([_build.CLANG.with_name("clang++.exe"), "-std=c++14", "-I", self.tmp,
                         source, "-o", exe], check=True)
         subprocess.run([exe], check=True)
 
@@ -577,7 +553,7 @@ float4 main(float2 uv : TEXCOORD0) : SV_Target0 {{
 }}
 """, encoding="ascii")
             specs.append((path, "ps_5_0", "main"))
-        for name, blob in zip(names, self.compile_hlsl_batch(specs)):
+        for name, blob in zip(names, _build.compile_hlsl_batch(specs, self.tmp)):
             with self.subTest(name=name):
                 _, info = self.translate(blob, "ui")
                 self.assertEqual(info.cb_mask, 0)
@@ -615,14 +591,14 @@ float4 partialVS(float3 p : POSITION) : SV_Position {
     return float4(mul(float4(p, 1.0f), VC_PrevMatrixWVPT).xy, 0.0f, 1.0f);
 }
 """, encoding="ascii")
-        blobs = self.compile_hlsl_batch([
+        blobs = _build.compile_hlsl_batch([
             (path, "ps_5_0", "worldPS"),
             (path, "ps_5_0", "cmbPS"),
             (path, "ps_5_0", "tonemapPS"),
             (path, "ps_5_0", "uiPS"),
             (path, "vs_5_0", "veloVS"),
             (path, "vs_5_0", "partialVS"),
-        ])
+        ], self.tmp)
         msl_w, info_w = self.translate(blobs[0], "worldPS")
         self.assertEqual(info_w.shader_role, 1)  # PS_DXBC_ROLE_WORLD_PS
         self.assertEqual(info_w.has_mip_bias, 1)

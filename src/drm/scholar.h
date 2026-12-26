@@ -7,7 +7,7 @@ typedef struct {
 } PSImageRegion;
 typedef struct {
     PSImageRegion region[PS_IMAGE_SECTIONS];
-    uint32_t reloc, iat, imports, tail, records;
+    uint32_t reloc, iat, imports;
     uint32_t count, imageBytes, headers, relocBytes, iatBytes, descriptors, entry;
     uint64_t base;
 } PSImagePlan;

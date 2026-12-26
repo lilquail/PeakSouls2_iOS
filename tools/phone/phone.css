@@ -14,19 +14,11 @@
 :root {
   color-scheme: dark;
   --paper: #090908;
-  --plate: #141311;
-  --plate-deep: #0e0d0c;
-  --steel: #2b3d4e;
-  --iron: #7b786f;
   --iron-hi: #b7b2a4;
-  --iron-lo: #3b3934;
   --ink: #ece6d8;
   --quiet: #9f9b8f;
   --gold: #d69b54;
   --gold-hi: #f4d8a2;
-  --crimson: #9a3d34;
-  --good: #629660;
-  --bad: #c25042;
   --font-title: "Cinzel", Baskerville, "Palatino Linotype", Georgia, serif;
   --font-body: "EB Garamond", Baskerville, Georgia, serif;
   background: var(--paper);
@@ -116,16 +108,12 @@ header strong {
   margin-bottom: 18px;
 }
 
-.ds2-panel::before,
-.ds2-panel::after {
+.ds2-panel::before {
   content: "";
   position: absolute;
   inset: 2px;
   pointer-events: none;
   z-index: 2;
-}
-
-.ds2-panel::before {
   background:
     linear-gradient(var(--iron-hi), var(--iron-hi)) 0 0 / 6px 1px no-repeat,
     linear-gradient(var(--iron-hi), var(--iron-hi)) 0 0 / 1px 6px no-repeat,

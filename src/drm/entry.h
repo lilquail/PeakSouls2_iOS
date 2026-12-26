@@ -4,7 +4,7 @@
 // Private x64 register file, architectural flags and bounded guest stack.
 // The caller supplies a fresh zeroed state. No guest address is a host pointer.
 typedef struct { unsigned offset, size; } PSHeapBlock;
-enum { PS_ENTRY_STACK=32768, PS_ENTRY_DATA=262144, PS_ENTRY_BUDGET=80000000 };
+enum { PS_ENTRY_STACK=32768, PS_ENTRY_DATA=262144 };
 typedef struct {
     uint64_t regs[16], ip, flags;
     uint8_t stack[PS_ENTRY_STACK];
@@ -34,18 +34,7 @@ enum {
     PS_ENTRY_CANCELLED=80, PS_ENTRY_GAME_CLIENT=82
 };
 typedef struct {
-    unsigned steps, calls, stackUsed, stop;
-    unsigned firstStep, moduleCalls, lookups, foundAnsi;
-    unsigned loads, crtLookups, heapBytes, reserved, committed, commits, probes;
-    unsigned threadReads, processReads, protectBytes, protection, opcode;
-    unsigned changes, decommits, pageSteps, clocks, cpuIds, locks, enters, leaves;
-    unsigned slots, sets, gets, blocks, processBytes, standard, apiCalls, extended;
-    unsigned commandA, commandW, fileNames, cpInfo, decode, encode, types, cases, lists, converted;
-    unsigned envCopies, envEntries, envBytes, envFrees, heapFrees, heapFreedBytes, crtFrees, threadHandles;
-    unsigned threadUnsupported, ticks, utf8Calls, utf16Units, steamKey;
-    unsigned steamModuleMiss, steamModuleStep, idleRejected, steamMessages, utf8Bytes, directoryUnits;
-    unsigned directoryLength, manifestRequests;
-    unsigned installKeyMiss, relaunchStep, relaunchError, exitCode;
+    unsigned stop, opcode, stackUsed, apiCalls, relaunchStep, exitCode;
 } PSEntryReport;
 
 // Slim direct-launch Scholar workspace (~66 MiB; steamclient64.dll streams via clientFd).
@@ -80,13 +69,13 @@ typedef struct {
 typedef struct {
     PSEntryReport entry;
     unsigned ready, started, keys, reads, closed, pid, path, opened, alive, released;
-    unsigned library, address, attached, exports, factory;
+    unsigned library, address;
     unsigned files, bytes, filesClosed;
     unsigned pipeCalls, pipeReturns, pipeHandle;
-    unsigned connectCalls, connectReturns, localUser, methodCalls, methodReturns, methodSlot, methodKind, interfaces;
+    unsigned connectCalls, connectReturns, methodCalls, methodReturns, methodSlot, methodKind, interfaces;
     unsigned universe, appQueries, appID, userReleased, pipeReleased;
-    unsigned userInterface, appsInterface, identityQueries, loginQueries, loggedOn, licenseQueries, subscribed;
-    unsigned ticketInterface, ticketQueries, ticketReturned;
+    unsigned userInterface, identityQueries;
+    unsigned ticketQueries, ticketReturned;
     unsigned loadGroup, loadCode;
     uint64_t instructions;
 } PSLaunchResult;

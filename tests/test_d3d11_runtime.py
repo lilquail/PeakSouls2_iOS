@@ -1,15 +1,14 @@
 """Tests for the general D3D11/DXGI runtime (src/graphics/d3d11_runtime.c) and Metal backend."""
-from concurrent.futures import ThreadPoolExecutor
 import csv
-import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 
-from tools.config import ROOT, SRC_GRAPHICS as GRAPHICS, SRC_IOS as IOS, SRC_RECOMP as RECOMP, find_clang, find_fxc
+from tests import _build
+from tools import config
 
-CSV_PATH = ROOT / "docs" / "data" / "scholar-9527516-first-present.csv"
+CSV_PATH = config.ROOT / "docs" / "data" / "scholar-9527516-first-present.csv"
 
 
 HARNESS_C = r"""
@@ -51,6 +50,7 @@ typedef struct MockBackend {
     uint32_t cached_shader_count;
     uint32_t shader_translates;
     uint32_t shader_reuses;
+    uint32_t shader_reuse_calls;
 } MockBackend;
 
 static int mk_create_buf(void *u, PSHandleId id, const PSD3D11BufferDesc *d, const PSD3D11SubresourceData *init) {
@@ -108,6 +108,7 @@ static int mk_create_view(void *u, PSHandleId id, PSObjKind kind, PSHandleId res
 
 static int mk_reuse_shader(void *u, PSHandleId id, PSObjKind kind, uint64_t h1, uint64_t h2) {
     MockBackend *m = (MockBackend *)u;
+    m->shader_reuse_calls++;
     uint8_t stage = (kind == PS_OBJ_VS) ? PS_DXBC_VERTEX : PS_DXBC_PIXEL;
     for (uint32_t i = 0; i < m->cached_shader_count; ++i) {
         if (m->cached_shader_h1[i] == h1 && m->cached_shader_h2[i] == h2 && m->cached_shader_stage[i] == stage) {
@@ -587,10 +588,10 @@ int main(int argc, char **argv) {
     assert(PSD3D11CreatePixelShader(&rt, dev, ps_dxbc, ps_len, &ps) == PS_S_OK);
     assert(mb.slots[vs].msl_ok && mb.slots[ps].msl_ok);
     assert(mb.shader_translates == 2 && mb.shader_reuses == 0);
-    // Duplicate Create*Shader hits reuse_shader without re-running PSDxbcToMsl!
+    // Duplicate Create*Shader hits reuse_shader in a single lookup without re-running PSDxbcToMsl!
     assert(PSD3D11CreateVertexShader(&rt, dev, vs_dxbc, vs_len, &vs_dup) == PS_S_OK && vs_dup != vs);
     assert(PSD3D11CreatePixelShader(&rt, dev, ps_dxbc, ps_len, &ps_dup) == PS_S_OK && ps_dup != ps);
-    assert(mb.shader_translates == 2 && mb.shader_reuses == 2 && rt.stats.shaders_created == 4);
+    assert(mb.shader_translates == 2 && mb.shader_reuses == 2 && mb.shader_reuse_calls == 4 && rt.stats.shaders_created == 4);
     PSD3D11Release(&rt, vs_dup);
     PSD3D11Release(&rt, ps_dup);
 
@@ -740,47 +741,38 @@ int main(int argc, char **argv) {
 class D3D11RuntimeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.clang = find_clang()
-        cls.fxc = find_fxc()
-        if not cls.clang or not cls.fxc:
+        if not _build.CLANG or not _build.FXC:
             raise unittest.SkipTest("Clang or fxc.exe not found")
         cls.td = tempfile.TemporaryDirectory()
         cls.tmp = Path(cls.td.name)
 
-        # Stage inputs and run all 5 independent builds in parallel
-        hlsl = cls.tmp / "simple.hlsl"
-        hlsl.write_text(
-            "cbuffer C : register(b0) { float4 m[4]; };\n"
-            "float4 vs(float4 p : POSITION) : SV_Position { return p + m[0]; }\n"
-            "float4 ps(float4 p : SV_Position) : SV_Target0 { return m[0]; }\n",
-            encoding="ascii",
-        )
         harness = cls.tmp / "harness.c"
         harness.write_text(HARNESS_C, encoding="ascii")
-        cls.vs_bin = cls.tmp / "vs.dxbc"
-        cls.ps_bin = cls.tmp / "ps.dxbc"
         cls.exe = cls.tmp / "d3d11_test.exe"
         cls.rt_obj = cls.tmp / "d3d11_runtime_ios.o"
-        cls.mtl_obj = cls.tmp / "MetalD3D11_ios.o"
+        cls.mtl_objs = [cls.tmp / f"{s.stem}_ios.o" for s in config.METAL_SRCS]
+        shader_cmds, cls.vs_bin, cls.ps_bin = _build.simple_vs_ps_cmds(cls.tmp)
 
         cmds = [
-            [str(cls.clang), "-target", "arm64-apple-ios18.0", "-ffreestanding",
-             "-Oz", "-Wall", "-Wextra", "-Werror", "-std=gnu11",
-             f"-I{GRAPHICS}", "-c", str(GRAPHICS / "d3d11_runtime.c"), "-o", str(cls.rt_obj)],
-            [str(cls.clang), "-target", "arm64-apple-ios18.0", "-ffreestanding",
-             "-fblocks", "-fobjc-arc", "-Oz", "-Wall", "-Wextra", "-Werror", "-std=gnu11",
-             f"-I{GRAPHICS}", f"-I{IOS}", f"-I{RECOMP}", "-c", str(IOS / "MetalD3D11.m"), "-o", str(cls.mtl_obj)],
-            [str(cls.fxc), "/nologo", "/WX", "/T", "vs_5_0", "/E", "vs", "/Fo", str(cls.vs_bin), str(hlsl)],
-            [str(cls.fxc), "/nologo", "/WX", "/T", "ps_5_0", "/E", "ps", "/Fo", str(cls.ps_bin), str(hlsl)],
-            [str(cls.clang), "-std=c11", "-O0", "-fuse-ld=lld", "-Wall", "-Wextra", "-Werror",
-             "-D_CRT_SECURE_NO_WARNINGS",
-             f"-I{GRAPHICS}", f"-I{RECOMP}", str(GRAPHICS / "dxbc_msl.c"), str(GRAPHICS / "d3d11_runtime.c"),
-             str(harness), "-o", str(cls.exe)],
+            _build.ios_obj_cmd(
+                config.SRC_GRAPHICS / "d3d11_runtime.c", cls.rt_obj,
+                includes=(config.SRC_GRAPHICS,),
+            ),
+            *[
+                _build.ios_obj_cmd(
+                    src, obj, objc=True,
+                    includes=(config.SRC_GRAPHICS, config.SRC_IOS, config.SRC_RECOMP),
+                )
+                for src, obj in zip(config.METAL_SRCS, cls.mtl_objs)
+            ],
+            *shader_cmds,
+            _build.host_cmd(
+                (config.SRC_GRAPHICS / "dxbc_msl.c", config.SRC_GRAPHICS / "d3d11_runtime.c", harness),
+                cls.exe, lld=True, defines=("_CRT_SECURE_NO_WARNINGS",),
+                includes=(config.SRC_GRAPHICS, config.SRC_RECOMP),
+            ),
         ]
-        with ThreadPoolExecutor(max_workers=5) as pool:
-            for r in pool.map(lambda c: subprocess.run(c, capture_output=True, text=True), cmds):
-                if r.returncode != 0:
-                    raise RuntimeError(f"Build step failed:\n{r.stdout}\n{r.stderr}")
+        _build.run_parallel(cmds)
 
     @classmethod
     def tearDownClass(cls):
@@ -789,7 +781,9 @@ class D3D11RuntimeTests(unittest.TestCase):
 
     def test_arm64_ios_freestanding_builds(self):
         self.assertGreater(self.rt_obj.stat().st_size, 1000)
-        self.assertGreater(self.mtl_obj.stat().st_size, 1000)
+        for obj in self.mtl_objs:
+            with self.subTest(obj=obj.name):
+                self.assertGreater(obj.stat().st_size, 1000)
 
     def test_scholar_49_resources_and_resize_replay(self):
         # Confirm our test matches docs/data/scholar-9527516-first-present.csv row count & CB sizes

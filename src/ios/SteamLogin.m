@@ -1,6 +1,16 @@
 #import "SteamLogin.h"
-#import "LoginPlatform.h"
+#import "SteamHTTP.h"
+#import "UIHelpers.h"
 #include "steam_auth.h"
+
+@implementation PSNoRedirectDelegate
+- (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t
+ willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
+ completionHandler:(void (^)(NSURLRequest *))completion {
+    (void)s; (void)t; (void)response; (void)request;
+    completion(nil);
+}
+@end
 
 // No access to a folder, the guest, dev server, pasteboard or report buffers.
 // All state transitions and URLSession completions run on the main queue.
@@ -9,9 +19,7 @@ static uint64_t unixSeconds(void) {
     struct timespec t;
     return !clock_gettime(CLOCK_REALTIME,&t) && t.tv_sec>0 ? (uint64_t)t.tv_sec : 0;
 }
-static PSBytes view(NSData *d) {
-    return d.length>1048576 ? (PSBytes){0} : (PSBytes){d.bytes,(unsigned)d.length};
-}
+static PSBytes view(NSData *d) { return PSDataBytes(d, 1048576); }
 static NSData *copyBytes(PSBytes b) { return [NSData dataWithBytes:b.p length:b.n]; }
 
 static BOOL interrupted(NSError *error) {
@@ -73,13 +81,8 @@ static int saveSignIn(PSBytes name,PSBytes renewal) {
 // Returns up to 16 validated :443 endpoints (plus non-443 fallback) so reconnects
 // can rotate past a flaky CM node.
 static NSArray *endpoints(NSData *data) {
-    if (!data.length || data.length>1048576) return nil;
-    NSDictionary *outer=[NSJSONSerialization JSONObjectWithData:data options:0 error:0];
-    if (![outer isKindOfClass:[NSDictionary class]]) return nil;
-    NSDictionary *response=outer[@"response"];
-    if (![response isKindOfClass:[NSDictionary class]]) return nil;
-    NSArray *rows=response[@"serverlist"];
-    if (![rows isKindOfClass:[NSArray class]] || rows.count>4096) return nil;
+    NSArray *rows=PSExtractSteamResponseList(data,@"serverlist",4096);
+    if (!rows) return nil;
     id list[16];
     NSUInteger count=0;
     NSString *fallback=nil;
@@ -111,16 +114,7 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     __attribute__((objc_precise_lifetime)) NSMutableData *buffer=nil;
     if (value) {
         buffer=[NSMutableData dataWithLength:value];
-        if (!buffer.mutableBytes) return 0;
-        z_stream z={0};
-        z.next_in=(unsigned char *)body.p;
-        z.avail_in=body.n;
-        z.next_out=buffer.mutableBytes;
-        z.avail_out=value;
-        if (inflateInit2_(&z,31,zlibVersion(),sizeof z)) return 0;
-        int valid=inflate(&z,Z_FINISH)==Z_STREAM_END && !z.avail_out && !z.avail_in;
-        inflateEnd(&z);
-        if (!valid) return 0;
+        if (!buffer.mutableBytes || !PSInflateExact(body,buffer.mutableBytes,value,31)) return 0;
         body=(PSBytes){buffer.mutableBytes,value};
     }
     for (unsigned count=0;body.n;count++) {
@@ -134,7 +128,17 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     return 1;
 }
 
-@interface PSSteamLogin () <NSURLSessionTaskDelegate> {
+typedef enum {
+    PSSteamIdle = 0,
+    PSSteamReconnecting,
+    PSSteamAuthenticating,
+    PSSteamGuardWaiting,
+    PSSteamClientLogon,
+    PSSteamOnline,
+    PSSteamDisconnecting,
+} PSSteamState;
+
+@interface PSSteamLogin () {
     __weak UIViewController<PSSteamObserver> *host;
     NSURLSession *session;
     NSURLSessionWebSocketTask *socket;
@@ -144,11 +148,11 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     NSData *account;
     PSRSAKey key;
     PSGuard guard;
+    PSSteamState state;
     uint64_t job,timeout;
-    unsigned phase,ignored;
-    BOOL remember,waiting,foreground,switched,gameRunning;
-    BOOL hasSaved,usingSaved,clientStarted,closing,saveFailed;
-    BOOL userDisconnected,autoConnectPending;
+    unsigned phase,ignored,pendingPrompt;
+    BOOL remember,foreground,switched,gameRunning;
+    BOOL hasSaved,usingSaved,saveFailed,userDisconnected;
     unsigned reconnectAttempts;
     PSCM cm;
     PSNativeSteamSession cached;
@@ -167,11 +171,11 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     host=controller;
     hasSaved=SecItemCopyMatching((__bridge CFDictionaryRef)item(),0)==0;
 }
-- (BOOL)busy { return (session && (!cm.session || closing)) || autoConnectPending; }
-- (BOOL)online { return cm.session && !closing; }
+- (BOOL)busy { return state!=PSSteamIdle && state!=PSSteamOnline; }
+- (BOOL)online { return state==PSSteamOnline; }
 - (BOOL)saved { return hasSaved; }
 - (BOOL)canDownload {
-    if (!socket || closing || !PSCMCanDownload(&cm)) return 0;
+    if (state!=PSSteamOnline || !socket || !PSCMCanDownload(&cm)) return 0;
     if (!ticketExpiry) return 1; // Unrecognized layouts are live-only.
     uint64_t now=unixSeconds();
     return now && now<ticketExpiry;
@@ -219,16 +223,16 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     return self.online && cm.library==PS_LIBRARY_LISTED;
 }
 - (BOOL)checkingOwnership {
-    return cm.session && !closing &&
+    return state==PSSteamOnline &&
         (cm.library==PS_LIBRARY_PENDING || cm.ticketState==PS_TICKET_PENDING);
 }
 - (BOOL)hasTicket {
     if (self.canDownload) return 1;
     // Bridge only an automatic reconnect for the same remembered account.
     // An explicit refresh, cancellation or negative reply invalidates the cache.
-    if (!cached.steamId || !ticketExpiry || closing || userDisconnected || !hasSaved ||
-        !(autoConnectPending || usingSaved) || (cm.user && cm.user!=cached.steamId) ||
-        (cm.session && cm.library!=PS_LIBRARY_PENDING)) return 0;
+    if (!cached.steamId || !ticketExpiry || state==PSSteamDisconnecting || userDisconnected || !hasSaved ||
+        !(state==PSSteamReconnecting || usingSaved) || (cm.user && cm.user!=cached.steamId) ||
+        (state==PSSteamOnline && cm.library!=PS_LIBRARY_PENDING)) return 0;
     uint64_t now=unixSeconds();
     return now && now<ticketExpiry;
 }
@@ -271,35 +275,43 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     return cm.library;
 }
 - (NSString *)connectionLabel {
-    if (closing) return @"Disconnecting";
-    if (cm.session) return @"Online";
-    if (autoConnectPending) return @"Reconnecting";
-    if (clientStarted || usingSaved) return @"Connecting";
-    if (waiting || phase==PS_POLL || phase==PS_CODE || guard.client) return @"Steam Guard";
-    if (session) return @"Signing in";
-    return @"Offline";
+    switch (state) {
+    case PSSteamDisconnecting: return @"Disconnecting";
+    case PSSteamOnline:        return @"Online";
+    case PSSteamReconnecting:  return @"Reconnecting";
+    case PSSteamClientLogon:   return @"Connecting";
+    case PSSteamGuardWaiting:  return @"Steam Guard";
+    case PSSteamAuthenticating:
+        if (usingSaved) return @"Connecting";
+        if (phase==PS_POLL || phase==PS_CODE || guard.client) return @"Steam Guard";
+        return @"Signing in";
+    case PSSteamIdle:          return @"Offline";
+    }
+}
+- (void)cancelTick {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(tick) object:nil];
+}
+- (void)scheduleTick:(double)delay {
+    [self cancelTick];
+    [self performSelector:@selector(tick) withObject:nil afterDelay:delay];
 }
 - (void)dropTransport {
     [self cancelDepot];
-    [NSObject cancelPreviousPerformRequestsWithTarget:self];
+    [self cancelTick];
     [session invalidateAndCancel];
     session=nil;
     socket=nil;
     address=nil;
+    state=PSSteamIdle;
     PSClearPrivate(&cm,sizeof cm);
-    usingSaved=clientStarted=closing=saveFailed=0;
-    nextBeat=liveUntil=queryDeadline=0;
+    usingSaved=saveFailed=switched=remember=0;
+    nextBeat=liveUntil=queryDeadline=timeout=job=0;
+    phase=pendingPrompt=0;
     account=nil;
-    waiting=0;
-    switched=0;
-    timeout=job=0;
-    phase=0;
-    remember=0;
     PSGuardClear(&guard);
     PSClearPrivate(&key,sizeof key);
 }
 - (void)cancel {
-    autoConnectPending=0;
     reconnectAttempts=0;
     notice=nil;
     [self clearCachedTicket];
@@ -312,54 +324,49 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
         // Offline gameplay already received its ownership ticket in nativeSession.
         // Drop the idle Steam CM WebSocket and 1 Hz tick while playing so Wi-Fi/cellular
         // radios can sleep; saved sessions auto-reconnect on exit with cached ticket intact.
-        if (hasSaved && !closing) {
-            autoConnectPending=0;
-            [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(runAutoReconnect) object:nil];
-            if (session) [self dropTransport];
+        if (hasSaved && state!=PSSteamDisconnecting) {
+            if (state==PSSteamReconnecting) { [self cancelTick]; state=PSSteamIdle; }
+            else if (session) [self dropTransport];
         }
         return;
     }
-    if (foreground && hasSaved && !userDisconnected && !session && !autoConnectPending) {
+    if (foreground && hasSaved && !userDisconnected && state==PSSteamIdle) {
         [self scheduleAutoReconnect:0.5];
     } else if (foreground && notice) {
         [self displayNotice];
     }
 }
 - (void)connectSaved {
-    if (!hasSaved || session || closing) return;
+    if (!hasSaved || state>=PSSteamAuthenticating) return;
     userDisconnected=0;
-    autoConnectPending=0;
     reconnectAttempts=0;
     [self connect:nil persist:1];
 }
 - (void)scheduleAutoReconnect:(double)delay {
-    if (!foreground || gameRunning || !hasSaved || userDisconnected || session ||
-        autoConnectPending || reconnectAttempts>=5) return;
-    autoConnectPending=1;
+    if (!foreground || gameRunning || !hasSaved || userDisconnected ||
+        state!=PSSteamIdle || reconnectAttempts>=5) return;
+    state=PSSteamReconnecting;
     [host steamDidChange];
-    [self performSelector:@selector(runAutoReconnect) withObject:nil afterDelay:delay];
+    [self scheduleTick:delay];
 }
 - (void)runAutoReconnect {
-    if (!autoConnectPending) return;
-    autoConnectPending=0;
-    if (!hasSaved || userDisconnected || session || closing) { [host steamDidChange]; return; }
+    if (state!=PSSteamReconnecting) return;
+    state=PSSteamIdle;
+    if (!hasSaved || userDisconnected) { [host steamDidChange]; return; }
     if (!foreground || gameRunning) return;
     ++reconnectAttempts;
     [self connect:nil persist:1];
 }
-- (void)present:(UIAlertController *)alert {
-    [host presentViewController:alert animated:1 completion:nil];
-}
 - (void)displayNotice {
     if (!foreground || gameRunning || !notice || !host) return;
-    if (host.presentedViewController) {
-        [self performSelector:@selector(displayNotice) withObject:nil afterDelay:0.35];
-        return;
-    }
-    UIAlertController *a=[UIAlertController alertControllerWithTitle:@"PeakSouls · Steam" message:notice preferredStyle:1];
-    notice=nil;
-    [a addAction:[UIAlertAction actionWithTitle:@"OK" style:0 handler:nil]];
-    [self present:a];
+    __weak PSSteamLogin *weakSelf=self;
+    [host ps_runWhenReady:^{
+        PSSteamLogin *s=weakSelf;
+        if (!s || !s->foreground || s->gameRunning || !s->notice) return;
+        NSString *msg=s->notice;
+        s->notice=nil;
+        PSPresentNotice(s->host,@"PeakSouls · Steam",msg);
+    }];
 }
 - (void)finish:(NSString *)message {
     [self cancel];
@@ -386,7 +393,7 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     NSURLSessionWebSocketTask *old=socket;
     socket=nil;
     job=0;
-    waiting=1;
+    state=PSSteamGuardWaiting;
     timeout=guard.deadline;
     [old cancel];
     return 1;
@@ -400,12 +407,14 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     [self fail:[NSString stringWithFormat:@"%@ failed (network %ld).",operation,(long)error.code]];
 }
 - (void)tick {
+    if (state==PSSteamIdle) return;
+    if (state==PSSteamReconnecting) { [self runAutoReconnect]; return; }
     if (!session) return;
     uint64_t now=nowMS();
-    if (clientStarted) {
-        if (closing && now>=timeout) { [self cancel]; return; }
-        if (!closing) [self serviceClient:now];
-        if (session) [self performSelector:@selector(tick) withObject:nil afterDelay:1.0];
+    if (state>=PSSteamClientLogon) {
+        if (state==PSSteamDisconnecting && now>=timeout) { [self cancel]; return; }
+        if (state!=PSSteamDisconnecting) [self serviceClient:now];
+        if (state>=PSSteamClientLogon) [self scheduleTick:1.0];
         return;
     }
     if (usingSaved && now>=timeout) { [self clientError:nil]; return; }
@@ -417,23 +426,23 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
         [self fail:@"Timed out waiting for a response."];
         return;
     }
-    if (foreground && waiting && !job && now>=guard.next) {
-        waiting=0;
+    if (foreground && state==PSSteamGuardWaiting && !job && now>=guard.next) {
+        state=PSSteamAuthenticating;
         if (!socket) [self openSocket];
         else [self send:PS_POLL secret:nil];
     }
-    if (session) [self performSelector:@selector(tick) withObject:nil afterDelay:0.4];
+    if (state==PSSteamAuthenticating || state==PSSteamGuardWaiting) [self scheduleTick:0.4];
 }
 - (void)active:(BOOL)active {
     if (foreground==active) return;
     foreground=active;
-    if (!active && session) switched=1;
-    if (!active && autoConnectPending) {
-        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(runAutoReconnect) object:nil];
-        autoConnectPending=0;
+    if (!active && state>=PSSteamAuthenticating) switched=1;
+    if (!active && state==PSSteamReconnecting) {
+        [self cancelTick];
+        state=PSSteamIdle;
     }
     if (active) {
-        if (cm.session && socket && !closing) {
+        if (state==PSSteamOnline && socket) {
             // An overdue tick can run before the first pong after suspension.
             // Give a stale connection one short probe before replacing it.
             uint64_t now=nowMS();
@@ -441,7 +450,11 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
             if ((cm.query || cm.ticketJob) && queryDeadline<now+5000) queryDeadline=now+5000;
             if (now>=nextBeat) [self sendHeartbeat:now];
             else [self probeClient];
-        } else if (hasSaved && !userDisconnected && !session && !autoConnectPending && !gameRunning) {
+        } else if (state==PSSteamAuthenticating && pendingPrompt) {
+            unsigned op=pendingPrompt;
+            pendingPrompt=0;
+            [self prompt:op];
+        } else if (hasSaved && !userDisconnected && state==PSSteamIdle && !gameRunning) {
             reconnectAttempts=0;
             [self scheduleAutoReconnect:0.1];
         }
@@ -449,45 +462,42 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     }
 }
 - (void)prompt:(unsigned)op {
-    if (!session) return;
-    if (!foreground || host.presentedViewController) {
-        [self performSelector:op==PS_CODE ? @selector(codePrompt) : @selector(passwordPrompt)
-                   withObject:nil afterDelay:0.3];
-        return;
-    }
-    BOOL password=op==PS_BEGIN;
-    NSString *message=password ? @"Enter your Steam password in PeakSouls. It is encrypted on this phone for Valve and never saved." :
-        guard.method==PS_DEVICE_CODE ? @"Enter the five-character code from your Steam Mobile app." :
-        @"Enter the five-character Steam Guard code from your email.";
-    UIAlertController *a=[UIAlertController alertControllerWithTitle:password ? @"PeakSouls · Password" : @"PeakSouls · Steam Guard"
-        message:message preferredStyle:1];
-    [a addTextFieldWithConfigurationHandler:^(UITextField *t) {
-        t.placeholder=password ? @"Password" : @"Code";
-        t.secureTextEntry=1;
-        t.autocorrectionType=1;
-        t.spellCheckingType=1;
-        t.autocapitalizationType=0;
+    if (state!=PSSteamAuthenticating) return;
+    if (!foreground) { pendingPrompt=op; return; }
+    __weak PSSteamLogin *weakSelf=self;
+    [host ps_runWhenReady:^{
+        PSSteamLogin *s=weakSelf;
+        if (!s || s->state!=PSSteamAuthenticating) return;
+        if (!s->foreground) { s->pendingPrompt=op; return; }
+        BOOL password=op==PS_BEGIN;
+        NSString *message=password ? @"Enter your Steam password in PeakSouls. It is encrypted on this phone for Valve and never saved." :
+            s->guard.method==PS_DEVICE_CODE ? @"Enter the five-character code from your Steam Mobile app." :
+            @"Enter the five-character Steam Guard code from your email.";
+        UIAlertController *a=PSMakeAlert(password ? @"PeakSouls · Password" : @"PeakSouls · Steam Guard",message);
+        [a addTextFieldWithConfigurationHandler:^(UITextField *t) {
+            t.placeholder=password ? @"Password" : @"Code";
+            t.secureTextEntry=1;
+            t.autocorrectionType=1;
+            t.spellCheckingType=1;
+            t.autocapitalizationType=0;
+        }];
+        UITextField *field=a.textFields.firstObject;
+        PSAlertAddAction(a,@"Cancel",PSAlertActionCancel,^{
+            field.text=nil;
+            [s cancel];
+        });
+        PSAlertAddAction(a,password ? @"Sign in" : @"Submit",PSAlertActionDefault,^{
+            NSData *data=nil;
+            if (s->session && nowMS()<s->timeout)
+                data=password ? encrypt(&s->key,field.text) : [field.text.uppercaseString dataUsingEncoding:4];
+            field.text=nil;
+            if (!s->session) return;
+            if (!data.length) { [s fail:@"Input unavailable or expired."]; return; }
+            [s send:op secret:data];
+        });
+        [s->host presentViewController:a animated:1 completion:nil];
     }];
-    UITextField *field=a.textFields.firstObject;
-    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:1 handler:^(UIAlertAction *action){
-        (void)action;
-        field.text=nil;
-        [self cancel];
-    }]];
-    [a addAction:[UIAlertAction actionWithTitle:password ? @"Sign in" : @"Submit" style:0 handler:^(UIAlertAction *action){
-        (void)action;
-        NSData *data=nil;
-        if (self->session && nowMS()<self->timeout)
-            data=password ? encrypt(&self->key,field.text) : [field.text.uppercaseString dataUsingEncoding:4];
-        field.text=nil;
-        if (!self->session) return;
-        if (!data.length) { [self fail:@"Input unavailable or expired."]; return; }
-        [self send:op secret:data];
-    }]];
-    [self present:a];
 }
-- (void)passwordPrompt { [self prompt:PS_BEGIN]; }
-- (void)codePrompt { [self prompt:PS_CODE]; }
 - (void)reply:(NSData *)data status:(unsigned)status {
     job=0;
     uint64_t now=nowMS();
@@ -502,7 +512,7 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     case PS_KEY:
         if (!PSAuthKey(body,&key)) { [self fail:@"Invalid key reply."]; return; }
         timeout=nowMS()+90000;
-        [self passwordPrompt];
+        [self prompt:PS_BEGIN];
         break;
     case PS_BEGIN:
         if (!PSGuardBegin(&guard,status,body.p,body.n,nowMS())) {
@@ -510,23 +520,28 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
             return;
         }
         timeout=guard.deadline;
-        [host steamDidChange];
         if (guard.method==PS_DEVICE_CONFIRM) {
+            state=PSSteamGuardWaiting;
+            [host steamDidChange];
             notice=@"Open Steam Mobile. Approve only your own PeakSouls request, then return here within two minutes. PeakSouls will check Valve’s reply.";
             [self displayNotice];
-            waiting=1;
-        } else if (guard.method==PS_DIRECT) waiting=1;
-        else [self codePrompt];
+        } else if (guard.method==PS_DIRECT) {
+            state=PSSteamGuardWaiting;
+            [host steamDidChange];
+        } else {
+            [host steamDidChange];
+            [self prompt:PS_CODE];
+        }
         break;
     case PS_CODE:
-        waiting=1;
+        state=PSSteamGuardWaiting;
         timeout=guard.deadline;
         break;
     case PS_POLL: {
         uint64_t expected=guard.account;
         unsigned result=PSGuardReply(&guard,status,body.p,body.n,now);
         if (result==PS_GUARD_WAIT) {
-            waiting=1;
+            state=PSSteamGuardWaiting;
             timeout=guard.deadline;
             return;
         }
@@ -602,36 +617,24 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
         if (error) [self transportError:error operation:@"Send"];
         else if (op==PS_HELLO && self->guard.reconnected) {
             self->timeout=self->guard.deadline;
-            self->waiting=1;
+            self->state=PSSteamGuardWaiting;
         } else if (op==PS_HELLO && self->usingSaved) [self resumeSaved];
         else if (op==PS_HELLO) [self send:PS_KEY secret:nil];
         else [self receive];
     }];
 }
-- (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t
- willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
- completionHandler:(void (^)(NSURLRequest *))completion {
-    (void)s; (void)t; (void)response; (void)request;
-    completion(nil);
-}
 - (void)connect:(NSString *)name persist:(BOOL)persist {
-    if (session || !foreground) return;
+    if (state>=PSSteamAuthenticating || !foreground) return;
+    [self cancelTick];
     userDisconnected=0;
-    autoConnectPending=0;
     account=[name dataUsingEncoding:4];
     usingSaved=!name && persist && hasSaved;
     if (!usingSaved) [self clearCachedTicket];
     if (!usingSaved && (!account.length || account.length>64)) { [self finish:@"Check the Steam account name."]; return; }
     remember=persist;
-    NSURLSessionConfiguration *cfg=[NSURLSessionConfiguration ephemeralSessionConfiguration];
-    cfg.HTTPShouldSetCookies=0;
-    cfg.HTTPCookieStorage=nil;
-    cfg.URLCache=nil;
-    cfg.URLCredentialStorage=nil;
-    cfg.timeoutIntervalForRequest=180;
-    cfg.timeoutIntervalForResource=86400;
-    NSURLSession *attempt=[NSURLSession sessionWithConfiguration:cfg delegate:self delegateQueue:[NSOperationQueue mainQueue]];
+    NSURLSession *attempt=PSMakeSteamSession([NSOperationQueue mainQueue],1,180,86400);
     session=attempt;
+    state=PSSteamAuthenticating;
     [host steamDidChange];
     timeout=nowMS()+20000;
     if (usingSaved && cmHosts.count>0 && cmIndex<cmHosts.count) {
@@ -639,7 +642,7 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
         if (cmIndex>=cmHosts.count) cmIndex=0;
         address=[NSURL URLWithString:[NSString stringWithFormat:@"wss://%@/cmsocket/",server]];
         [self openSocket];
-        [self tick];
+        [self scheduleTick:0.4];
         return;
     }
     NSURL *url=[NSURL URLWithString:@"https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v1/?cellid=0&cmtype=websockets&realm=steamglobal&format=json"];
@@ -663,12 +666,12 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
         self->address=[NSURL URLWithString:[NSString stringWithFormat:@"wss://%@/cmsocket/",server]];
         [self openSocket];
     }] resume];
-    [self tick];
+    [self scheduleTick:0.4];
 }
 // The authentication service issues a client grant. Establish a separate
 // server-confirmed logon before displaying Online or requesting Scholar.
 - (void)startClient:(PSBytes)name grant:(PSBytes)grant {
-    if (!session || !socket || clientStarted) return;
+    if (!session || !socket || state>=PSSteamClientLogon) return;
     uint32_t instance;
     arc4random_buf(&instance,sizeof instance);
     PSFrame packet;
@@ -679,9 +682,8 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     account=nil;
     PSClearPrivate(&key,sizeof key);
     if (!data.mutableBytes) { [self finish:@"Could not prepare Steam logon."]; return; }
-    clientStarted=1;
-    waiting=0;
-    phase=0;
+    state=PSSteamClientLogon;
+    phase=pendingPrompt=0;
     notice=nil;
     timeout=nowMS()+30000;
     [host steamDidChange];
@@ -689,7 +691,7 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     NSURLSessionWebSocketMessage *msg=[[NSURLSessionWebSocketMessage alloc] initWithData:data];
     [task sendMessage:msg completionHandler:^(NSError *error) {
         PSClearPrivate(data.mutableBytes,(unsigned)data.length);
-        if (self->socket!=task || self->closing) return;
+        if (self->socket!=task || self->state==PSSteamDisconnecting) return;
         if (error) { [self clientError:error]; return; }
         [self receiveClient];
     }];
@@ -733,13 +735,13 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     // establishes that the remote endpoint is still responding.
     NSURLSessionWebSocketTask *task=socket;
     [task sendPingWithPongReceiveHandler:^(NSError *error) {
-        if (task!=self->socket || self->closing) return;
+        if (task!=self->socket || self->state==PSSteamDisconnecting) return;
         if (error) [self clientError:error];
         else self->liveUntil=nowMS()+4000*self->cm.heartbeat+30000;
     }];
 }
 - (void)command:(unsigned)action {
-    if (!cm.session || closing || !socket) return;
+    if (state!=PSSteamOnline || !socket) return;
     uint64_t request=0;
     if (action==PS_CM_LOOKUP || action==PS_CM_OWNERSHIP) {
         if (cm.query || (action==PS_CM_OWNERSHIP && (cm.ticketJob || cm.library!=PS_LIBRARY_LISTED))) return;
@@ -749,7 +751,7 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     }
     PSFrame packet;
     if (!PSCMCommand(&packet,&cm,action,request)) { [self finish:@"Steam session unavailable."]; return; }
-    if (action==PS_CM_DISCONNECT) { closing=1; userDisconnected=1; [self clearCachedTicket]; timeout=nowMS()+2000; }
+    if (action==PS_CM_DISCONNECT) { state=PSSteamDisconnecting; userDisconnected=1; [self clearCachedTicket]; timeout=nowMS()+2000; }
     if (action!=PS_CM_HEARTBEAT) [host steamDidChange];
     NSData *data=[NSData dataWithBytes:packet.data length:packet.n];
     NSURLSessionWebSocketTask *task=socket;
@@ -757,8 +759,8 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     [task sendMessage:msg completionHandler:^(NSError *error) {
         if (task!=self->socket) return;
         if (action==PS_CM_DISCONNECT) [self cancel];
-        else if (error && !self->closing) [self clientError:error];
-        else if (action==PS_CM_HEARTBEAT && !self->closing) [self probeClient];
+        else if (error && self->state!=PSSteamDisconnecting) [self clientError:error];
+        else if (action==PS_CM_HEARTBEAT && self->state!=PSSteamDisconnecting) [self probeClient];
     }];
 }
 - (void)checkOwnership {
@@ -767,7 +769,7 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
 - (void)serviceClient:(uint64_t)now {
     if (depotJob && now>=depotDeadline) [self cancelDepot];
     if (!foreground) return;
-    if (!cm.session) {
+    if (state==PSSteamClientLogon) {
         if (now>=timeout && ![self tryAutoReconnect:2.0])
             [self finish:@"Steam logon timed out. Tap Connect to retry."];
         return;
@@ -791,7 +793,7 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
 - (void)receiveClient {
     NSURLSessionWebSocketTask *task=socket;
     [task receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage *msg,NSError *error) {
-        if (task!=self->socket || self->closing) return;
+        if (task!=self->socket || self->state==PSSteamDisconnecting) return;
         if (error) { [self clientError:error]; return; }
         __block PSCM next=self->cm;
         __block unsigned reason=0;
@@ -817,7 +819,7 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
             if ((reason==16 || reason==20 || reason==48 || reason==35) && [self tryAutoReconnect:2.0])
                 return;
             [self finish:[NSString stringWithFormat:@"Steam %@ (result %u). %@",
-                self->cm.session ? @"ended the session" : @"declined client logon",reason,
+                self->state==PSSteamOnline ? @"ended the session" : @"declined client logon",reason,
                 self->usingSaved ? @"If the saved sign-in expired, remove it and sign in again." : @"Tap Connect to retry."]];
             return;
         }
@@ -831,6 +833,7 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
         uint64_t now=nowMS();
         if (alive) self->liveUntil=now+4000*(next.heartbeat ? next.heartbeat : 15)+30000;
         if (connected) {
+            self->state=PSSteamOnline;
             self->reconnectAttempts=0;
             self->nextBeat=now+1000*(next.heartbeat ? next.heartbeat : 15);
             if (self->cached.steamId!=next.user) [self clearCachedTicket];
@@ -843,11 +846,11 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
             [self updateOwnership];
             [self->host steamDidChange];
         }
-        if (self->socket==task && !self->closing) [self receiveClient];
+        if (self->socket==task && self->state!=PSSteamDisconnecting) [self receiveClient];
     }];
 }
 - (void)show {
-    if (!host || host.presentedViewController || !foreground || closing) return;
+    if (!host || host.presentedViewController || !foreground || state==PSSteamDisconnecting) return;
     if (self.busy) { [self cancel]; return; }
     int lookup=SecItemCopyMatching((__bridge CFDictionaryRef)item(),0);
     if (!self.online && lookup && lookup!=errSecItemNotFound) {
@@ -863,22 +866,19 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
     } else {
         message=@"Connect to Steam and check for Scholar in your library. Remember saves your sign-in in this iPhone’s Keychain.";
     }
-    UIAlertController *a=[UIAlertController alertControllerWithTitle:@"PeakSouls · Steam" message:message preferredStyle:1];
+    UIAlertController *a=PSMakeAlert(@"PeakSouls · Steam",message);
     if (self.online) {
-        if (!cm.query) [a addAction:[UIAlertAction actionWithTitle:@"Refresh library" style:0 handler:^(UIAlertAction *action){
-            (void)action;
+        if (!cm.query) PSAlertAddAction(a,@"Refresh library",PSAlertActionDefault,^{
             [self clearCachedTicket];
             [self command:PS_CM_LOOKUP];
-        }]];
-        [a addAction:[UIAlertAction actionWithTitle:@"Disconnect" style:0 handler:^(UIAlertAction *action){
-            (void)action;
+        });
+        PSAlertAddAction(a,@"Disconnect",PSAlertActionDefault,^{
             [self command:PS_CM_DISCONNECT];
-        }]];
+        });
     } else if (hasSaved) {
-        [a addAction:[UIAlertAction actionWithTitle:@"Connect" style:0 handler:^(UIAlertAction *action) {
-            (void)action;
+        PSAlertAddAction(a,@"Connect",PSAlertActionDefault,^{
             [self connect:nil persist:1];
-        }]];
+        });
     } else {
         [a addTextFieldWithConfigurationHandler:^(UITextField *field) {
             field.placeholder=@"Steam account name";
@@ -888,26 +888,24 @@ static int visitMessages(PSBytes input,unsigned depth,int (^visit)(PSBytes)) {
         }];
         UITextField *field=a.textFields.firstObject;
         for (int i=0;i<2;i++) {
-            [a addAction:[UIAlertAction actionWithTitle:i ? @"Connect and remember" : @"Connect once" style:0 handler:^(UIAlertAction *action) {
-                (void)action;
+            PSAlertAddAction(a,i ? @"Connect and remember" : @"Connect once",PSAlertActionDefault,^{
                 NSString *name=field.text;
                 field.text=nil;
                 if (name.length) [self connect:name persist:i!=0];
                 else [self finish:@"Enter a Steam account name."];
-            }]];
+            });
         }
     }
     if (hasSaved) {
-        [a addAction:[UIAlertAction actionWithTitle:@"Remove saved sign-in" style:2 handler:^(UIAlertAction *action) {
-            (void)action;
+        PSAlertAddAction(a,@"Remove saved sign-in",PSAlertActionDestructive,^{
             int err=SecItemDelete((__bridge CFDictionaryRef)item());
             self->hasSaved=err && err!=errSecItemNotFound;
             self->userDisconnected=1;
             [self clearCachedTicket];
             [self finish:self->hasSaved ? @"Could not remove the saved sign-in." : @"Disconnected. Saved sign-in removed from this iPhone."];
-        }]];
+        });
     }
-    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:1 handler:nil]];
-    [self present:a];
+    PSAlertAddAction(a,@"Cancel",PSAlertActionCancel,nil);
+    [host presentViewController:a animated:1 completion:nil];
 }
 @end

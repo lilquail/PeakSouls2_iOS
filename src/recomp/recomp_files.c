@@ -287,10 +287,7 @@ static void open_guest_file(CPU *c,const char *name) {
     }
     PSMutex *fl=(PSMutex *)calloc(1,sizeof(PSMutex));
     if (!fl) {
-        if (fp) fclose(fp);
-#ifndef _WIN32
-        else if (fd >= 0) close(fd);
-#endif
+        ps_destroy_file_resources((PSFileResources){ fp, fd, NULL, NULL });
         *cur_last_error(c)=8;
         return;
     }
@@ -317,12 +314,7 @@ static void open_guest_file(CPU *c,const char *name) {
     GuestHandle *gh=ps_get_handle_locked(h);
     if (!gh) {
         ps_mutex_unlock(&g_sync_lock);
-        ps_mutex_destroy(fl);
-        free(fl);
-        if (fp) fclose(fp);
-#ifndef _WIN32
-        else if (fd >= 0) close(fd);
-#endif
+        ps_destroy_file_resources((PSFileResources){ fp, fd, fl, NULL });
         *cur_last_error(c)=4;
         return;
     }
@@ -523,17 +515,15 @@ void I_kernel32_dll_FindClose(CPU *c) {
     ps_mutex_unlock(&g_sync_lock);
 }
 
-void ps_destroy_file_resources(FILE *fp, int fd, PSMutex *fl, uint8_t *ra_buf) {
-    if (fp) fclose(fp);
+void ps_destroy_file_resources(PSFileResources res) {
+    if (res.fp) fclose(res.fp);
 #ifndef _WIN32
-    else if (fd >= 0) close(fd);
-#else
-    (void)fd;
+    else if (res.fd >= 0) close(res.fd);
 #endif
-    free(ra_buf);
-    if (fl) {
-        ps_mutex_destroy(fl);
-        free(fl);
+    free(res.ra_buf);
+    if (res.file_lock) {
+        ps_mutex_destroy(res.file_lock);
+        free(res.file_lock);
     }
 }
 
@@ -557,10 +547,7 @@ static GuestHandle *pin_file_handle(uint64_t handle, FILE **out_fp, int *out_fd,
 
 static void unpin_file_handle(GuestHandle *gh, uint64_t ovl, uint32_t io_count,
                               uint32_t io_error, uint64_t new_size) {
-    FILE *fp_close = NULL;
-    int fd_close = -1;
-    PSMutex *fl_close = NULL;
-    uint8_t *ra_close = NULL;
+    PSFileResources res = { .fd = -1 };
     PSCond *woken[PS_WAKE_BATCH_MAX];
     unsigned nwoken = 0;
     ps_mutex_lock(&g_sync_lock);
@@ -568,21 +555,12 @@ static void unpin_file_handle(GuestHandle *gh, uint64_t ovl, uint32_t io_count,
     if (ovl) nwoken = complete_io_locked(ovl, io_count, io_error, woken);
     if (gh->io_active > 0) gh->io_active--;
     if (gh->close_pending && gh->io_active == 0) {
-        fp_close = gh->fp;
-        fd_close = gh->fd;
-        fl_close = gh->file_lock;
-        ra_close = gh->ra_buf;
-        gh->fp = NULL;
-        gh->file_lock = NULL;
-        gh->ra_buf = NULL;
-        gh->ra_len = 0;
-        gh->fd = -1;
-        gh->close_pending = 0;
+        res = ps_detach_file_resources_locked(gh);
         gh->kind = H_FREE;
     }
     ps_mutex_unlock(&g_sync_lock);
     ps_signal_collected(woken, nwoken);
-    ps_destroy_file_resources(fp_close, fd_close, fl_close, ra_close);
+    ps_destroy_file_resources(res);
 }
 
 
@@ -641,8 +619,7 @@ void I_kernel32_dll_ReadFile(CPU *c) {
         int64_t saved_pos = -1;
         if (ovl) {
             saved_pos = file_seek64(fp, 0, SEEK_CUR);
-            uint64_t off = (uint64_t)rd32(ovl + 16) | ((uint64_t)rd32(ovl + 20) << 32);
-            file_seek64(fp, (int64_t)off, SEEK_SET);
+            file_seek64(fp, (int64_t)rd64(ovl + 16), SEEK_SET);
         }
         got = fread(dst, 1, req, fp);
         if (ovl && saved_pos >= 0) file_seek64(fp, saved_pos, SEEK_SET);
@@ -744,38 +721,32 @@ void I_kernel32_dll_FlushFileBuffers(CPU *c) {
     c->rax = ok;
 }
 
-void I_kernel32_dll_SetFilePointer(CPU *c) {
+static int64_t seek_file_handle(uint64_t handle, int64_t dist, uint64_t move_method) {
     FILE *fp = NULL;
     PSMutex *fl = NULL;
-    GuestHandle *gh = pin_file_handle(c->rcx, &fp, NULL, &fl, NULL, NULL);
-    if (!gh) { c->rax = 0xffffffffULL; return; }
-    int32_t lo = (int32_t)c->rdx;
-    int64_t dist = lo;
-    if (c->r8) {
-        int32_t hi = (int32_t)rd32(c->r8);
-        dist = (int64_t)(((uint64_t)(uint32_t)hi << 32) | (uint32_t)lo);
-    }
-    int whence = (c->r9 == 1) ? SEEK_CUR : (c->r9 == 2 ? SEEK_END : SEEK_SET);
+    GuestHandle *gh = pin_file_handle(handle, &fp, NULL, &fl, NULL, NULL);
+    if (!gh) return -1;
+    int whence = (move_method == 1) ? SEEK_CUR : (move_method == 2 ? SEEK_END : SEEK_SET);
     if (fl) ps_mutex_lock(fl);
     int64_t pos = ps_seek_guest_file(gh, dist, whence);
     if (fl) ps_mutex_unlock(fl);
     unpin_file_handle(gh, 0, 0, 0, 0);
+    return pos;
+}
+
+void I_kernel32_dll_SetFilePointer(CPU *c) {
+    int32_t lo = (int32_t)c->rdx;
+    int64_t dist = c->r8
+        ? (int64_t)(((uint64_t)rd32(c->r8) << 32) | (uint32_t)lo)
+        : (int64_t)lo;
+    int64_t pos = seek_file_handle(c->rcx, dist, c->r9);
     if (pos < 0) { c->rax = 0xffffffffULL; return; }
     if (c->r8) wr32(c->r8, (uint32_t)((uint64_t)pos >> 32));
     c->rax = (uint32_t)pos;
 }
 
 void I_kernel32_dll_SetFilePointerEx(CPU *c) {
-    FILE *fp = NULL;
-    PSMutex *fl = NULL;
-    GuestHandle *gh = pin_file_handle(c->rcx, &fp, NULL, &fl, NULL, NULL);
-    if (!gh) { c->rax = 0; return; }
-    int64_t dist = (int64_t)c->rdx;
-    int whence = (c->r9 == 1) ? SEEK_CUR : (c->r9 == 2 ? SEEK_END : SEEK_SET);
-    if (fl) ps_mutex_lock(fl);
-    int64_t pos = ps_seek_guest_file(gh, dist, whence);
-    if (fl) ps_mutex_unlock(fl);
-    unpin_file_handle(gh, 0, 0, 0, 0);
+    int64_t pos = seek_file_handle(c->rcx, (int64_t)c->rdx, c->r9);
     if (pos < 0) { c->rax = 0; return; }
     if (c->r8) wr64(c->r8, (uint64_t)pos);
     c->rax = 1;
@@ -784,9 +755,12 @@ void I_kernel32_dll_SetFilePointerEx(CPU *c) {
 void I_kernel32_dll_GetFileAttributesW(CPU *c) {
     char wpath[1024], hpath[1024];
     w16_to_utf8(c->rcx, wpath, sizeof wpath);
-    ps_resolve_guest_path(wpath, hpath, sizeof hpath);
     struct stat st;
-    if (stat(hpath, &st) != 0) { *cur_last_error(c) = 2; c->rax = 0xffffffffULL; return; }
+    if (!ps_resolve_guest_path(wpath, hpath, sizeof hpath) || stat(hpath, &st) != 0) {
+        *cur_last_error(c) = 2;
+        c->rax = 0xffffffffULL;
+        return;
+    }
     c->rax = (st.st_mode & S_IFDIR) ? 0x10 : 0x80;
     if (!(st.st_mode&0200)) c->rax=1;
 }
@@ -794,9 +768,12 @@ void I_kernel32_dll_GetFileAttributesW(CPU *c) {
 void I_kernel32_dll_GetFileAttributesExW(CPU *c) {
     char wpath[1024], hpath[1024];
     w16_to_utf8(c->rcx, wpath, sizeof wpath);
-    ps_resolve_guest_path(wpath, hpath, sizeof hpath);
     struct stat st;
-    if (stat(hpath, &st) != 0 || !c->r8) { *cur_last_error(c) = 2; c->rax = 0; return; }
+    if (!c->r8 || !ps_resolve_guest_path(wpath, hpath, sizeof hpath) || stat(hpath, &st) != 0) {
+        *cur_last_error(c) = 2;
+        c->rax = 0;
+        return;
+    }
     memset((void *)(uintptr_t)c->r8, 0, 36);
     wr32(c->r8,(st.st_mode&S_IFDIR)?16:((st.st_mode&0200)?128:1));
     wr64(c->r8+4,FILETIME_EPOCH+(uint64_t)st.st_ctime*10000000ULL);

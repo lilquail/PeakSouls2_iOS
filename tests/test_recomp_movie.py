@@ -6,24 +6,24 @@ import subprocess
 import tempfile
 import unittest
 
+from tests import _build
 from tools import config
 
-ROOT = config.ROOT
-CLANG = config.find_clang()
 
-
-@unittest.skipUnless(os.name == "nt" and CLANG, "Windows LLVM required")
+@unittest.skipUnless(os.name == "nt" and _build.CLANG, "Windows LLVM required")
 class MovieController(unittest.TestCase):
     def test_scene_controls_movie_before_game_surface_exists(self):
         # Inspect the compiled iOS handler. A Steam Guard switch can happen
         # with neither a game surface nor an AudioQueue. Both activation edges
         # must reach the movie clock before any game-dependent branch.
         ir = subprocess.check_output([
-            CLANG, "-target", config.TARGET_IOS, "-ffreestanding", "-fblocks", "-fobjc-arc",
-            "-Oz", "-std=gnu11", "-Isrc/drm", "-Isrc/graphics", "-Isrc/audio", "-Isrc/ios",
-            "-Isrc/recomp", "-DPS_AOT=1", '-DPS_DEVICE_TEST="Test"', '-DBUILD_ID="Fixture"',
-            "-S", "-emit-llvm", "src/ios/App.m", "-o", "-",
-        ], cwd=ROOT, text=True, encoding="utf-8")
+            _build.CLANG, "-target", config.TARGET_IOS, "-ffreestanding", "-fblocks", "-fobjc-arc",
+            "-Oz", "-std=gnu11",
+            f"-I{config.SRC_DRM}", f"-I{config.SRC_GRAPHICS}", f"-I{config.SRC_AUDIO}",
+            f"-I{config.SRC_IOS}", f"-I{config.SRC_RECOMP}",
+            "-DPS_AOT=1", '-DPS_DEVICE_TEST="Test"', '-DBUILD_ID="Fixture"',
+            "-S", "-emit-llvm", config.SRC_IOS / "App.m", "-o", "-",
+        ], cwd=config.ROOT, text=True, encoding="utf-8")
         handler = re.search(r'^define [^\n]*PSController setSceneActive:\][^\n]*\n(.*?)^\}', ir, re.M | re.S)
         self.assertIsNotNone(handler)
         entry = handler.group(1).split("  br ", 1)[0]
@@ -32,7 +32,7 @@ class MovieController(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("PEAKSOULS_TEST_GAME"), "Set PEAKSOULS_TEST_GAME to a matching Game directory")
     def test_prologue(self):
         game = Path(os.environ["PEAKSOULS_TEST_GAME"]).resolve()
-        build = ROOT / "build/recomp"
+        build = config.BUILD / "recomp"
         objects = (build / "windows/objs.rsp").read_text(encoding="utf-8").splitlines()
         # Redirect only the controller's calls. The real implementations stay in
         # the link and neither the generated sources nor the IPA are changed.
@@ -43,19 +43,22 @@ class MovieController(unittest.TestCase):
         text = unit.read_text(encoding="utf-8")
         for addr in hooks:
             self.assertIn(f"F_{addr}(c)", text)
-        flags = ["-std=gnu11", "-Ithird_party/recomp-framework/win64/runtime",
-                 "-Isrc/recomp", "-Ibuild/recomp/gen"]
+        includes = (config.FW_RT, config.SRC_RECOMP, config.GEN_DIR)
         with tempfile.TemporaryDirectory() as folder:
             out = Path(folder)
             rsp = out / "movie.rsp"
             rsp.write_text("\n".join(obj for obj in objects
                                      if Path(obj.strip('"')).stem not in ("recomp_main", unit.stem)) + "\n",
                            encoding="utf-8")
-            controller = out / "controller.obj"
-            subprocess.run([CLANG, *flags, "-O0", "-include", "src/recomp/movie_calls.h",
-                            "-c", unit, "-o", controller], cwd=ROOT, check=True)
-            exe = out / "movie.exe"
-            subprocess.run([CLANG, *flags, "-O1", "-fuse-ld=lld",
-                            "-Wl,/BASE:0x10000000,/DYNAMICBASE:NO,/STACK:67108864",
-                            "tests/recomp_movie.c", controller, f"@{rsp}", "-o", exe], cwd=ROOT, check=True)
+            controller = _build.compile_host(
+                (unit,), out / "controller.obj", cwd=config.ROOT,
+                std="gnu11", opt="-O0", werror=False, includes=includes,
+                extra=("-include", config.SRC_RECOMP / "movie_calls.h", "-c"),
+            )
+            exe = _build.compile_host(
+                (config.ROOT / "tests/recomp_movie.c", controller, f"@{rsp}"),
+                out / "movie.exe", cwd=config.ROOT,
+                std="gnu11", opt="-O1", lld=True, werror=False, includes=includes,
+                extra=("-Wl,/BASE:0x10000000,/DYNAMICBASE:NO,/STACK:67108864",),
+            )
             subprocess.run([exe, game, game / "DarkSoulsII.exe"], cwd=out, check=True, timeout=20)

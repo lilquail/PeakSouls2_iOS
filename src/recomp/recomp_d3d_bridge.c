@@ -3,9 +3,11 @@
 
 // ---------------- D3D11 / DXGI COM bridge integration ----------------
 
+#ifndef __APPLE__
 // Fallback headless runtime is allocated lazily only when no external renderer
-// (e.g. PSMetalD3D11 on iOS) is installed, keeping iOS BSS lean.
+// is installed (host bring-up and unit tests).
 static PSD3D11Runtime *g_d3d_rt_owned;
+#endif
 PSD3D11Runtime *g_d3d_rt_ptr;
 PSD3D11ComBridge g_d3d_bridge;
 uint8_t *g_d3d_obj_mem;
@@ -87,14 +89,7 @@ int PSRecompCameraJitterXY(uint64_t cam_va, float *jx_out, float *jy_out) {
 }
 
 uint8_t PSRecompVelocityGate(int inner, uint8_t stock_enabled) {
-    PSMetalTemporalState *st = ps_temporal_state();
-    if (inner) {
-        if (stock_enabled) st->stats.gateInnerOpen++;
-        else st->stats.gateInnerClosed++;
-    } else {
-        if (stock_enabled) st->stats.gateOuterOpen++;
-        else st->stats.gateOuterClosed++;
-    }
+    (void)inner;
     // Respect Scholar's history and allocation gates. The renderer only
     // consumes object motion captured during the current frame.
     return stock_enabled;
@@ -133,7 +128,11 @@ void PSRecompMissingQuery(CPU *c, int poll) {
 }
 
 void PSRecompSetD3D11Runtime(void *ps_d3d11_runtime) {
+#ifndef __APPLE__
     g_d3d_rt_ptr = ps_d3d11_runtime ? (PSD3D11Runtime *)ps_d3d11_runtime : g_d3d_rt_owned;
+#else
+    g_d3d_rt_ptr = (PSD3D11Runtime *)ps_d3d11_runtime;
+#endif
     g_ps_ui_wide = (g_d3d_rt_ptr && PSUIWide(g_d3d_rt_ptr->display_width, g_d3d_rt_ptr->display_height)) ? 1u : 0u;
 }
 
@@ -249,31 +248,21 @@ int ps_recomp_d3d_unknown_call(CPU *c, uint64_t target) {
 // ---------------- D3D11.DLL & DXGI.DLL (wired to PSD3D11ComBridge!) ----------------
 
 void I_dxgi_dll_CreateDXGIFactory(CPU *c) {
-    if (!g_d3d_com_mapped) { c->rax=0x8007000eu; return; }
+    if (!g_d3d_com_mapped) { c->rax = 0x8007000eu; return; }
     PSRecompLog("[recomp/dxgi] CreateDXGIFactory(riid=0x%llx, ppFactory=0x%llx)\n",
                 (unsigned long long)c->rcx, (unsigned long long)c->rdx);
-    uint64_t regs[16] = {
-        c->rax, c->rcx, c->rdx, c->rbx, c->rsp, c->rbp, c->rsi, c->rdi,
-        c->r8,  c->r9,  c->r10, c->r11, c->r12, c->r13, c->r14, c->r15
-    };
     ps_fast_lock(&g_d3d_lock);
-    PSD3D11ComCreateDXGIFactory(&g_d3d_bridge, regs);
+    PSD3D11ComCreateDXGIFactory(&g_d3d_bridge, &c->rax);
     ps_fast_unlock(&g_d3d_lock);
-    c->rax = regs[PS_X64_RAX];
 }
 
 void I_d3d11_dll_D3D11CreateDevice(CPU *c) {
-    if (!g_d3d_com_mapped) { c->rax=0x8007000eu; return; }
+    if (!g_d3d_com_mapped) { c->rax = 0x8007000eu; return; }
     PSRecompLog("[recomp/d3d11] D3D11CreateDevice(adapter=0x%llx, driver=%u, flags=0x%x)\n",
                 (unsigned long long)c->rcx, (unsigned)c->rdx, (unsigned)c->r9);
-    uint64_t regs[16] = {
-        c->rax, c->rcx, c->rdx, c->rbx, c->rsp, c->rbp, c->rsi, c->rdi,
-        c->r8,  c->r9,  c->r10, c->r11, c->r12, c->r13, c->r14, c->r15
-    };
     ps_fast_lock(&g_d3d_lock);
-    PSD3D11ComD3D11CreateDevice(&g_d3d_bridge, regs);
+    PSD3D11ComD3D11CreateDevice(&g_d3d_bridge, &c->rax);
     ps_fast_unlock(&g_d3d_lock);
-    c->rax = regs[PS_X64_RAX];
 }
 
 

@@ -18,4 +18,25 @@ static inline int ps_is_bc_format(uint32_t dxgi_fmt) {
     return dxgi_fmt >= 70u && dxgi_fmt <= 78u;
 }
 
+static inline unsigned char ps_ascii_lower(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
+static inline int ps_ascii_casecmp(const char *a, const char *b) {
+    for (;;) {
+        unsigned char ca = ps_ascii_lower((unsigned char)*a++);
+        unsigned char cb = ps_ascii_lower((unsigned char)*b++);
+        if (ca != cb || !ca) return (int)ca - (int)cb;
+    }
+}
+
+static inline int ps_ascii_ncasecmp(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ca = ps_ascii_lower((unsigned char)a[i]);
+        unsigned char cb = ps_ascii_lower((unsigned char)b[i]);
+        if (ca != cb || !ca) return (int)ca - (int)cb;
+    }
+    return 0;
+}
+
 #endif

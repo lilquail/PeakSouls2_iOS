@@ -77,8 +77,6 @@ extern Class NSClassFromString(NSString *aClassName);
 @property(readonly) const char *UTF8String;
 @property(readonly) const char *fileSystemRepresentation;
 @property(readonly) NSString *uppercaseString;
-- (BOOL)getCString:(char *)buffer maxLength:(NSUInteger)size encoding:(NSUInteger)encoding;
-- (NSUInteger)lengthOfBytesUsingEncoding:(NSUInteger)encoding;
 - (BOOL)hasSuffix:(NSString *)suffix;
 - (NSData *)dataUsingEncoding:(NSUInteger)encoding;
 - (BOOL)isEqualToString:(NSString *)s;
@@ -95,7 +93,6 @@ extern Class NSClassFromString(NSString *aClassName);
 @interface NSError : NSObject
 @property(readonly) NSInteger code;
 @property(readonly) NSString *domain;
-@property(readonly) NSString *localizedDescription;
 @end
 @class NSURL;
 @interface NSData : NSObject
@@ -114,9 +111,7 @@ extern Class NSClassFromString(NSString *aClassName);
 enum { NSOperationQueuePriorityVeryHigh = 8 };
 @interface NSOperation : NSObject
 @property NSInteger queuePriority;
-- (BOOL)isFinished;
 - (BOOL)isCancelled;
-- (void)waitUntilFinished;
 - (void)main;
 @end
 @interface NSOperationQueue : NSObject
@@ -159,6 +154,11 @@ extern NSString *const NSKernAttributeName;
 - (id)objectAtIndexedSubscript:(NSUInteger)i;
 - (NSString *)componentsJoinedByString:(NSString *)separator;
 @end
+@interface NSSet : NSObject
+- (id)anyObject;
+- (BOOL)containsObject:(id)anObject;
+- (NSArray *)allObjects;
+@end
 @interface NSException : NSObject
 @property(readonly) NSString *name;
 @property(readonly) NSString *reason;
@@ -179,11 +179,17 @@ extern void NSSetUncaughtExceptionHandler(void (*handler)(NSException *exception
 @end
 enum { NSURLBookmarkCreationMinimalBookmark=1<<9, NSURLBookmarkResolutionWithoutUI=1<<8 };
 @interface NSURL : NSObject
++ (instancetype)URLWithString:(NSString *)s;
 @property(readonly) BOOL isFileURL;
 @property(readonly) const char *fileSystemRepresentation;
+@property(readonly) NSString *path;
+@property(readonly) NSURL *URLByDeletingLastPathComponent;
+@property(readonly) NSURL *URLByResolvingSymlinksInPath;
 - (NSURL *)URLByAppendingPathComponent:(NSString *)name isDirectory:(BOOL)isDirectory;
 - (BOOL)startAccessingSecurityScopedResource;
 - (void)stopAccessingSecurityScopedResource;
+- (BOOL)setResourceValue:(id)value forKey:(NSString *)name error:(NSError **)error;
+- (BOOL)getResourceValue:(id *)value forKey:(NSString *)name error:(NSError **)error;
 - (NSData *)bookmarkDataWithOptions:(NSUInteger)options includingResourceValuesForKeys:(NSArray *)keys
                        relativeToURL:(NSURL *)url error:(NSError **)error;
 + (NSURL *)URLByResolvingBookmarkData:(NSData *)data options:(NSUInteger)options relativeToURL:(NSURL *)url
@@ -200,11 +206,6 @@ enum { NSURLBookmarkCreationMinimalBookmark=1<<9, NSURLBookmarkResolutionWithout
 - (BOOL)removeItemAtURL:(NSURL *)url error:(NSError **)error;
 @end
 enum { NSDocumentDirectory=9, NSApplicationSupportDirectory=14, NSUserDomainMask=1 };
-@interface NSURL (PSInstallURL)
-@property(readonly) NSString *path;
-@property(readonly) NSURL *URLByDeletingLastPathComponent;
-@property(readonly) NSURL *URLByResolvingSymlinksInPath;
-@end
 @interface UIApplication : NSObject
 + (instancetype)sharedApplication;
 @property(getter=isIdleTimerDisabled) BOOL idleTimerDisabled;
@@ -220,7 +221,6 @@ enum { NSDocumentDirectory=9, NSApplicationSupportDirectory=14, NSUserDomainMask
 - (void)lock;
 - (void)unlock;
 - (void)wait;
-- (void)signal;
 - (void)broadcast;
 @end
 @interface NSMutableData : NSData
@@ -245,7 +245,6 @@ extern void CGContextRestoreGState(CGContextRef);
 typedef struct CGColorSpace *CGColorSpaceRef;
 typedef struct CGGradient *CGGradientRef;
 extern CGColorSpaceRef CGColorSpaceCreateDeviceRGB(void);
-extern void CGColorSpaceRelease(CGColorSpaceRef);
 extern CGGradientRef CGGradientCreateWithColorComponents(CGColorSpaceRef,const CGFloat *,const CGFloat *,NSUInteger);
 extern void CGGradientRelease(CGGradientRef);
 extern void CGContextDrawLinearGradient(CGContextRef,CGGradientRef,CGPoint,CGPoint,unsigned);
@@ -271,7 +270,6 @@ extern void CGContextSetShouldAntialias(CGContextRef,_Bool);
 @interface UIColor : NSObject
 + (instancetype)colorWithRed:(CGFloat)r green:(CGFloat)g blue:(CGFloat)b alpha:(CGFloat)a;
 + (instancetype)clearColor;
-- (UIColor *)colorWithAlphaComponent:(CGFloat)alpha;
 @end
 @interface UIFont : NSObject
 + (instancetype)systemFontOfSize:(CGFloat)size weight:(CGFloat)weight;
@@ -330,7 +328,6 @@ extern void CGContextSetShouldAntialias(CGContextRef,_Bool);
 @end
 @interface UIScrollView : UIView
 @property CGSize contentSize;
-@property UIEdgeInsets contentInset;
 @property BOOL showsVerticalScrollIndicator;
 @property BOOL alwaysBounceVertical;
 @end
@@ -360,12 +357,10 @@ extern void CGContextSetShouldAntialias(CGContextRef,_Bool);
 - (void)addTarget:(id)target action:(SEL)action forControlEvents:(NSUInteger)events;
 - (void)sendActionsForControlEvents:(NSUInteger)controlEvents;
 - (BOOL)beginTrackingWithTouch:(UITouch *)touch withEvent:(id)event;
-- (BOOL)continueTrackingWithTouch:(UITouch *)touch withEvent:(id)event;
 - (void)endTrackingWithTouch:(UITouch *)touch withEvent:(id)event;
 - (void)cancelTrackingWithEvent:(id)event;
 @property(nonatomic, getter=isEnabled) BOOL enabled;
 @property(nonatomic, getter=isHighlighted) BOOL highlighted;
-@property(nonatomic, getter=isSelected) BOOL selected;
 @end
 @interface UISlider : UIControl
 @property float minimumValue;
@@ -393,16 +388,12 @@ extern void CGContextSetShouldAntialias(CGContextRef,_Bool);
 - (void)impactOccurred;
 @end
 @interface UIBarButtonItem : NSObject
-- (instancetype)initWithImage:(UIImage *)image style:(NSInteger)style target:(id)target action:(SEL)action;
-- (instancetype)initWithTitle:(NSString *)title style:(NSInteger)style target:(id)target action:(SEL)action;
 - (instancetype)initWithBarButtonSystemItem:(NSInteger)systemItem target:(id)target action:(SEL)action;
 @property(strong) UIColor *tintColor;
 @end
 @interface UINavigationItem : NSObject
 @property(copy) NSString *title;
-@property(strong) UIBarButtonItem *leftBarButtonItem;
 @property(strong) UIBarButtonItem *rightBarButtonItem;
-@property(copy) NSArray *rightBarButtonItems;
 @end
 @interface UISheetPresentationControllerDetent : NSObject
 + (instancetype)mediumDetent;
@@ -421,7 +412,6 @@ extern void CGContextSetShouldAntialias(CGContextRef,_Bool);
 @property NSInteger modalPresentationStyle;
 - (void)viewDidLoad;
 - (void)viewDidLayoutSubviews;
-- (void)viewDidAppear:(BOOL)animated;
 - (void)presentViewController:(UIViewController *)controller animated:(BOOL)animated completion:(void (^)(void))completion;
 - (void)dismissViewControllerAnimated:(BOOL)animated completion:(void (^)(void))block;
 - (void)setNeedsUpdateOfSupportedInterfaceOrientations;
@@ -483,8 +473,6 @@ enum {
     NSTextAlignmentCenter = 1,
     NSTextAlignmentRight = 2,
     UIInterfaceOrientationMaskPortrait = 1 << 1,
-    UIInterfaceOrientationMaskLandscapeRight = 1 << 3,
-    UIInterfaceOrientationMaskLandscapeLeft = 1 << 4,
     UIInterfaceOrientationMaskLandscape = (1 << 3) | (1 << 4),
     UIInterfaceOrientationMaskAllButUpsideDown = (1 << 1) | (1 << 3) | (1 << 4),
     UIRectEdgeNone = 0,
@@ -544,10 +532,8 @@ enum {
     MTLStoreActionDontCare               = 0,
     MTLStoreActionStore                  = 1,
     MTLStoreActionUnknown                = 4,
-    MTLCommandBufferStatusCompleted      = 4,
     MTLCommandBufferStatusError          = 5,
     MTLPrimitiveTypeTriangle             = 3,
-    MTLCompareFunctionLess               = 1,
     MTLIndexTypeUInt16                   = 0,
     MTLIndexTypeUInt32                   = 1,
     MTLCullModeNone                      = 0,
@@ -576,7 +562,6 @@ enum {
 
     MTLSamplerMinMagFilterNearest        = 0,
     MTLSamplerMinMagFilterLinear         = 1,
-    MTLSamplerMipFilterNotMipmapped      = 0,
     MTLSamplerMipFilterNearest           = 1,
     MTLSamplerMipFilterLinear            = 2,
     MTLSamplerAddressModeClampToEdge     = 0,
@@ -604,8 +589,6 @@ enum {
      mipmapLevel:(NSUInteger)level;
 @end
 @interface MTLTextureDescriptor : NSObject
-+ (instancetype)texture2DDescriptorWithPixelFormat:(NSUInteger)format width:(NSUInteger)width
-                                           height:(NSUInteger)height mipmapped:(BOOL)mipmapped;
 @property NSUInteger textureType;
 @property NSUInteger pixelFormat;
 @property NSUInteger width;
@@ -653,10 +636,7 @@ enum {
 - (id<MTLFunction>)newFunctionWithName:(NSString *)name;
 @end
 @protocol MTLRenderPipelineState @end
-@protocol MTLComputePipelineState
-@property(readonly) NSUInteger maxTotalThreadsPerThreadgroup;
-@property(readonly) NSUInteger threadExecutionWidth;
-@end
+@protocol MTLComputePipelineState @end
 @protocol MTLComputeCommandEncoder
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)state;
 - (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index;
@@ -793,7 +773,6 @@ enum {
                   indexBuffer:(id<MTLBuffer>)indices indexBufferOffset:(NSUInteger)offset
                 instanceCount:(NSUInteger)instances baseVertex:(NSInteger)base baseInstance:(NSUInteger)first;
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state;
-- (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index;
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index;
 - (void)drawPrimitives:(NSUInteger)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count;
 - (void)drawPrimitives:(NSUInteger)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count
@@ -846,7 +825,6 @@ enum {
 @property(readonly) NSString *name;
 @end
 @protocol MTLFXTemporalScaler;
-@protocol MTLFence;
 @interface MTLFXTemporalScalerDescriptor : NSObject
 @property(nonatomic) NSUInteger colorTextureFormat;
 @property(nonatomic) NSUInteger depthTextureFormat;
@@ -861,27 +839,21 @@ enum {
 @property(nonatomic, getter=isInputContentPropertiesEnabled) BOOL inputContentPropertiesEnabled;
 @property(nonatomic) float inputContentMinScale;
 @property(nonatomic) float inputContentMaxScale;
-@property(nonatomic, getter=isReactiveMaskTextureEnabled) BOOL reactiveMaskTextureEnabled;
-@property(nonatomic) NSUInteger reactiveMaskTextureFormat;
 - (id<MTLFXTemporalScaler>)newTemporalScalerWithDevice:(id<MTLDevice>)device;
 + (BOOL)supportsDevice:(id<MTLDevice>)device;
 + (float)supportedInputContentMinScaleForDevice:(id<MTLDevice>)device;
 + (float)supportedInputContentMaxScaleForDevice:(id<MTLDevice>)device;
 @end
 @protocol MTLFXTemporalScaler
-@property(readonly, nonatomic) NSUInteger colorTextureUsage;
 @property(readonly, nonatomic) NSUInteger depthTextureUsage;
 @property(readonly, nonatomic) NSUInteger motionTextureUsage;
 @property(readonly, nonatomic) NSUInteger outputTextureUsage;
-@property(readonly, nonatomic) NSUInteger reactiveTextureUsage;
 @property(nonatomic) NSUInteger inputContentWidth;
 @property(nonatomic) NSUInteger inputContentHeight;
 @property(nonatomic, retain) id<MTLTexture> colorTexture;
 @property(nonatomic, retain) id<MTLTexture> depthTexture;
 @property(nonatomic, retain) id<MTLTexture> motionTexture;
 @property(nonatomic, retain) id<MTLTexture> outputTexture;
-@property(nonatomic, retain) id<MTLTexture> exposureTexture;
-@property(nonatomic, retain) id<MTLTexture> reactiveMaskTexture;
 @property(nonatomic) float preExposure;
 @property(nonatomic) float jitterOffsetX;
 @property(nonatomic) float jitterOffsetY;
@@ -889,7 +861,6 @@ enum {
 @property(nonatomic) float motionVectorScaleY;
 @property(nonatomic) BOOL reset;
 @property(nonatomic, getter=isDepthReversed) BOOL depthReversed;
-@property(nonatomic, retain) id<MTLFence> fence;
 - (void)encodeToCommandBuffer:(id<MTLCommandBuffer>)commandBuffer;
 @end
 extern id<MTLDevice> MTLCreateSystemDefaultDevice(void) __attribute__((ns_returns_retained));

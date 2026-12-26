@@ -14,7 +14,6 @@ from concurrent.futures import ThreadPoolExecutor
 import os
 import re
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import time
@@ -23,20 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools import config, recomp_camera, recomp_ui
-
-FW_RT = config.FW_RT
-RECOMP_SRC = config.SRC_RECOMP
-AUDIO_SRC = config.SRC_AUDIO
-GFX_SRC = config.SRC_GRAPHICS
-GEN_DIR = config.GEN_DIR
-
-
-def find_clang() -> Path:
-    clang = config.find_clang()
-    if clang:
-        return clang
-    raise SystemExit("clang not found (set PEAKSOULS_LLVM or add LLVM to PATH)")
+from tools import config, recomp_camera, recomp_stage, recomp_ui
 
 
 def ensure_ios_headers(hdr_dir: Path) -> None:
@@ -92,7 +78,7 @@ def ensure_ios_headers(hdr_dir: Path) -> None:
 def namespace_header(out: Path) -> Path:
     # Scholar and the small Windows fixtures use overlapping guest addresses
     # and import names. Both sets of native symbols must coexist in one IPA.
-    names = set(re.findall(r"\b[FI]_\w+", (GEN_DIR / "tables.c").read_text()))
+    names = set(re.findall(r"\b[FI]_\w+", (config.GEN_DIR / "tables.c").read_text()))
     names.update(("rt_fast_tab","rt_fast_lo","rt_fast_n","call_ind_slow"))
     header = out / "scholar_symbols.h"
     text = "".join(f"#define {name} PSAOT_{name}\n" for name in sorted(names))
@@ -129,14 +115,16 @@ def main() -> int:
     parser.add_argument("--limit", type=int, default=0, help="Only compile first N code_*.c files (for quick compile check)")
     args = parser.parse_args()
 
-    clang = find_clang()
-    code_files = sorted(GEN_DIR.glob("code_*.c"))
+    clang = config.find_clang()
+    if not clang:
+        raise SystemExit("clang not found (set PEAKSOULS_LLVM or add LLVM to PATH)")
+    code_files = sorted(config.GEN_DIR.glob("code_*.c"))
     if not code_files:
-        raise SystemExit(f"No generated files in {GEN_DIR}. Run tools/recomp_scholar.py first.")
+        raise SystemExit(f"No generated files in {config.GEN_DIR}. Run tools/recomp_scholar.py first.")
     if args.limit:
         code_files = code_files[: args.limit]
 
-    out_root = ROOT / "build" / "recomp" / args.target
+    out_root = config.BUILD / "recomp" / args.target
     obj_dir = out_root / ("obj-debug" if (args.target == "windows" and args.debug) else "obj")
     obj_dir.mkdir(parents=True, exist_ok=True)
 
@@ -145,11 +133,15 @@ def main() -> int:
     all_objs: list[Path] = []
 
     if args.target == "windows":
-        ui_sources = recomp_ui.stage(GEN_DIR, out_root / "ui")
-        cam_sources = recomp_camera.stage(GEN_DIR, out_root / "cam")
-        if set(ui_sources) & set(cam_sources):
-            raise SystemExit("UI and temporal camera specializations overlap.")
-        staged = {**ui_sources, **cam_sources}
+        staged_specs = recomp_stage.stage_all(
+            config.GEN_DIR, out_root, (("ui", recomp_ui.stage), ("cam", recomp_camera.stage))
+        )
+        staged: dict[Path, Path] = {}
+        staged_prefix: dict[Path, str] = {}
+        for tag, units in staged_specs.items():
+            for orig, target in units.items():
+                staged[orig] = target
+                staged_prefix[target] = f"{tag}_"
         code_files = [staged.get(path, path) for path in code_files]
         common = [
             str(clang),
@@ -159,28 +151,30 @@ def main() -> int:
             "-Wno-unused-but-set-variable",
             "-Wno-unused-label",
             "-Wno-parentheses-equality",
-            f"-I{FW_RT}",
-            f"-I{GEN_DIR}",
-            f"-I{RECOMP_SRC}",
-            f"-I{AUDIO_SRC}",
-            f"-I{GFX_SRC}",
+            f"-I{config.FW_RT}",
+            f"-I{config.GEN_DIR}",
+            f"-I{config.SRC_RECOMP}",
+            f"-I{config.SRC_AUDIO}",
+            f"-I{config.SRC_GRAPHICS}",
         ]
         if args.debug:
             common += ["-gline-tables-only", "-gcodeview"]
-        gen_deps = [FW_RT / "cpu.h", GEN_DIR / "funcs.h", GEN_DIR / "caves.h"]
+        gen_deps = [config.FW_RT / "cpu.h", config.GEN_DIR / "funcs.h", config.GEN_DIR / "caves.h"]
         for src in code_files:
-            prefix = "cam_" if src.parent == out_root / "cam" else ("ui_" if src.parent != GEN_DIR else "")
-            obj = obj_dir / (prefix + src.stem + ".obj")
+            obj = obj_dir / (staged_prefix.get(src, "") + src.stem + ".obj")
             all_objs.append(obj)
             jobs.append(([*common, args.opt, "-c", str(src), "-o", str(obj)], src, obj, gen_deps))
         # tables.c
-        tbl = GEN_DIR / "tables.c"
+        tbl = config.GEN_DIR / "tables.c"
         tbl_obj = obj_dir / "tables.obj"
         all_objs.append(tbl_obj)
-        jobs.append(([*common, "-O1", "-c", str(tbl), "-o", str(tbl_obj)], tbl, tbl_obj, gen_deps + [FW_RT / "tables.h"]))
+        jobs.append(([*common, "-O1", "-c", str(tbl), "-o", str(tbl_obj)], tbl, tbl_obj, gen_deps + [config.FW_RT / "tables.h"]))
         # Runtime + audio + graphics C files
         rt_srcs = [*config.RECOMP_WIN_SRCS, *config.AUDIO_SRCS, *config.GFX_SRCS]
-        rt_deps = [*RECOMP_SRC.glob("*.h"), *AUDIO_SRC.glob("*.h"), FW_RT / "cpu.h", FW_RT / "tables.h", *GFX_SRC.glob("*.h")]
+        rt_deps = [
+            *config.SRC_RECOMP.glob("*.h"), *config.SRC_AUDIO.glob("*.h"),
+            config.FW_RT / "cpu.h", config.FW_RT / "tables.h", *config.SRC_GRAPHICS.glob("*.h"),
+        ]
         for src in rt_srcs:
             obj = obj_dir / (src.stem + ".obj")
             all_objs.append(obj)
@@ -204,18 +198,18 @@ def main() -> int:
             "-Wno-unused-label",
             "-Wno-parentheses-equality",
             f"-I{hdr_dir}",
-            f"-I{FW_RT}",
-            f"-I{GEN_DIR}",
+            f"-I{config.FW_RT}",
+            f"-I{config.GEN_DIR}",
         ]
-        gen_deps = [FW_RT / "cpu.h", GEN_DIR / "funcs.h", GEN_DIR / "caves.h", prefix]
+        gen_deps = [config.FW_RT / "cpu.h", config.GEN_DIR / "funcs.h", config.GEN_DIR / "caves.h", prefix]
         for src in code_files:
             obj = obj_dir / (src.stem + ".o")
             all_objs.append(obj)
             jobs.append(([*common, args.opt, "-c", str(src), "-o", str(obj)], src, obj, gen_deps))
-        tbl = GEN_DIR / "tables.c"
+        tbl = config.GEN_DIR / "tables.c"
         tbl_obj = obj_dir / "tables.o"
         all_objs.append(tbl_obj)
-        jobs.append(([*common, "-O1", "-c", str(tbl), "-o", str(tbl_obj)], tbl, tbl_obj, gen_deps + [FW_RT / "tables.h"]))
+        jobs.append(([*common, "-O1", "-c", str(tbl), "-o", str(tbl_obj)], tbl, tbl_obj, gen_deps + [config.FW_RT / "tables.h"]))
 
     print(f"Building {len(jobs)} units for {args.target} ({args.opt}, {args.jobs} jobs)...", flush=True)
     compiled = 0

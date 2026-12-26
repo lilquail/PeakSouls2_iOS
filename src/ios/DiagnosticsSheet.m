@@ -40,14 +40,19 @@ enum { PS_DIAG_ROWS = 4 };
     }
 
     _choose = [PSDS2Button buttonWithStyle:PSDS2ButtonSecondary title:@"Game" icon:PSDS2IconNone
+                                 accentRGB:PS_COLOR_IRON titleRGB:PS_COLOR_BRIGHT titleSize:14.5
                                     target:self action:@selector(pickGame)];
-    _steam = [PSDS2Button buttonWithStyle:PSDS2ButtonSecondary title:@"Steam" icon:PSDS2IconSteam
+    _steam = [PSDS2Button buttonWithStyle:PSDS2ButtonSecondary title:@"Steam" icon:PSDS2IconNone
+                                accentRGB:PS_COLOR_GOLD titleRGB:PS_COLOR_GOLD_HI titleSize:14.5
                                    target:self action:@selector(pickSteam)];
     _forget = [PSDS2Button buttonWithStyle:PSDS2ButtonSecondary title:@"Forget" icon:PSDS2IconNone
+                                 accentRGB:PS_COLOR_BAD titleRGB:PS_COLOR_BAD titleSize:14.5
                                     target:self action:@selector(forgetFolder)];
     _run = [PSDS2Button buttonWithStyle:PSDS2ButtonPrimary title:@"RUN CHECKS" icon:PSDS2IconRefresh
+                              accentRGB:PS_COLOR_CRIMSON titleRGB:0xf6f0e2 titleSize:14.0
                                  target:self action:@selector(runChecks)];
     _copy = [PSDS2Button buttonWithStyle:PSDS2ButtonSecondary title:@"Copy" icon:PSDS2IconCopy
+                               accentRGB:PS_COLOR_IRON titleRGB:PS_COLOR_BRIGHT titleSize:15.0
                                   target:self action:@selector(copyReport)];
     [self.view addSubview:_choose];
     [self.view addSubview:_steam];
@@ -132,45 +137,31 @@ enum { PS_DIAG_ROWS = 4 };
         @"A check stopped. Copy the report for the failing step." :
         @"Verifies DarkSoulsII.exe, GameDataEbl.bdt, and local Steam files offline.";
 
-    _run.titleSize = 14.0;
     [_run setTitle:busy ? @"CHECKING…" : saved ? @"RUN AGAIN" : @"CHOOSE GAME"
               icon:PSDS2IconRefresh style:PSDS2ButtonPrimary
          accentRGB:PS_COLOR_CRIMSON titleRGB:0xf6f0e2];
-    _copy.titleSize = 15.0;
     [_copy setTitle:@"Copy" icon:PSDS2IconCopy style:PSDS2ButtonSecondary
           accentRGB:PS_COLOR_IRON titleRGB:PS_COLOR_BRIGHT];
-    _choose.titleSize = 14.5;
-    [_choose setTitle:@"Game" icon:PSDS2IconNone style:PSDS2ButtonSecondary
-            accentRGB:PS_COLOR_IRON titleRGB:PS_COLOR_BRIGHT];
-    _steam.titleSize = 14.5;
     [_steam setTitle:linked ? @"Steam" : @"Steam Dir" icon:PSDS2IconNone style:PSDS2ButtonSecondary
            accentRGB:PS_COLOR_GOLD titleRGB:PS_COLOR_GOLD_HI];
-    _forget.titleSize = 14.5;
-    [_forget setTitle:@"Forget" icon:PSDS2IconNone style:PSDS2ButtonSecondary
-            accentRGB:PS_COLOR_BAD titleRGB:PS_COLOR_BAD];
 
     _choose.hidden = _steam.hidden = _forget.hidden = !saved;
-    _copy.enabled = _run.enabled = _forget.enabled = !busy;
-    _steam.enabled = !busy;
+    _copy.enabled = _run.enabled = _forget.enabled = _steam.enabled = !busy;
 }
 
 - (void)closeSheet { [self dismissViewControllerAnimated:1 completion:nil]; }
+- (void)dismissAndRun:(void (^)(id<PSDiagnosticsDelegate> d))block {
+    id<PSDiagnosticsDelegate> d = delegate;
+    [self dismissViewControllerAnimated:1 completion:^{ if (d && block) block(d); }];
+}
 - (void)runChecks {
-    id<PSDiagnosticsDelegate> d = delegate;
-    if (![PSGameFolder hasBookmark]) {
-        [self dismissViewControllerAnimated:1 completion:^{ [d diagnosticsPickGameFolder]; }];
-    } else {
-        [d diagnosticsRunChecks];
-    }
+    if (![PSGameFolder hasBookmark])
+        [self dismissAndRun:^(id<PSDiagnosticsDelegate> d) { [d diagnosticsPickGameFolder]; }];
+    else
+        [delegate diagnosticsRunChecks];
 }
-- (void)pickGame {
-    id<PSDiagnosticsDelegate> d = delegate;
-    [self dismissViewControllerAnimated:1 completion:^{ [d diagnosticsPickGameFolder]; }];
-}
-- (void)pickSteam {
-    id<PSDiagnosticsDelegate> d = delegate;
-    [self dismissViewControllerAnimated:1 completion:^{ [d diagnosticsPickSteamFolder]; }];
-}
+- (void)pickGame     { [self dismissAndRun:^(id<PSDiagnosticsDelegate> d) { [d diagnosticsPickGameFolder]; }]; }
+- (void)pickSteam    { [self dismissAndRun:^(id<PSDiagnosticsDelegate> d) { [d diagnosticsPickSteamFolder]; }]; }
 - (void)forgetFolder { [delegate diagnosticsForgetFolder]; }
 - (void)copyReport {
     BOOL ok = [delegate diagnosticsCopyReport];

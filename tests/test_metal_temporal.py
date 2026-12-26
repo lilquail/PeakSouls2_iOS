@@ -1,11 +1,11 @@
 """Focused host tests for MetalFX Temporal Upscaling math, reprojection,
 state transitions, and AOT camera hook staging."""
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 
+from tests import _build
 from tools import config, recomp_camera, recomp_ui
 
 HARNESS_C = r"""
@@ -91,7 +91,6 @@ int main(void) {
     assert_near(PSMetalLog2f(1.0f), 0.0f, 1e-4f);
     assert_near(PSMetalLog2f(2.0f), 1.0f, 1e-4f);
     assert_near(PSMetalTemporalMipBias(1311, 2622), -2.0f, 1e-4f);
-    assert_near(PSMetalSpatialMipBias(1311, 2622), -1.0f, 1e-4f);
     assert_near(PSMetalTemporalMipBias(2622, 2622), 0.0f, 1e-6f);
 
     // 2. Halton jitter phase count, range, and sign convention.
@@ -109,16 +108,8 @@ int main(void) {
     assert(fabsf(sumX / 32.0f) < 0.05f);
     assert(fabsf(sumY / 32.0f) < 0.05f);
 
-    // 3. Motion sign convention: object moving +10 right, +10 down => (-10, -10).
+    // 3. Motion sign convention: Velomap NDC delta (+20/W, -20/H) means moving right/down by +10 px => (-10, -10).
     float mx, my;
-    PSMetalUnjitterMotion(100.0f, 200.0f, 110.0f, 210.0f, 0.0f, 0.0f, 0.0f, 0.0f, &mx, &my);
-    assert_near(mx, -10.0f, 1e-5f);
-    assert_near(my, -10.0f, 1e-5f);
-    // Stationary point with jitter shift from -0.25 to +0.25 cancels to 0.
-    PSMetalUnjitterMotion(99.75f, 199.75f, 100.25f, 200.25f, 0.25f, 0.25f, -0.25f, -0.25f, &mx, &my);
-    assert_near(mx, 0.0f, 1e-5f);
-    assert_near(my, 0.0f, 1e-5f);
-    // Velomap NDC delta (+20/W, -20/H) means moving right/down by +10 px => (-10, -10).
     mx = PSObjectMotionX(20.0f / 1311.0f, 1311, 0, 0);
     my = PSObjectMotionY(-20.0f / 603.0f, 603, 0, 0);
     assert_near(mx, -10.0f, 1e-4f);
@@ -256,17 +247,6 @@ int main(void) {
     gamma.ld_srv_mask = 0;
     assert(!PSMetalGammaDraw(&gamma));
 
-    // A camera turn can switch the final color path on consecutive frames.
-    // Keep MV until the user switches it off or no current resolve exists.
-    for (unsigned frame = 0; frame < 8; ++frame) {
-        int gammaReady = frame & 1u;
-        PSMetalPresentPass normal = gammaReady ? PSMetalPresentGamma : PSMetalPresentColor;
-        assert(PSMetalChoosePresentPass(0, 1, 1, gammaReady) == PSMetalPresentMotion);
-        assert(PSMetalChoosePresentPass(0, 0, 1, gammaReady) == normal);
-        assert(PSMetalChoosePresentPass(0, 1, 0, gammaReady) == normal);
-        assert(PSMetalChoosePresentPass(1, 1, 1, gammaReady) == PSMetalPresentMovie);
-    }
-
     // 9. Frame state machine: first world frame resets, steady frame keeps history,
     //    non-3D menu gap rearms reset.
     PSMetalTemporalState st;
@@ -295,8 +275,8 @@ int main(void) {
     PSMetalTemporalBeginWorldFrame(&st, &teleport);
     assert(st.resetPending == 1u);
 
-    // Switch through native and back to a custom scale. Neither the old
-    // history nor a motion view from a prior frame can survive a resize.
+    // Switch through native and back to a custom scale. Old history must not
+    // survive a resize.
     unsigned worlds = st.stats.worldFrames;
     st.scalerReady = st.resolvedThisFrame = 1;
     PSMetalTemporalConfigure(&st, 2622, 1206, 2622, 1206, 1, 1, 3);
@@ -316,8 +296,7 @@ int main(void) {
 
 class MetalTemporalTests(unittest.TestCase):
     def test_temporal_math_and_arm64_freestanding(self):
-        clang = config.find_clang()
-        if not clang:
+        if not _build.CLANG:
             self.skipTest("clang not found")
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -328,16 +307,10 @@ class MetalTemporalTests(unittest.TestCase):
             src.write_text(HARNESS_C, encoding="ascii")
             ios_src.write_text('#include "metal_temporal.h"\nfloat ps_probe(uint32_t w, uint32_t o){return PSMetalTemporalMipBias(w,o);}\n',
                                encoding="ascii")
-            cmds = [
-                [str(clang), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-                 f"-I{config.SRC_GRAPHICS}", str(src), "-o", str(exe)],
-                [str(clang), "-target", config.TARGET_IOS, "-ffreestanding", "-Oz",
-                 "-Wall", "-Wextra", "-Werror", "-std=gnu11",
-                 f"-I{config.SRC_GRAPHICS}", "-c", str(ios_src), "-o", str(ios_obj)],
-            ]
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                for res in pool.map(lambda c: subprocess.run(c, capture_output=True, text=True), cmds):
-                    self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
+            _build.run_parallel([
+                _build.host_cmd((src,), exe, opt="-O2", includes=(config.SRC_GRAPHICS,)),
+                _build.ios_obj_cmd(ios_src, ios_obj, includes=(config.SRC_GRAPHICS,)),
+            ])
             run = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, f"{run.stdout}\n{run.stderr}")
             self.assertEqual(run.stdout.strip(), "OK")

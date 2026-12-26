@@ -346,15 +346,7 @@ void I_winmm_dll_timeBeginPeriod(CPU *c) { (void)c; c->rax = 0; }
 void I_winmm_dll_timeEndPeriod(CPU *c) { (void)c; c->rax = 0; }
 void I_winmm_dll_timeGetTime(CPU *c) { c->rax = (uint32_t)(host_monotonic_ns() / 1000000ULL); }
 // The overlay can publish its initial state before the guest thread starts.
-#ifdef _WIN32
-static SRWLOCK g_pad_lock = SRWLOCK_INIT;
-static void pad_lock(void) { AcquireSRWLockExclusive(&g_pad_lock); }
-static void pad_unlock(void) { ReleaseSRWLockExclusive(&g_pad_lock); }
-#else
-static PSMutex g_pad_lock = PTHREAD_MUTEX_INITIALIZER;
-static void pad_lock(void) { ps_mutex_lock(&g_pad_lock); }
-static void pad_unlock(void) { ps_mutex_unlock(&g_pad_lock); }
-#endif
+static PSFastLock g_pad_lock = PS_FAST_LOCK_INIT;
 
 // Store only changes in controls that can be tapped. Sampling every stick
 // motion or analog trigger step would turn a rapid pull into a long backlog.
@@ -383,7 +375,7 @@ static uint32_t pad_down(const PSRecompGamepadState *pad) {
 }
 
 void PSRecompSetGamepad(const PSRecompGamepadState *state) {
-    pad_lock();
+    ps_fast_lock(&g_pad_lock);
     if (!state || !state->connected) {
         g_live_pad = g_reported_pad = (PSRecompGamepadState){0};
         g_pending_count = 0;
@@ -402,7 +394,7 @@ void PSRecompSetGamepad(const PSRecompGamepadState *state) {
         g_live_pad = *state;
         g_live_pad._pad = 0;
     }
-    pad_unlock();
+    ps_fast_unlock(&g_pad_lock);
 }
 
 static void sample_pad_locked(uint32_t frame) {
@@ -443,13 +435,13 @@ static void sample_pad_locked(uint32_t frame) {
 void I_xinput1_3_dll__2(CPU *c) { // XInputGetState(dwUserIndex, pState)
     uint64_t out = c->rdx;
     if ((uint32_t)c->rcx != 0 || !out) { c->rax = 1167; return; }
-    pad_lock();
+    ps_fast_lock(&g_pad_lock);
     uint32_t frame = atomic_load_explicit(&g_input_frame, memory_order_relaxed);
     if (g_live_pad.connected && (!g_reported_pad.connected || g_pad_frame != frame))
         sample_pad_locked(frame);
     PSRecompGamepadState pad = g_reported_pad;
     uint32_t pkt = g_gamepad_packet;
-    pad_unlock();
+    ps_fast_unlock(&g_pad_lock);
     if (!pad.connected) { c->rax = 1167; return; } // ERROR_DEVICE_NOT_CONNECTED
     wr32(out + 0, pkt);
     wr16(out + 4, pad.buttons);
@@ -463,9 +455,9 @@ void I_xinput1_3_dll__2(CPU *c) { // XInputGetState(dwUserIndex, pState)
 }
 void I_xinput1_3_dll__3(CPU *c) { // XInputSetState(dwUserIndex, pVibration)
     if ((uint32_t)c->rcx != 0) { c->rax = 1167; return; }
-    pad_lock();
+    ps_fast_lock(&g_pad_lock);
     int conn = g_live_pad.connected;
-    pad_unlock();
+    ps_fast_unlock(&g_pad_lock);
     c->rax = conn ? 0 : 1167;
 }
 static uint64_t g_di8_vtbl[16];

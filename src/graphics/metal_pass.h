@@ -112,15 +112,17 @@ static inline int PSMetalQueueDepth(PSMetalClears *pending, PSHandleId view,
     return 1;
 }
 
-static inline unsigned PSMetalExtractClears(PSMetalClears *pending, const PSMetalTargets *targets,
-                                            PSMetalClears *out) {
+typedef int (*PSMetalClearMatchFn)(PSHandleId view, int isDepth, const void *ctx);
+
+static inline unsigned PSMetalPartitionClears(PSMetalClears *pending, PSMetalClearMatchFn match,
+                                              const void *ctx, PSMetalClears *out) {
     PSMetalResetClears(out);
-    unsigned folded = 0;
+    unsigned extracted = 0;
     unsigned keepDepth = 0;
     for (unsigned i = 0; i < pending->depthCount; i++) {
-        if (targets->dsv && pending->depths[i].dsv == targets->dsv) {
+        if (match(pending->depths[i].dsv, 1, ctx)) {
             out->depths[out->depthCount++] = pending->depths[i];
-            ++folded;
+            ++extracted;
         } else {
             pending->depths[keepDepth++] = pending->depths[i];
         }
@@ -128,14 +130,24 @@ static inline unsigned PSMetalExtractClears(PSMetalClears *pending, const PSMeta
     pending->depthCount = keepDepth;
     unsigned keep = 0;
     for (unsigned i = 0; i < pending->count; i++) {
-        if (PSMetalHasColor(targets, pending->colors[i].view)) {
+        if (match(pending->colors[i].view, 0, ctx)) {
             out->colors[out->count++] = pending->colors[i];
-            ++folded;
+            ++extracted;
         } else {
             pending->colors[keep++] = pending->colors[i];
         }
     }
     pending->count = keep;
-    return folded;
+    return extracted;
+}
+
+static inline int PSMetalMatchTargets(PSHandleId view, int isDepth, const void *ctx) {
+    const PSMetalTargets *targets = (const PSMetalTargets *)ctx;
+    return isDepth ? (targets->dsv && view == targets->dsv) : PSMetalHasColor(targets, view);
+}
+
+static inline unsigned PSMetalExtractClears(PSMetalClears *pending, const PSMetalTargets *targets,
+                                            PSMetalClears *out) {
+    return PSMetalPartitionClears(pending, PSMetalMatchTargets, targets, out);
 }
 #endif

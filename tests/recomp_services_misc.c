@@ -1,0 +1,601 @@
+// Input/windowing, render size, Steam keyboard, gamepad, Metal cache/timing, blend & BC decode tests.
+#include "../src/recomp/recomp_input.c"
+#include "recomp_test_common.h"
+#include "../src/graphics/texture_bc.h"
+#include "../src/graphics/metal_blend.h"
+#include "../src/graphics/frame_timing.h"
+#include "../src/graphics/metal_cache.h"
+#include "../src/graphics/metal_pass.h"
+#include "../src/graphics/render_size.h"
+
+static void test_metal_cache(void) {
+    static PSPsoCache c;
+    PSPsoKey k = {.vs = 1, .blend = 3, .rtv_fmt = {80}};
+    uint32_t strides[15] = {32, 64, 16};
+    PSPsoSetInputs(&k, 2, 5, strides);
+    for (unsigned i = 1; i <= 512; ++i) {
+        k.ps = 10 + i;
+        assert(!PSPsoFind(&c, &k));
+        assert(PSPsoInsert(&c, &k) == i);
+    }
+    strides[1] = 128; // stream 1 is left over from an unrelated layout
+    PSPsoSetInputs(&k, 2, 5, strides);
+    for (unsigned pass = 0; pass < 10; ++pass) {
+        for (unsigned i = 1; i <= 512; ++i) {
+            k.ps = 10 + i;
+            assert(PSPsoFind(&c, &k) == i);
+        }
+    }
+    assert(c.builds == 512 && !c.evictions && c.hits == 5120);
+    PSPsoKey diffStride = k;
+    diffStride.strides[2] = 48;
+    assert(PSPsoBucket(&diffStride) != PSPsoBucket(&k) && !PSPsoFind(&c, &diffStride));
+    // Construct a distinct key that collides in the same bucket to exercise chaining & removal.
+    PSPsoKey other = k;
+    other.ps = 50000;
+    while (PSPsoBucket(&other) != PSPsoBucket(&k)) ++other.ps;
+    assert(PSPsoBucket(&other) == PSPsoBucket(&k) && !PSPsoFind(&c, &other));
+    unsigned collision = PSPsoInsert(&c, &other);
+    assert(PSPsoFind(&c, &k) == 512 && PSPsoFind(&c, &other) == collision);
+    PSPsoRemove(&c, 512);
+    assert(!PSPsoFind(&c, &k) && PSPsoFind(&c, &other) == collision);
+    assert(PSPsoInsert(&c, &k) == 512);
+    for (unsigned i = c.count + 1; i <= PS_PSO_CACHE_MAX; ++i) {
+        k.ps = 10 + i;
+        assert(PSPsoInsert(&c, &k) == i);
+    }
+    k.ps = 11;
+    assert(PSPsoFind(&c, &k) == 1);
+    k.ps = 12345;
+    assert(PSPsoInsert(&c, &k) == 2 && c.evictions == 1);
+    k.ps = 12;
+    assert(!PSPsoFind(&c, &k));
+    k.ps = 11;
+    assert(PSPsoFind(&c, &k) == 1 && c.count == PS_PSO_CACHE_MAX);
+    for (unsigned i = 1; i <= c.used; ++i) PSPsoRemove(&c, i);
+    assert(!c.count && !c.newest && !c.oldest && !PSPsoFind(&c, &k));
+
+    // Canonical content deduplication for input layouts, blend states, active VS streams & stencil attachment
+    static PSLayoutCache lc;
+    static PSBlendCache bc;
+    PSD3D11InputLayoutDesc il1 = {.Count = 2, .Elements = {
+        {.SemanticName = "POSITION", .SemanticIndex = 0, .Format = 2, .InputSlot = 0},
+        {.SemanticName = "TEXCOORD", .SemanticIndex = 0, .Format = 16, .InputSlot = 2},
+    }};
+    PSD3D11InputLayoutDesc il1_dup = il1;
+    PSD3D11InputLayoutDesc il2 = il1;
+    il2.Elements[1].InputSlot = 1;
+    uint32_t lid1 = PSLayoutIntern(&lc, &il1);
+    assert(lid1 == 1 && PSLayoutIntern(&lc, &il1_dup) == lid1);
+    assert(PSLayoutIntern(&lc, &il2) == 2 && lc.count == 2);
+
+    PSDxbcShaderInfo depthOnlyVs = {.vs_input_count = 1, .vs_inputs = {{.name = "position", .semantic_index = 0}}};
+    PSDxbcShaderInfo texturedVs = {.vs_input_count = 2, .vs_inputs = {{.name = "Position"}, {.name = "texcoord"}}};
+    PSVertexStreams depthStreams = {0}, texturedStreams = {0};
+    assert(PSPsoActiveInputMask(&depthStreams, &lc, lid1, &depthOnlyVs) == 1u);
+    assert(PSPsoActiveInputMask(&texturedStreams, &lc, lid1, &texturedVs) == 5u);
+    assert(PSPsoActiveInputMask(&depthStreams, &lc, lid1, &depthOnlyVs) == 1u);
+    // Keep shader matches across stride changes, then switch the same VS to a different layout.
+    PSPsoKey vertexKey = {0};
+    strides[2] = 48;
+    PSPsoSetInputs(&vertexKey, lid1, PSPsoActiveInputMask(&texturedStreams, &lc, lid1, &texturedVs), strides);
+    assert(vertexKey.strides[0] == 32 && !vertexKey.strides[1] && vertexKey.strides[2] == 48);
+    PSPsoSetInputs(&vertexKey, 2, PSPsoActiveInputMask(&texturedStreams, &lc, 2, &texturedVs), strides);
+    assert(vertexKey.strides[1] == 128 && !vertexKey.strides[2]);
+    assert(!PSPsoActiveInputMask(&texturedStreams, &lc, 0, &texturedVs));
+    assert(!PSPsoActiveInputMask(&texturedStreams, &lc, lc.count + 1, &texturedVs));
+    assert(PSPsoActiveInputMask(&texturedStreams, &lc, lid1, &texturedVs) == 5u);
+
+    PSD3D11BlendDesc bd1 = {.IndependentBlendEnable = 0, .RenderTarget = {{.BlendEnable = 1, .RenderTargetWriteMask = 15}}};
+    PSD3D11BlendDesc bd1_noise = bd1;
+    bd1_noise.RenderTarget[3].BlendEnable = 1; // ignored when IndependentBlendEnable == 0
+    uint32_t bid1 = PSBlendIntern(&bc, &bd1);
+    assert(bid1 == 1 && PSBlendIntern(&bc, &bd1_noise) == bid1 && bc.count == 1);
+
+    PSPsoKey depthOnlyKey = {.vs = 1, .ps = 2, .dsv_fmt = 260, .stencil_fmt = 0};
+    PSPsoKey stencilKey = depthOnlyKey;
+    stencilKey.stencil_fmt = 260;
+    assert(PSPsoBucket(&depthOnlyKey) != PSPsoBucket(&stencilKey));
+
+    // Odd-sized uploads must leave the next constant snapshot aligned.
+    // A failed allocation leaves both the cursor and the last offset intact.
+    uint32_t used = 0, offset = 123;
+    assert(PSStageReserve(&used, 17, &offset) && !offset && used == 32);
+    assert(PSStageReserve(&used, 64, &offset) && offset == 32 && used == 96);
+    assert(!PSStageReserve(&used, PS_STAGE_SLAB_BYTES - 95, &offset) && used == 96 && offset == 32);
+    assert(PSStageReserve(&used, PS_STAGE_SLAB_BYTES - 96, &offset) && offset == 96);
+    assert(used == PS_STAGE_SLAB_BYTES && !PSStageReserve(&used, 1, &offset));
+    used = 0;
+    assert(!PSStageReserve(&used, UINT32_MAX, &offset) && !PSStageReserve(&used, 0, &offset));
+    assert(PSStageReserve(&used, 16, &offset) && !offset && used == 16);
+
+    PSBufferPool p = {0};
+    assert(!PSBufferReturn(&p, 0) && !PSBufferReturn(&p, PS_BUF_SINGLE_MAX + 1));
+    for (unsigned i = 1; i <= PS_BUF_POOL_MAX; ++i) assert(PSBufferReturn(&p, ((i & 63u) + 1u) * 16u) == i);
+    assert(!PSBufferReturn(&p, 16) && !PSBufferTake(&p, 15));
+    for (unsigned i = 1; i <= PS_BUF_POOL_MAX; ++i) assert(PSBufferTake(&p, ((i & 63u) + 1u) * 16u) != 0);
+    assert(!p.bytes && !PSBufferTake(&p, 16));
+    for (unsigned i = 0; i < PS_BUF_POOL_BYTES / PS_BUF_SINGLE_MAX; ++i)
+        assert(PSBufferReturn(&p, PS_BUF_SINGLE_MAX));
+    assert(!PSBufferReturn(&p, 16) && PSBufferTake(&p, PS_BUF_SINGLE_MAX));
+    assert(PSBufferReturn(&p, 16));
+
+    PSEncoderBindings b = {0};
+    assert(PSBindChanged(&b, &b.cb[0][1], 2) && !PSBindChanged(&b, &b.cb[0][1], 2));
+    assert(PSBindChanged(&b, &b.cb[1][1], 2)); // other shader stage
+    assert(PSBindChanged(&b, &b.cb[0][1], 3)); // renamed storage
+    assert(PSBindChanged(&b, &b.cb[0][1], 1)); // restore default
+    assert(PSCbBindChanged(&b, 0, 2, 10, 0x1000u, 64) == PS_BIND_BUFFER);
+    assert(PSCbBindChanged(&b, 0, 2, 10, 0x1000u, 64) == PS_BIND_UNCHANGED);
+    assert(PSCbBindChanged(&b, 0, 2, 11, 0x1000u, 128) == PS_BIND_OFFSET);
+    assert(PSCbBindChanged(&b, 0, 2, 12, 0x2000u, 0) == PS_BIND_BUFFER);
+    assert(PSVertexBindChanged(&b, 0, 9, 16) == PS_BIND_BUFFER);
+    assert(PSVertexBindChanged(&b, 0, 9, 16) == PS_BIND_UNCHANGED);
+    assert(PSVertexBindChanged(&b, 0, 9, 32) == PS_BIND_OFFSET && b.skipped == 3);
+    assert(PSVertexBindChanged(&b, 0, 10, 64) == PS_BIND_BUFFER); // renamed on discard
+    b.vb[0] = 0; // unbound
+    assert(PSVertexBindChanged(&b, 0, 10, 128) == PS_BIND_BUFFER);
+
+    // Inline Wide UI layout resolution & stats
+    g_ps_ui_wide = 0;
+    assert(PSUIResolveInline(0) == 0 && PSRecompUILayoutStats().centered == 0);
+    g_ps_ui_wide = 1;
+    assert(PSUIResolveInline(0) == PS_UI_CENTER);
+    assert(PSUIResolveInline(PS_UI_LEFT) == PS_UI_LEFT);
+    assert(PSUIResolveInline(PS_UI_BLEED) == 0);
+    assert(PSRecompUILayoutStats().centered == 1 && PSRecompUILayoutStats().left == 1 && PSRecompUILayoutStats().bleed == 1);
+    g_ps_ui_wide = 0;
+}
+
+static void test_frame_timing(void) {
+    PSTimingSeries t = {0};
+    assert(!PSTimingSummarize(&t).mean);
+    PSTimingTick(&t, 10.0);
+    PSTimingTick(&t, 9.0);
+    PSTimingTick(&t, 10.0);
+    PSTimingTick(&t, 10.050);
+    assert(t.count == 1 && PSTimingSummarize(&t).over25 == 1);
+    for (unsigned i = 0; i < PS_TIMING_WINDOW; i++)
+        PSTimingAdd(&t, i < 12 ? 0.033 : 0.016);
+    PSTimingSummary s = PSTimingSummarize(&t);
+    assert(t.count == 240 && s.over25 == 12 && s.p95 == 16 && s.max == 33);
+    assert(s.mean > 16.84 && s.mean < 16.86);
+
+    PSFrameTiming frames = {0};
+    PSTimingSubmit(&frames, 1, (PSFrameCost){.draws = 1});
+    PSTimingThermal(&frames, 0);
+    PSTimingSubmit(&frames, 1.5, (PSFrameCost){.draws = 800});
+    PSTimingSubmit(&frames, 1.5, (PSFrameCost){.draws = 5});
+    assert(frames.submitted.count == 1 && PSTimingWorst(&frames).draws == 800);
+    frames.submitted.previous = 0;
+    PSTimingSubmit(&frames, 30, (PSFrameCost){.draws = 999});
+    PSTimingThermal(&frames, 2);
+    assert(frames.activeSeconds == 0.5 && frames.firstSerious == 0.5);
+    assert(frames.submitted.count == 1 && PSTimingWorst(&frames).draws == 800);
+    for (unsigned i = 1; i <= PS_TIMING_WINDOW; ++i)
+        PSTimingSubmit(&frames, 30 + i * 0.016 + (i >= 20 ? 0.1 : 0), (PSFrameCost){.draws = i});
+    assert(PSTimingWorst(&frames).draws == 20);
+    assert(frames.bursts == 2 && frames.hitches[1].peak.draws == 800);
+    PSTimingThermal(&frames, 3);
+    PSTimingThermal(&frames, 4);
+    assert(frames.thermalSamples[0] == 1 && !frames.thermalSamples[1]);
+    assert(frames.thermalSamples[2] == 1 && frames.thermalSamples[3] == 1 && frames.firstSerious == 0.5);
+    PSFrameTiming hotStart = {0};
+    PSTimingThermal(&hotStart, 3);
+    hotStart.activeSeconds = 10;
+    PSTimingThermal(&hotStart, 2);
+    assert(hotStart.firstSerious == 0);
+
+    // Let a streaming burst straddle the ring wrap. Its longest frame has
+    // no reads itself, but follows archive traffic and texture creation.
+    PSFrameTiming travel = {0};
+    double now = 1;
+    PSTimingSubmit(&travel, now, (PSFrameCost){0});
+    for (unsigned i = 1; i <= 240; ++i)
+        PSTimingSubmit(&travel, now += 0.016, (PSFrameCost){
+            .archiveBytes = i == 120 ? 999 : i == 240 ? 65536 : 0, .textures = i == 239 ? 3u : 0u});
+    PSTimingSubmit(&travel, now += 0.04, (PSFrameCost){.scene = 1, .archiveBytes = 32});
+    PSTimingSubmit(&travel, now += 0.08, (PSFrameCost){.scene = 1, .draws = 123, .newBuffers = 7});
+    PSTimingSubmit(&travel, now += 0.05, (PSFrameCost){.scene = 1, .draws = 345});
+    assert(travel.bursts == 1 && travel.hitches[0].slowFrames == 3);
+    assert(travel.scenePeak.frame == 243 && travel.scenePeak.peak.draws == 123);
+    assert(travel.scenePeak.priorBytes == 65568 && travel.scenePeak.priorTextures == 3);
+    assert(!travel.scenePeak.peak.archiveBytes && travel.hitches[0].peak.newBuffers == 7);
+    for (unsigned i = 0; i < 5; ++i) {
+        for (unsigned j = 0; j < 70; ++j) PSTimingSubmit(&travel, now += 0.016, (PSFrameCost){0});
+        PSTimingSubmit(&travel, now += 0.10, (PSFrameCost){.scene = 1, .draws = 500 + i});
+    }
+    assert(travel.bursts == 6 && travel.hitches[0].peak.draws == 504);
+    assert(travel.hitches[3].peak.draws == 501 && travel.scenePeak.frame == 243);
+    PSTimingSubmit(&travel, now += 0.016, (PSFrameCost){.archiveBytes = 1024});
+    travel.submitted.previous = 0;
+    PSTimingSubmit(&travel, now += 120, (PSFrameCost){.archiveBytes = 4096});
+    PSTimingSubmit(&travel, now += 0.12, (PSFrameCost){.scene = 1});
+    assert(travel.bursts == 7 && !travel.hitches[0].priorBytes && travel.scenePeak.frame == 243);
+}
+
+static void test_cursor(void) {
+    CPU c = {0};
+    PSRecompThreadState state = {0};
+    int32_t point[2] = {0};
+    c.thread = &state;
+    c.rcx = PTR(point);
+    I_user32_dll_GetCursorPos(&c);
+    assert(c.rax && point[0] == 640 && point[1] == 360);
+    point[0] = -9; point[1] = 900;
+    c.rcx = MAIN_HWND; c.rdx = PTR(point);
+    I_user32_dll_ClientToScreen(&c);
+    assert(c.rax && point[0] == -9 && point[1] == 900);
+    I_user32_dll_ScreenToClient(&c);
+    assert(c.rax && point[0] == -9 && point[1] == 900);
+    c.rcx = (uint32_t)point[0]; c.rdx = point[1];
+    I_user32_dll_SetCursorPos(&c);
+    assert(c.rax);
+    c.rcx = PTR(point);
+    I_user32_dll_GetCursorPos(&c);
+    assert(c.rax && point[0] == 0 && point[1] == 719);
+    c.rcx = 101; c.rdx = 67;
+    I_user32_dll_SetCursorPos(&c);
+    c.rcx = PTR(point);
+    I_user32_dll_GetCursorPos(&c);
+    assert(c.rax && point[0] == 101 && point[1] == 67);
+    c.rcx = 0; c.rdx = PTR(point);
+    I_user32_dll_ClientToScreen(&c);
+    assert(!c.rax && state.last_error == 1400);
+    c.rcx = MAIN_HWND; c.rdx = 0;
+    I_user32_dll_ClientToScreen(&c);
+    assert(!c.rax && state.last_error == 87);
+    c.rcx = 640; c.rdx = 360;
+    I_user32_dll_SetCursorPos(&c);
+}
+
+static void reject_window_resize(CPU *callback) {
+    assert(callback->rcx == MAIN_HWND && callback->rdx == 5 && callback->r8 == 0);
+    assert(callback->r9 == (1495u | (687u << 16)));
+    uint32_t rect[4];
+    callback->rdx = PTR(rect);
+    I_user32_dll_GetClientRect(callback);
+    assert(rect[2] == 1495 && rect[3] == 687);
+    // The old frame remains valid until Scholar recreates the swapchain.
+    assert(g_d3d_rt_ptr->display_width == 2622 && g_d3d_rt_ptr->display_height == 1206);
+}
+
+static void test_render_size(void) {
+    PSRenderSize fit = PSNativeRenderSize(1206, 2622, 1, PS_FIT);
+    PSRenderSize wide = PSNativeRenderSize(2622, 1206, 1, PS_WIDE);
+    PSRenderSize half = PSChooseRenderSize(wide, PS_HALF, 0);
+    PSRenderSize fill = PSNativeRenderSize(1206, 2622, 1, PS_FILL);
+    PSRenderSize portraitNative = PSNativeRenderSize(2622, 1206, 0, PS_WIDE);
+    PSRenderSize portrait = PSChooseRenderSize(portraitNative, PS_HALF, 0);
+    assert(fit.width == 2144 && fit.height == 1206);
+    assert(wide.width == 2622 && wide.height == 1206);
+    assert(half.width == 1311 && half.height == 603);
+    // Wide at 50% must retain odd physical pixel sizes after a view resize.
+    assert(!PSMetalDrawableMatches(half.width, half.height, 2850, 1311));
+    assert(!PSMetalDrawableMatches(half.width, half.height, 1312, 603));
+    assert(!PSMetalDrawableMatches(half.width, half.height, 1311, 604));
+    assert(PSMetalDrawableMatches(half.width, half.height, 1311, 603));
+    assert(fill.width == 2622 && fill.height == 1475);
+    assert(portrait.mode == PS_FIT && portrait.width == 800 && portrait.height == 450);
+    assert(PSChooseRenderSize(fit, PS_TWO_THIRDS, 0).height == 804);
+    assert(PSChooseRenderSize(wide, PS_THREE_QUARTERS, 0).width == 1967);
+    assert(PSNativeRenderSize(0, 0, 1, PS_WIDE).height == 720);
+    assert(PSChooseRenderSize(fit, 99, 0).width == 1280);
+    assert(PSNativeRenderSize(2048, 1536, 1, PS_WIDE).mode == PS_FIT);
+    assert(PSMinimumRenderPercent(wide) == 38 && PSMinimumRenderPercent(portraitNative) == 67);
+    assert(PSRenderPercent(wide, 2) == 38 && PSRenderPercent(wide, 105) == 100);
+    assert(PSSameRenderSize(PSChooseRenderSize(wide, PS_CUSTOM, 100), wide));
+    assert(PSSameRenderSize(PSChooseRenderSize(wide, PS_CUSTOM, 50), half));
+    PSRenderSize custom = PSChooseRenderSize(wide, PS_CUSTOM, 57);
+    assert(custom.width == 1495 && custom.height == 687 && custom.mode == PS_WIDE);
+    for (unsigned percent = 1; percent <= 100; ++percent) {
+        PSRenderSize ps = PSChooseRenderSize(portraitNative, PS_CUSTOM, percent);
+        assert(ps.width >= 800 && ps.height >= 450 && ps.mode == PS_FIT);
+        assert(!PSUIWide(ps.width, ps.height));
+        ps = PSChooseRenderSize(fit, PS_CUSTOM, percent);
+        assert(!PSUIWide(ps.width, ps.height));
+        ps = PSChooseRenderSize(wide, PS_CUSTOM, percent);
+        assert(PSUIWide(ps.width, ps.height));
+    }
+
+    CPU c = {0};
+    uint32_t rect[4] = {0}, point[2] = {0};
+    uint8_t windowed = 0;
+    g_d3d_rt_ptr->display_width = wide.width;
+    g_d3d_rt_ptr->display_height = wide.height;
+    ps_recomp_init_window();
+    c.rcx = PTR(point);
+    I_user32_dll_GetCursorPos(&c);
+    assert(point[0] == 1311 && point[1] == 603);
+    c.rcx = MAIN_HWND; c.rdx = PTR(rect);
+    I_user32_dll_GetClientRect(&c);
+    assert(rect[2] == 2622 && rect[3] == 1206);
+    c.rcx = 0; I_user32_dll_GetSystemMetrics(&c); assert(c.rax == 2622);
+    c.rcx = 1; I_user32_dll_GetSystemMetrics(&c); assert(c.rax == 1206);
+    c.rdx = PTR(point); c.r8 = PTR(point + 1); c.r9 = PTR(&windowed);
+    scholar_window_size(&c);
+    assert(c.rax && windowed && point[0] == 2622 && point[1] == 1206);
+    // Only the window thread may deliver WM_SIZE. A rejected change must
+    // restore the previous client area and leave the queue usable.
+    uint64_t stack[64] = {0};
+    PSRecompThreadState state = {.tid = 5};
+    c.thread = &state;
+    c.rsp = PTR(stack + 64);
+    g_window_tid = 6;
+    g_window_proc = PSRecompHostFn(reject_window_resize, "test WM_SIZE");
+    g_d3d_rt_ptr->fixed_display = 1;
+    assert(!PSD3D11RequestDisplaySize(g_d3d_rt_ptr, 799, 450));
+    assert(PSD3D11RequestDisplaySize(g_d3d_rt_ptr, custom.width, custom.height));
+    assert(!PSD3D11RequestDisplaySize(g_d3d_rt_ptr, 1280, 720));
+    I_user32_dll_PeekMessageW(&c);
+    assert(g_d3d_rt_ptr->display_request);
+    state.tid = 6;
+    I_user32_dll_PeekMessageW(&c);
+    assert(!g_d3d_rt_ptr->display_request && c.rsp == PTR(stack + 64));
+    c.rdx = PTR(rect);
+    I_user32_dll_GetClientRect(&c);
+    assert(rect[2] == 2622 && rect[3] == 1206);
+    g_d3d_rt_ptr->fixed_display = 0;
+    g_d3d_rt_ptr->display_width = 1280;
+    g_d3d_rt_ptr->display_height = 720;
+    ps_recomp_init_window();
+}
+
+static unsigned kb_show_calls, kb_cb_calls;
+static int kb_last_pw;
+static uint32_t kb_last_max;
+static char kb_last_desc[64], kb_last_init[64];
+static uint8_t kb_last_submitted;
+static uint32_t kb_last_len;
+static uint64_t kb_expected_cb;
+
+static void test_kb_handler(const char *desc, const char *existing, uint32_t max_chars, int is_password) {
+    ++kb_show_calls;
+    kb_last_max = max_chars;
+    kb_last_pw = is_password;
+    snprintf(kb_last_desc, sizeof kb_last_desc, "%s", desc ? desc : "");
+    snprintf(kb_last_init, sizeof kb_last_init, "%s", existing ? existing : "");
+}
+
+static void check_kb_dismissed(CPU *cb) {
+    assert(cb->rcx == kb_expected_cb);
+    uint8_t *payload = (uint8_t *)(uintptr_t)cb->rdx;
+    assert(payload != NULL);
+    kb_last_submitted = payload[0];
+    kb_last_len = rd32(PTR(payload + 4));
+    ++kb_cb_calls;
+}
+
+static void test_steam_keyboard(void) {
+    uint64_t stack[128] = {0};
+    CPU c = {0};
+    c.rsp = PTR(stack + 128);
+    I_steam_api64_dll_SteamUtils(&c);
+    uint64_t utils = c.rax;
+    assert(utils != 0);
+    uint64_t vtbl = rd64(utils);
+
+    // Without a native keyboard handler, IsSteamInBigPictureMode (slot 17) reports 0.
+    uint64_t a1[1] = {utils};
+    assert(!PSRecompGuestCall(&c, rd64(vtbl + 17 * 8), 1, a1));
+
+    // Register native handler -> slot 17 reports 1.
+    PSRecompSetKeyboardHandler(test_kb_handler);
+    CPU q = c;
+    q.rcx = utils;
+    call_ind_slow(&q, rd64(vtbl + 17 * 8));
+    assert(q.rax == 1);
+
+    // Register synthetic Steam CCallback for ID 714 (GamepadTextInputDismissed_t).
+    uint64_t cb_vtbl[2] = {PSRecompHostFn(check_kb_dismissed, "kb_cb"), 0};
+    uint8_t cb_obj[32] = {0};
+    wr64(PTR(cb_obj), PTR(cb_vtbl));
+    kb_expected_cb = PTR(cb_obj);
+    c.rcx = PTR(cb_obj); c.rdx = 714;
+    I_steam_api64_dll_SteamAPI_RegisterCallback(&c);
+    assert((cb_obj[8] & 1) && rd32(PTR(cb_obj + 12)) == 714);
+
+    // ShowGamepadTextInput (slot 20): 6 args (this, mode, line_mode, desc, max_chars, existing)
+    uint64_t show_args[6] = {utils, 1, 0, PTR("Character Name"), 14, PTR("Cursed")};
+    assert(PSRecompGuestCall(&c, rd64(vtbl + 20 * 8), 6, show_args) == 1);
+    assert(kb_show_calls == 1 && kb_last_pw == 1 && kb_last_max == 14);
+    assert(!strcmp(kb_last_desc, "Character Name") && !strcmp(kb_last_init, "Cursed"));
+
+    // Confirm with "Bearer" -> SteamAPI_RunCallbacks dispatches callback 714.
+    PSRecompSubmitKeyboard(1, "Bearer");
+    I_steam_api64_dll_SteamAPI_RunCallbacks(&c);
+    assert(kb_cb_calls == 1 && kb_last_submitted == 1 && kb_last_len == 6);
+
+    // GetEnteredGamepadTextLength (slot 21) returns strlen (DS2 adds +1 itself).
+    q = c; q.rcx = utils;
+    call_ind_slow(&q, rd64(vtbl + 21 * 8));
+    assert(q.rax == 6);
+
+    // GetEnteredGamepadTextInput (slot 22) writes NUL-terminated text into strlen+1 buffer.
+    char out[16];
+    memset(out, 0x55, sizeof out);
+    q = c; q.rcx = utils; q.rdx = PTR(out); q.r8 = 7;
+    call_ind_slow(&q, rd64(vtbl + 22 * 8));
+    assert(q.rax == 1 && !strcmp(out, "Bearer"));
+
+    // Cancel flow delivers m_bSubmitted == 0.
+    PSRecompSubmitKeyboard(0, "");
+    I_steam_api64_dll_SteamAPI_RunCallbacks(&c);
+    assert(kb_cb_calls == 2 && kb_last_submitted == 0 && kb_last_len == 0);
+
+    // Unregister clears registered bit and stops further callbacks.
+    c.rcx = PTR(cb_obj);
+    I_steam_api64_dll_SteamAPI_UnregisterCallback(&c);
+    assert((cb_obj[8] & 1) == 0);
+    PSRecompSubmitKeyboard(1, "Ignored");
+    I_steam_api64_dll_SteamAPI_RunCallbacks(&c);
+    assert(kb_cb_calls == 2);
+
+    PSRecompSetKeyboardHandler(NULL);
+    q = c; q.rcx = utils;
+    call_ind_slow(&q, rd64(vtbl + 17 * 8));
+    assert(q.rax == 0);
+}
+
+static uint32_t poll_pad(uint16_t buttons, uint8_t lt, uint8_t rt, int16_t lx) {
+    CPU c = {0};
+    uint8_t state[16] = {0}, repeat[16] = {0};
+    I_user32_dll_PeekMessageW(&c); // Scholar begins its next game loop
+    c.rcx = 0; c.rdx = PTR(state);
+    I_xinput1_3_dll__2(&c);
+    assert(!c.rax && rd16(PTR(state + 4)) == buttons);
+    assert(state[6] == lt && state[7] == rt && (int16_t)rd16(PTR(state + 8)) == lx);
+    // Device discovery and gameplay can both query player zero this frame.
+    c.rdx = PTR(repeat);
+    I_xinput1_3_dll__2(&c);
+    assert(!c.rax && !memcmp(state, repeat, sizeof state));
+    return rd32(PTR(state));
+}
+
+void test_recomp_misc_init_pad(void) {
+    poll_pad(0x0200, 0, 0, 0);
+}
+
+static void test_gamepad_sampling(void) {
+    enum { RB = 0x0200, LB = 0x0100, B = 0x2000 };
+    PSRecompGamepadState pad = { .connected = 1 };
+    PSRecompSetGamepad(&pad);
+    uint32_t idle = poll_pad(0, 0, 0, 0);
+    assert(poll_pad(0, 0, 0, 0) == idle);
+
+    // A genuine chord stays together. The release gets its own packet.
+    pad.buttons = B; pad.right_trigger = 255;
+    PSRecompSetGamepad(&pad);
+    pad.buttons = 0; pad.right_trigger = 0;
+    PSRecompSetGamepad(&pad);
+    uint32_t tapped = poll_pad(B, 0, 255, 0);
+    assert(tapped != idle && poll_pad(0, 0, 0, 0) != tapped);
+
+    // Two R1 taps finish between polls. Neither the second press nor the
+    // intervening release can disappear. Analog movement stays live.
+    for (unsigned i = 0; i < 2; ++i) {
+        pad.buttons = RB; PSRecompSetGamepad(&pad);
+        pad.buttons = 0; PSRecompSetGamepad(&pad);
+    }
+    uint32_t first = poll_pad(RB, 0, 0, 0);
+    uint32_t gap = poll_pad(0, 0, 0, 0);
+    uint32_t second = poll_pad(RB, 0, 0, 0);
+    assert(first != gap && gap != second);
+    pad.thumb_lx = 16000; PSRecompSetGamepad(&pad);
+    assert(poll_pad(0, 0, 0, 16000) != second);
+    pad.thumb_lx = 0;
+
+    // R1 then L2 before one game frame must not become a single chord.
+    pad.buttons = RB; PSRecompSetGamepad(&pad);
+    pad.buttons = 0; PSRecompSetGamepad(&pad);
+    for (unsigned i = 1; i <= 255; ++i) {
+        pad.left_trigger = (uint8_t)i; PSRecompSetGamepad(&pad);
+    }
+    pad.left_trigger = 0; PSRecompSetGamepad(&pad);
+    poll_pad(RB, 0, 0, 0);
+    poll_pad(0, 255, 0, 0);
+    poll_pad(0, 0, 0, 0);
+
+    // Both actions can start and finish before a poll with a brief overlap.
+    pad.buttons = RB; PSRecompSetGamepad(&pad);
+    pad.left_trigger = 255; PSRecompSetGamepad(&pad);
+    pad.buttons = 0; PSRecompSetGamepad(&pad);
+    pad.left_trigger = 0; PSRecompSetGamepad(&pad);
+    poll_pad(RB, 0, 0, 0);
+    poll_pad(0, 255, 0, 0);
+    poll_pad(0, 0, 0, 0);
+
+    // A slight overlap followed by an R1 release leaves just L2. A held
+    // shoulder must not generate extra edges when a stick or trigger moves.
+    pad.buttons = RB; PSRecompSetGamepad(&pad);
+    uint32_t held = poll_pad(RB, 0, 0, 0);
+    assert(poll_pad(RB, 0, 0, 0) == held);
+    pad.left_trigger = 190; PSRecompSetGamepad(&pad);
+    pad.buttons = 0; PSRecompSetGamepad(&pad);
+    poll_pad(0, 190, 0, 0);
+    pad.left_trigger = 128; PSRecompSetGamepad(&pad);
+    pad.thumb_lx = -2000; PSRecompSetGamepad(&pad);
+    poll_pad(0, 128, 0, -2000);
+    pad.left_trigger = 0; PSRecompSetGamepad(&pad);
+    pad.left_trigger = 225; PSRecompSetGamepad(&pad);
+    poll_pad(0, 0, 0, -2000);
+    poll_pad(0, 225, 0, -2000);
+    pad.left_trigger = 0; PSRecompSetGamepad(&pad);
+    poll_pad(0, 0, 0, -2000);
+
+    // Hold guard through a rapid R1 release/repress, with no manufactured L2.
+    pad.buttons = LB | RB; PSRecompSetGamepad(&pad);
+    poll_pad(LB | RB, 0, 0, -2000);
+    pad.buttons = LB; PSRecompSetGamepad(&pad);
+    pad.buttons = LB | RB; PSRecompSetGamepad(&pad);
+    poll_pad(LB, 0, 0, -2000);
+    poll_pad(LB | RB, 0, 0, -2000);
+
+    // A disconnect cancels pending input immediately, even in the same frame.
+    CPU c = {0};
+    uint8_t state[16] = {0};
+    pad.left_trigger = 255; PSRecompSetGamepad(&pad);
+    PSRecompSetGamepad(NULL);
+    c.rdx = PTR(state);
+    I_xinput1_3_dll__2(&c);
+    assert(c.rax == 1167);
+    pad = (PSRecompGamepadState){.connected = 1};
+    PSRecompSetGamepad(&pad);
+    poll_pad(0, 0, 0, 0);
+
+    // If more changes arrive than fit during a stall, synchronize to the
+    // fresh input rather than replaying a burst of old attacks.
+    for (unsigned i = 0; i < PAD_TRANSITIONS; ++i) {
+        pad.buttons ^= RB;
+        PSRecompSetGamepad(&pad);
+    }
+    pad.buttons = LB;
+    PSRecompSetGamepad(&pad);
+    poll_pad(LB, 0, 0, 0);
+    poll_pad(LB, 0, 0, 0);
+    PSRecompSetGamepad(NULL);
+}
+
+static void test_blend_bc_and_xinput(void) {
+    assert(PSMetalBlendFactor(7, 0) == 8 && PSMetalBlendFactor(8, 0) == 9);
+    assert(PSMetalBlendFactor(9, 0) == 6 && PSMetalBlendFactor(10, 0) == 7);
+    assert(PSMetalBlendFactor(14, 0) == 11 && PSMetalBlendFactor(14, 1) == 13);
+
+    unsigned char src[32] = {0, 248, 0, 0}, pixels[4 * 5 + 1] = {0};
+    pixels[20] = 37;
+    src[17] = 248;
+    assert(PSDecodeBC(1, src, 16, 1, 5, pixels) && pixels[0] == 255 && pixels[16] == 255 && pixels[20] == 37);
+    assert(!PSDecodeBC(1, src, 7, 1, 1, pixels));
+    src[0] = 0; src[1] = 0; src[4] = 3;
+    assert(PSDecodeBC(1, src, 8, 1, 1, pixels) && !pixels[3]);
+    src[0] = 4; src[9] = 248;
+    assert(PSDecodeBC(2, src, 16, 1, 1, pixels) && pixels[3] == 68);
+    src[0] = 255; src[1] = 0; src[2] = 2;
+    assert(PSDecodeBC(3, src, 16, 1, 1, pixels) && pixels[3] == 218);
+
+    // XInput gamepad state round-trip
+    CPU c = {0};
+    uint8_t xstate[16] = {0};
+    c.rcx = 0; c.rdx = PTR(xstate);
+    I_xinput1_3_dll__2(&c); assert(c.rax == 1167); // disconnected by default
+    PSRecompGamepadState pad = {.connected = 1, .buttons = 0x1010, .left_trigger = 200, .right_trigger = 255, .thumb_lx = 12345, .thumb_ly = -23456};
+    PSRecompSetGamepad(&pad);
+    c.rcx = 0; c.rdx = PTR(xstate);
+    I_xinput1_3_dll__2(&c);
+    assert(c.rax == 0 && rd32(PTR(xstate)) >= 1 && rd16(PTR(xstate + 4)) == 0x1010 && xstate[6] == 200 && xstate[7] == 255);
+    assert((int16_t)rd16(PTR(xstate + 8)) == 12345 && (int16_t)rd16(PTR(xstate + 10)) == -23456);
+    c.rcx = 0; c.rdx = 0; I_xinput1_3_dll__3(&c); assert(c.rax == 0);
+    c.rcx = 1; c.rdx = PTR(xstate); I_xinput1_3_dll__2(&c); assert(c.rax == 1167); // only player 0
+    PSRecompSetGamepad(NULL);
+    c.rcx = 0; c.rdx = PTR(xstate); I_xinput1_3_dll__2(&c); assert(c.rax == 1167);
+}
+
+void test_recomp_misc(void) {
+    test_cursor();
+    test_render_size();
+    test_steam_keyboard();
+    test_gamepad_sampling();
+    test_frame_timing();
+    test_metal_cache();
+    test_blend_bc_and_xinput();
+}

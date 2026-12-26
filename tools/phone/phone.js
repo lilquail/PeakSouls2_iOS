@@ -12,17 +12,9 @@ function message(text, state = "") {
 function ready() {
   const text = $("paste").value.trim();
   const lines = text.split(/\r?\n/);
-  const startup = lines[0].includes(" | Scholar startup · iOS ");
-  const isDirect = lines.some(line => line.startsWith("Direct Valve Steamworks:")) &&
-    lines.some(line => /^Relaunch \d+, exit requested [01], code \d+$/.test(line));
-  const isCheckpoint = lines.length >= 2 && /^(Reached the compiled entry\.|Stopped by user at )/.test(lines[1]);
-  const recovered = lines[0].includes(" | Recovered crash log · iOS ") &&
-    lines[1]?.startsWith("Previous session ") && lines.includes("Session log:") &&
-    lines.some(line => /^\[(?:\+\d+\.\d+s\]\[|fault\])/.test(line));
+  // Lightweight header & bounds guard; tools/dev.py owns authoritative report validation.
   const valid = /^PeakSouls \d{2,4} · [0-9A-F]{8} \| .{1,100}$/.test(lines[0]) &&
-    lines.length >= 3 && lines.length <= 320 && lines.every(line => line.length <= 512) &&
-    (startup || recovered ? text.length <= 24000 && (recovered || isDirect || isCheckpoint) :
-      lines.length <= 40 && text.length <= 2400 && /^(ALL PASSED|FAILED)$/.test(lines[1]));
+    lines.length >= 3 && text.length <= 24000;
   const mismatch = crash && currentBuild && (crash.meta.slice_uuid && currentBuild.executableUUID
     ? crash.meta.slice_uuid.toLowerCase() !== currentBuild.executableUUID
     : crash.meta.app_version !== "?" && crash.meta.app_version !== currentBuild.version);

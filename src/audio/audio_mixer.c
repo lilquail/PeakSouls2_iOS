@@ -1,25 +1,18 @@
 #include "audio_mixer.h"
 #include "audio_decode.h"
+#include "../graphics/ps_lock.h"
 
 #include <math.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#else
+#ifndef _WIN32
 #include <pthread.h>
 #include <sys/time.h>
 #include <time.h>
 #ifdef __APPLE__
 extern int pthread_set_qos_class_self_np(unsigned int qos_class, int relative_priority);
-typedef struct { uint32_t _os_unfair_lock_opaque; } ps_mix_unfair_lock_t;
-extern void os_unfair_lock_lock(ps_mix_unfair_lock_t *lock);
-extern void os_unfair_lock_unlock(ps_mix_unfair_lock_t *lock);
 #endif
 #endif
 
@@ -57,7 +50,6 @@ typedef struct {
     _Atomic uint32_t handle; // 0 = free (published with release after setup)
     MixStream *stream;
     uint32_t src_rate;
-    uint32_t src_ch;
     uint32_t total_samples;
 
     float volume;
@@ -116,8 +108,9 @@ static void init_categories(void) {
     for (int i = 0; i < PS_AUDIO_CATS; ++i) g_cat_vol[i] = g_cat_pitch[i] = 1.0f;
 }
 
+static PSFastLock g_mix_lock = PS_FAST_LOCK_INIT;
+
 #ifdef _WIN32
-static CRITICAL_SECTION g_mix_cs;
 static CRITICAL_SECTION g_feed_cs;
 static HANDLE g_feed_ev = NULL;
 static HANDLE g_feeder_thread = NULL;
@@ -125,7 +118,6 @@ static INIT_ONCE g_init_once = INIT_ONCE_STATIC_INIT;
 
 static BOOL CALLBACK win_init_cb(PINIT_ONCE o, PVOID p, PVOID *ctx) {
     (void)o; (void)p; (void)ctx;
-    InitializeCriticalSection(&g_mix_cs);
     InitializeCriticalSection(&g_feed_cs);
     g_feed_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
     init_categories();
@@ -134,17 +126,10 @@ static BOOL CALLBACK win_init_cb(PINIT_ONCE o, PVOID p, PVOID *ctx) {
 static void mix_ensure_init(void) {
     InitOnceExecuteOnce(&g_init_once, win_init_cb, NULL, NULL);
 }
-static void mix_lock(void) { mix_ensure_init(); EnterCriticalSection(&g_mix_cs); }
-static void mix_unlock(void) { LeaveCriticalSection(&g_mix_cs); }
 static void feed_lock(void) { mix_ensure_init(); EnterCriticalSection(&g_feed_cs); }
 static void feed_unlock(void) { LeaveCriticalSection(&g_feed_cs); }
 static void feed_signal_nonrt(void) { if (g_feed_ev) SetEvent(g_feed_ev); }
 #else
-#ifdef __APPLE__
-static ps_mix_unfair_lock_t g_mix_mu;
-#else
-static pthread_mutex_t g_mix_mu = PTHREAD_MUTEX_INITIALIZER;
-#endif
 static pthread_mutex_t g_feed_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_feed_cv = PTHREAD_COND_INITIALIZER;
 static pthread_t g_feeder_thread;
@@ -153,13 +138,6 @@ static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
 static void mix_ensure_init(void) {
     pthread_once(&g_init_once, init_categories);
 }
-#ifdef __APPLE__
-static void mix_lock(void) { mix_ensure_init(); os_unfair_lock_lock(&g_mix_mu); }
-static void mix_unlock(void) { os_unfair_lock_unlock(&g_mix_mu); }
-#else
-static void mix_lock(void) { mix_ensure_init(); pthread_mutex_lock(&g_mix_mu); }
-static void mix_unlock(void) { pthread_mutex_unlock(&g_mix_mu); }
-#endif
 static void feed_lock(void) { mix_ensure_init(); pthread_mutex_lock(&g_feed_mu); }
 static void feed_unlock(void) { pthread_mutex_unlock(&g_feed_mu); }
 static void feed_signal_nonrt(void) {
@@ -168,6 +146,9 @@ static void feed_signal_nonrt(void) {
     pthread_mutex_unlock(&g_feed_mu);
 }
 #endif
+
+static void mix_lock(void) { mix_ensure_init(); ps_fast_lock(&g_mix_lock); }
+static void mix_unlock(void) { ps_fast_unlock(&g_mix_lock); }
 
 static MixStream *stream_alloc(void) {
     MixStream *s = NULL;
@@ -206,6 +187,13 @@ static void stream_pool_drain(void) {
     for (int i = 0; i < n; ++i) free(drop[i]);
 }
 
+static int stream_loop_seek(MixStream *s) {
+    uint32_t target = (s->has_loop_points && s->loop_end > s->loop_start) ? s->loop_start : 0;
+    if (!ps_dec_seek(s->dec, target)) return 0;
+    s->dec_total_fed = target;
+    return 1;
+}
+
 // Refill up to `max_frames` decoded source frames into stream's SPSC ring.
 // Called ONLY by the producer (caller during prefill, feeder thread in realtime mode,
 // or synchronous fallback when realtime mode is off). Never holds mix_lock.
@@ -228,12 +216,9 @@ static uint32_t stream_refill_producer(MixStream *s, uint32_t max_frames) {
         if (want > 512) want = 512;
 
         if (s->looping && s->has_loop_points && s->loop_end > s->loop_start) {
-            if (s->dec_total_fed >= s->loop_end) {
-                if (!ps_dec_seek(s->dec, s->loop_start)) {
-                    atomic_store_explicit(&s->dec_eof, 1, memory_order_release);
-                    break;
-                }
-                s->dec_total_fed = s->loop_start;
+            if (s->dec_total_fed >= s->loop_end && !stream_loop_seek(s)) {
+                atomic_store_explicit(&s->dec_eof, 1, memory_order_release);
+                break;
             }
             uint32_t until_loop = s->loop_end - s->dec_total_fed;
             if (want > until_loop) want = until_loop;
@@ -241,19 +226,7 @@ static uint32_t stream_refill_producer(MixStream *s, uint32_t max_frames) {
 
         uint32_t got = ps_dec_read(s->dec, tmp, want);
         if (got == 0) {
-            if (s->looping) {
-                uint32_t target = (s->has_loop_points && s->loop_end > s->loop_start) ? s->loop_start : 0;
-                if (!ps_dec_seek(s->dec, target)) {
-                    atomic_store_explicit(&s->dec_eof, 1, memory_order_release);
-                    break;
-                }
-                s->dec_total_fed = target;
-                got = ps_dec_read(s->dec, tmp, want);
-                if (got == 0) {
-                    atomic_store_explicit(&s->dec_eof, 1, memory_order_release);
-                    break;
-                }
-            } else {
+            if (!s->looping || !stream_loop_seek(s) || (got = ps_dec_read(s->dec, tmp, want)) == 0) {
                 atomic_store_explicit(&s->dec_eof, 1, memory_order_release);
                 break;
             }
@@ -477,7 +450,6 @@ static void voice_clear_non_atomic_locked(MixVoice *v) {
     // Clear all non-atomic fields without overwriting _Atomic handle/eof non-atomically.
     v->stream = NULL;
     v->src_rate = 0;
-    v->src_ch = 0;
     v->total_samples = 0;
     v->volume = 0.0f;
     v->pitch = 0.0f;
@@ -763,7 +735,6 @@ uint32_t ps_audio_play(Fsb5Bank *bank, uint32_t sample_index, const PsAudioPlayP
     atomic_store_explicit(&v->eof, 0, memory_order_relaxed);
     v->stream = stream;
     v->src_rate = ps_dec_sample_rate(dec);
-    v->src_ch = stream->src_ch;
     v->total_samples = total_samples;
     v->volume = params && params->volume >= 0.0f ? params->volume : 1.0f;
     v->pitch = params && params->pitch > 0.01f ? clampf(params->pitch, 0.125f, 4.0f) : 1.0f;
@@ -956,6 +927,25 @@ void ps_audio_set_output_paused(int paused) {
     }
 }
 
+static inline void mix_unity_span(float *restrict dst, const float *restrict src,
+                                  uint32_t n, int stereo, float *gl_io, float *gr_io,
+                                  float dgl, float dgr) {
+    float gl = *gl_io, gr = *gr_io;
+    int ramp = (dgl != 0.0f || dgr != 0.0f);
+    for (uint32_t k = 0; k < n; ++k) {
+        float sl = stereo ? src[k * 2] : src[k];
+        float sr = stereo ? src[k * 2 + 1] : sl;
+        dst[k * 2]     += sl * gl;
+        dst[k * 2 + 1] += sr * gr;
+        if (ramp) {
+            gl += dgl;
+            gr += dgr;
+        }
+    }
+    *gl_io = gl;
+    *gr_io = gr;
+}
+
 void ps_audio_mix(float *out_lr, uint32_t frames) {
     if (!out_lr || frames == 0) return;
     memset(out_lr, 0, (size_t)frames * 2u * sizeof(float));
@@ -1006,7 +996,7 @@ void ps_audio_mix(float *out_lr, uint32_t frames) {
         if (step > 8.0) step = 8.0;
 
         MixStream *s = v->stream;
-        uint32_t ch = v->src_ch;
+        uint32_t ch = s->src_ch;
         uint32_t count = v->fade_step < 0.0f && v->fade_left < frames ? v->fade_left : frames;
         int silent = (gl == 0.0f && gr == 0.0f && tgt_l == 0.0f && tgt_r == 0.0f);
         if (step == 1.0 && v->fade_left == 0 && v->src_frac == 0.0) {
@@ -1023,40 +1013,9 @@ void ps_audio_mix(float *out_lr, uint32_t frames) {
                 if (n > contig) n = contig;
                 if (!silent) {
                     any_mixed = 1;
-                    float *dst = out_lr + (size_t)f * 2u;
-                    if (dgl == 0.0f && dgr == 0.0f) {
-                        if (ch == 1) {
-                            const float *src = s->ring + pos;
-                            for (uint32_t k = 0; k < n; ++k) {
-                                float sample = src[k];
-                                dst[k * 2]     += sample * gl;
-                                dst[k * 2 + 1] += sample * gr;
-                            }
-                        } else {
-                            const float *src = s->ring + (size_t)pos * 2u;
-                            for (uint32_t k = 0; k < n; ++k) {
-                                dst[k * 2]     += src[k * 2]     * gl;
-                                dst[k * 2 + 1] += src[k * 2 + 1] * gr;
-                            }
-                        }
-                    } else if (ch == 1) {
-                        const float *src = s->ring + pos;
-                        for (uint32_t k = 0; k < n; ++k) {
-                            float sample = src[k];
-                            dst[k * 2]     += sample * gl;
-                            dst[k * 2 + 1] += sample * gr;
-                            gl += dgl;
-                            gr += dgr;
-                        }
-                    } else {
-                        const float *src = s->ring + (size_t)pos * 2u;
-                        for (uint32_t k = 0; k < n; ++k) {
-                            dst[k * 2]     += src[k * 2]     * gl;
-                            dst[k * 2 + 1] += src[k * 2 + 1] * gr;
-                            gl += dgl;
-                            gr += dgr;
-                        }
-                    }
+                    int stereo = (ch != 1);
+                    const float *src = s->ring + (size_t)pos * (stereo ? 2u : 1u);
+                    mix_unity_span(out_lr + (size_t)f * 2u, src, n, stereo, &gl, &gr, dgl, dgr);
                 }
                 voice_ring_consume(v, s, rd, n);
                 f += n;

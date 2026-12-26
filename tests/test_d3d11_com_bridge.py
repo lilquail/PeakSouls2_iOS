@@ -4,12 +4,9 @@ Compiles a real x86-64 C guest program making standard Win64 D3D11/DXGI COM vtab
 executes its x86-64 machine code under Unicorn, and dispatches every direct import,
 COM vtable read, COM method call, and Map() write through PSD3D11ComBridge -> PSD3D11Runtime -> PSDxbcToMsl.
 """
-from concurrent.futures import ThreadPoolExecutor
-import ctypes
-import os
 from pathlib import Path
+import ctypes
 import struct
-import subprocess
 import tempfile
 import unittest
 
@@ -21,7 +18,8 @@ try:
 except ImportError:
     HAS_EMU = False
 
-from tools.config import ROOT, SRC_GRAPHICS as GRAPHICS, find_clang, find_fxc
+from tests import _build
+from tools import config
 
 OBJ_BASE   = 0x620000000000
 VTBL_BASE  = 0x620100000000
@@ -126,8 +124,12 @@ uint32_t guest_main(const void *vs_dxbc, uint32_t vs_len, const void *ps_dxbc, u
         CALL0(query,2,UINT);
     }
 
-    SwapDesc sd = { 1280, 720, 60, 1, 28, 0, 0, 1, 0, 32, 2, 0, 0x1234, 1, 0, 2, 0 };
+    SwapDesc sd = { 1280, 720, 60, 1, 28, 1, 2, 1, 0, 32, 2, 0, 0x1234, 1, 0, 2, 0 };
     if (CALL3(fac, 10, HRESULT, dev, &sd, &sc) != 0) return 108;
+    SwapDesc sd_back = {0};
+    if (CALL1(sc, 12, HRESULT, &sd_back) != 0) return 154;
+    if (sd_back.Width != 1280 || sd_back.Height != 720 || sd_back.Scan != 1 ||
+        sd_back.Scale != 2 || sd_back.Hwnd != 0x1234 || sd_back.Flags != 2) return 155;
 
     ComObj *bb0 = 0, *bb_rtv = 0;
     if (CALL3(sc, 9, HRESULT, 0, IID_TEX2D, &bb0) != 0) return 109;
@@ -358,62 +360,44 @@ __declspec(dllexport) void host_summary(HostState *h, uint32_t out[12]) {
 class D3D11ComBridgeUnicornTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.clang = find_clang()
-        cls.fxc = find_fxc()
-        if not cls.clang:
+        if not _build.CLANG:
             raise unittest.SkipTest("Clang not found")
         cls.td = tempfile.TemporaryDirectory()
         cls.tmp = Path(cls.td.name)
         cls.bridge_ios_o = cls.tmp / "bridge_ios.o"
-        cls.vs_bin = cls.tmp / "vs.dxbc"
-        cls.ps_bin = cls.tmp / "ps.dxbc"
         cls.dll_path = cls.tmp / "com_bridge_host.dll"
         cls.guest_dll = cls.tmp / "guest.dll"
 
         cmds = [
-            [str(cls.clang), "-target", "arm64-apple-ios18.0", "-ffreestanding",
-             "-Oz", "-Wall", "-Wextra", "-Werror", "-std=gnu11",
-             f"-I{GRAPHICS}", "-c", str(GRAPHICS / "d3d11_com_bridge.c"),
-             "-o", str(cls.bridge_ios_o)],
+            _build.ios_obj_cmd(
+                config.SRC_GRAPHICS / "d3d11_com_bridge.c", cls.bridge_ios_o,
+                includes=(config.SRC_GRAPHICS,),
+            ),
         ]
         guest_obj = cls.tmp / "guest.obj"
-        if HAS_EMU and cls.fxc:
-            hlsl = cls.tmp / "s.hlsl"
-            hlsl.write_text(
-                "cbuffer C : register(b0) { float4 m[4]; };\n"
-                "float4 vs(float4 p : POSITION) : SV_Position { return p + m[0]; }\n"
-                "float4 ps(float4 p : SV_Position) : SV_Target0 { return m[0]; }\n",
-                encoding="ascii",
-            )
+        if HAS_EMU and _build.FXC:
+            shader_cmds, cls.vs_bin, cls.ps_bin = _build.simple_vs_ps_cmds(cls.tmp)
             host_c = cls.tmp / "host.c"
             host_c.write_text(HOST_BRIDGE_DLL_C, encoding="ascii")
             guest_c = cls.tmp / "guest.c"
             guest_c.write_text(GUEST_X64_C, encoding="ascii")
             cmds.extend([
-                [str(cls.fxc), "/nologo", "/WX", "/T", "vs_5_0", "/E", "vs", "/Fo", str(cls.vs_bin), str(hlsl)],
-                [str(cls.fxc), "/nologo", "/WX", "/T", "ps_5_0", "/E", "ps", "/Fo", str(cls.ps_bin), str(hlsl)],
-                [str(cls.clang), "-std=c11", "-O0", "-fuse-ld=lld", "-Wall", "-Wextra", "-Werror",
-                 f"-I{GRAPHICS}", "-shared",
-                 str(GRAPHICS / "dxbc_msl.c"), str(GRAPHICS / "d3d11_runtime.c"),
-                 str(GRAPHICS / "d3d11_com_bridge.c"), str(host_c),
-                 "-o", str(cls.dll_path)],
-                [str(cls.clang), "-target", "x86_64-pc-windows-msvc", "-O2", "-ffreestanding",
+                *shader_cmds,
+                _build.host_cmd(
+                    (*config.GFX_SRCS, host_c), cls.dll_path,
+                    lld=True, shared=True, includes=(config.SRC_GRAPHICS,),
+                ),
+                [str(_build.CLANG), "-target", "x86_64-pc-windows-msvc", "-O2", "-ffreestanding",
                  "-fno-builtin", "-fno-stack-protector", "-mno-stack-arg-probe",
                  "-c", str(guest_c), "-o", str(guest_obj)],
             ])
-        with ThreadPoolExecutor(max_workers=len(cmds)) as pool:
-            for r in pool.map(lambda c: subprocess.run(c, capture_output=True, text=True), cmds):
-                if r.returncode != 0:
-                    raise RuntimeError(f"Build step failed:\n{r.stdout}\n{r.stderr}")
-        if HAS_EMU and cls.fxc:
-            lld_link = cls.clang.with_name("lld-link.exe")
-            r = subprocess.run(
-                [str(lld_link), "/dll", "/noentry", "/export:guest_main",
-                 "/base:0x140000000", f"/out:{cls.guest_dll}", str(guest_obj)],
-                capture_output=True, text=True,
-            )
-            if r.returncode != 0:
-                raise RuntimeError(f"lld-link failed:\n{r.stdout}\n{r.stderr}")
+        _build.run_parallel(cmds)
+        if HAS_EMU and _build.FXC:
+            lld_link = _build.CLANG.with_name("lld-link.exe")
+            _build.run_parallel([[
+                lld_link, "/dll", "/noentry", "/export:guest_main",
+                "/base:0x140000000", f"/out:{cls.guest_dll}", guest_obj,
+            ]])
 
     @classmethod
     def tearDownClass(cls):
@@ -425,7 +409,7 @@ class D3D11ComBridgeUnicornTests(unittest.TestCase):
 
     @unittest.skipUnless(HAS_EMU, "Requires unicorn + lief (run with .venv)")
     def test_x64_guest_com_vtable_end_to_end(self):
-        if not self.fxc:
+        if not _build.FXC:
             self.skipTest("fxc.exe not found")
         vs_bytes, ps_bytes = self.vs_bin.read_bytes(), self.ps_bin.read_bytes()
         dll_path, guest_dll = self.dll_path, self.guest_dll
@@ -556,8 +540,7 @@ class D3D11ComBridgeUnicornTests(unittest.TestCase):
             self.assertEqual(summary[11], 0x3e800007, "XMM3 depth / stack stencil mismatch")
         finally:
             dll.host_destroy(host)
-            ctypes.windll.kernel32.FreeLibrary.argtypes = [ctypes.c_void_p]
-            ctypes.windll.kernel32.FreeLibrary(dll._handle)
+            _build.free_dll(dll)
 
 
 if __name__ == "__main__":

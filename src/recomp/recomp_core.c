@@ -10,6 +10,9 @@
 #include <unistd.h>
 #endif
 #include "recomp_rt.h"
+#ifdef __APPLE__
+#include "recomp_ios.h"
+#endif
 #include <math.h>
 #include <setjmp.h>
 #include <stdarg.h>
@@ -87,14 +90,6 @@ uint64_t PSRecompHostFn(gfn fn, const char *name) {
     return PS_RECOMP_HOSTFN_BASE + 16ULL * (uint64_t)count;
 }
 
-const char *PSRecompHostName(uint64_t addr) {
-    int count = atomic_load_explicit(&g_host_fn_count, memory_order_acquire);
-    if (addr >= PS_RECOMP_HOSTFN_BASE && addr < PS_RECOMP_HOSTFN_BASE + 16ULL * (uint64_t)count) {
-        return g_host_fns[(addr - PS_RECOMP_HOSTFN_BASE) / 16].name;
-    }
-    return NULL;
-}
-
 // ---------------- fast indirect dispatch ----------------
 
 gfn *rt_fast_tab;
@@ -129,8 +124,6 @@ typedef struct {
 } TrampCacheSlot;
 static TrampCacheSlot g_tramp_cache[TRAMP_CACHE_SIZE];
 
-extern void PSRecompWin32PerfStats(PSRecompPerfStats *out);
-extern void PSRecompFmodPerfStats(uint64_t *ns, uint64_t *calls);
 void PSRecompGetPerfStats(PSRecompPerfStats *out) {
     if (!out) return;
     memset(out, 0, sizeof *out);
@@ -144,7 +137,7 @@ static inline uint32_t hash_addr(uint64_t addr, uint32_t mask) {
 
 static inline int has_guest_func(uint64_t addr) {
     uint64_t off = addr - gimage_base;
-    if (__builtin_expect(off < g_func_bitmap_len, 1)) {
+    if (__builtin_expect(g_func_bitmap && off < g_func_bitmap_len, 1)) {
         return (g_func_bitmap[off >> 3] >> (off & 7u)) & 1;
     }
     return 0;
@@ -185,17 +178,6 @@ static inline void tramp_cache_put(uint64_t addr, gfn fn) {
     atomic_store_explicit(&s->addr, addr, memory_order_relaxed);
     atomic_store_explicit(&s->fn, (uintptr_t)fn, memory_order_relaxed);
     atomic_store_explicit(&s->seq, cur + 2u, memory_order_release);
-}
-
-static gfn find_in(const GFunc *funcs, int count, uint64_t addr) {
-    int lo = 0, hi = count - 1;
-    while (lo <= hi) {
-        int mid = lo + (hi - lo) / 2;
-        if (funcs[mid].addr == addr) return funcs[mid].fn;
-        if (funcs[mid].addr < addr) lo = mid + 1;
-        else hi = mid - 1;
-    }
-    return NULL;
 }
 
 static void init_fast_table(void) {
@@ -251,13 +233,13 @@ static void init_fast_table(void) {
 
 static inline gfn find_guest_func(uint64_t addr) {
     if (__builtin_expect(addr >= gimage_base && addr < gimage_base + gimage_size, 1)) {
-        if (g_func_bitmap && !has_guest_func(addr)) return NULL;
+        if (!has_guest_func(addr)) return NULL;
         uint64_t off = addr - rt_fast_lo;
         if (rt_fast_tab && !(off & 15ULL) && (off >> 4) < rt_fast_n) {
             gfn fn = rt_fast_tab[off >> 4];
             if (fn) return fn;
         }
-        return g_func_bitmap ? ht_lookup(addr) : find_in(gfuncs, ngfuncs, addr);
+        return ht_lookup(addr);
     }
     return NULL;
 }
@@ -353,7 +335,7 @@ static inline int resumes_native_caller(const CPU *c, uint64_t target) {
 // that return. Use the instruction heuristic solely for inline continuations
 // that have no entry of their own.
 static inline int inline_return_site(uint64_t target) {
-    return is_call_return_site(target) && !(g_func_bitmap ? has_guest_func(target) : (find_guest_func(target) != NULL));
+    return is_call_return_site(target) && !has_guest_func(target);
 }
 
 static gfn resolve_trampoline(uint64_t target) {
@@ -446,8 +428,6 @@ void call_ind_tail(CPU *c) {
 
 static char g_aot_fatal[256];
 #ifdef __APPLE__
-extern void PSAOTExit(unsigned code);
-extern void PSAOTLogLine(const char *tag, const char *msg);
 unsigned PSAOTLastFatal(char *out, unsigned capacity) {
     if (!capacity) return 0;
     out[0] = 0;
@@ -494,20 +474,21 @@ void call_ind_slow(CPU *c, uint64_t target) {
         if (PSRecompUnknownCall && PSRecompUnknownCall(c, target)) {
             return;
         }
-    }
-    gfn fn = find_guest_func(target);
-    if (!fn) fn = resolve_trampoline(target);
-    if (fn) {
-        fn(c);
-        return;
-    }
-    if (PSRecompUnknownCall && PSRecompUnknownCall(c, target)) {
-        return;
-    }
-    // Arxan obfuscated return: `lea rsp, [rsp+8]; jmp [rsp-8]` jumps to the
-    // caller's mid-function return address instead of executing `ret`.
-    if (is_call_return_site(target)) {
-        return;
+    } else {
+        gfn fn = find_guest_func(target);
+        if (!fn) fn = resolve_trampoline(target);
+        if (fn) {
+            fn(c);
+            return;
+        }
+        if (PSRecompUnknownCall && PSRecompUnknownCall(c, target)) {
+            return;
+        }
+        // Arxan obfuscated return: `lea rsp, [rsp+8]; jmp [rsp-8]` jumps to the
+        // caller's mid-function return address instead of executing `ret`.
+        if (is_call_return_site(target)) {
+            return;
+        }
     }
     uint64_t ret0 = (c->rsp >= 0x10000ULL) ? rd64(c->rsp) : 0ULL;
     char msg[256];
@@ -534,10 +515,7 @@ void bad_jump(CPU *c, uint64_t target, uint64_t from) {
 
 void missing_func(CPU *c, uint64_t target, uint64_t from) {
     gfn fn = find_guest_func(target);
-    if (!fn) {
-        uint64_t resolved = follow_arxan_trampoline(target);
-        if (resolved) fn = find_guest_func(resolved);
-    }
+    if (!fn) fn = resolve_trampoline(target);
     if (fn) {
         fn(c);
         return;
@@ -632,37 +610,6 @@ void cpu_cpuid(CPU *c) {
         c->rdx = (1u << 29) | (1u << 20) | (1u << 11); // LM, NX, SYSCALL
     } else {
         c->rax = c->rbx = c->rcx = c->rdx = 0;
-    }
-}
-
-double rd80(uint64_t a) {
-    uint64_t mant = rd64(a);
-    uint16_t exp_sign = rd16(a + 8);
-    int sign = (exp_sign >> 15) & 1;
-    int exp = (exp_sign & 0x7fff) - 16383;
-    if ((exp_sign & 0x7fff) == 0) return sign ? -0.0 : 0.0;
-    if ((exp_sign & 0x7fff) == 0x7fff) return (mant & 0x7fffffffffffffffULL) ? NAN : (sign ? -INFINITY : INFINITY);
-    double val = ldexp((double)mant, exp - 63);
-    return sign ? -val : val;
-}
-
-void wr80(uint64_t a, double v) {
-    uint64_t bits;
-    memcpy(&bits, &v, 8);
-    uint16_t sign = (uint16_t)((bits >> 48) & 0x8000u);
-    int exp = (int)((bits >> 52) & 0x7ffu);
-    uint64_t frac = bits & 0x000fffffffffffffULL;
-    if (exp == 0 && frac == 0) {
-        wr64(a, 0);
-        wr16(a + 8, sign);
-    } else if (exp == 0x7ff) {
-        wr64(a, frac ? 0xc000000000000000ULL : 0x8000000000000000ULL);
-        wr16(a + 8, (uint16_t)(sign | 0x7fffu));
-    } else {
-        uint64_t mant = (1ULL << 63) | (frac << 11);
-        uint16_t exp80 = (uint16_t)(sign | (uint16_t)(exp - 1023 + 16383));
-        wr64(a, mant);
-        wr16(a + 8, exp80);
     }
 }
 

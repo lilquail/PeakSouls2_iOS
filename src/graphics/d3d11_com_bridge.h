@@ -31,9 +31,8 @@ extern "C" {
 
 // Register indices matching x86-64 architectural order (RAX=0 .. R15=15)
 enum {
-    PS_X64_RAX = 0, PS_X64_RCX = 1, PS_X64_RDX = 2, PS_X64_RBX = 3,
-    PS_X64_RSP = 4, PS_X64_RBP = 5, PS_X64_RSI = 6, PS_X64_RDI = 7,
-    PS_X64_R8  = 8, PS_X64_R9  = 9
+    PS_X64_RAX = 0, PS_X64_RCX = 1, PS_X64_RDX = 2,
+    PS_X64_RSP = 4, PS_X64_R8  = 8, PS_X64_R9  = 9
 };
 
 typedef struct PSGuestMemOps {

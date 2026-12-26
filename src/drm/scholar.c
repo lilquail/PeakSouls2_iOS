@@ -1,16 +1,8 @@
 // Read-only PE64 layout validation, relocation, import verification, and BDT
 // archive sampling for Scholar build 9527516. All guest PE images are data.
 #include "scholar.h"
+#include "steam_wire.h"
 
-static uint32_t word(const uint8_t *p) {
-    return p[0] | ((uint32_t)p[1]<<8);
-}
-static uint32_t dword(const uint8_t *p) {
-    return word(p) | (word(p+2)<<16);
-}
-static void store32(uint8_t *p, uint32_t v) {
-    for (unsigned i=0;i<4;i++) p[i]=(uint8_t)(v>>(i*8));
-}
 static int inside(uint32_t address, uint32_t length, uint32_t start, uint32_t size) {
     return address>=start && length<=size && address-start<=size-length;
 }
@@ -23,47 +15,47 @@ static int backed(const PSImagePlan *plan, uint32_t address, uint32_t length) {
 }
 
 int PSGamePlan(PSImagePlan *plan, const uint8_t *p, unsigned bytes, uint64_t fileSize) {
-    if (bytes!=PS_GAME_PAGE || fileSize!=28200992 || word(p)!=0x5a4d) return 0;
-    unsigned off=dword(p+60);
+    if (bytes!=PS_GAME_PAGE || fileSize!=28200992 || ps_le16(p)!=0x5a4d) return 0;
+    unsigned off=ps_le32(p+60);
     if (off<64 || !inside(off,24+240,0,bytes)) return 0;
     const uint8_t *pe=p+off, *opt=pe+24, *dirs=opt+112;
-    unsigned count=word(pe+6), headers=dword(opt+60), imageBytes=dword(opt+56);
-    if (dword(pe)!=0x4550 || word(pe+4)!=0x8664 || word(pe+20)!=240 ||
-        word(opt)!=0x20b || dword(opt+108)!=16 || dword(opt+32)!=4096 ||
+    unsigned count=ps_le16(pe+6), headers=ps_le32(opt+60), imageBytes=ps_le32(opt+56);
+    if (ps_le32(pe)!=0x4550 || ps_le16(pe+4)!=0x8664 || ps_le16(pe+20)!=240 ||
+        ps_le16(opt)!=0x20b || ps_le32(opt+108)!=16 || ps_le32(opt+32)!=4096 ||
         count!=PS_IMAGE_SECTIONS || headers!=PS_IMAGE_HEADERS || imageBytes!=PS_IMAGE_BYTES ||
         !inside(off+24+240,40*count,0,headers)) return 0;
-    unsigned lastFile=headers, lastEnd=headers, entry=dword(opt+16);
+    unsigned lastFile=headers, lastEnd=headers, entry=ps_le32(opt+16);
+    uint32_t tail=0;
     int entryInCode=0;
-    plan->base=dword(opt+24) | ((uint64_t)dword(opt+28)<<32);
+    plan->base=ps_le64(opt+24);
     if (plan->base!=0x140000000ULL) return 0;
     plan->entry=entry;
     plan->headers=headers;
     plan->count=count;
     plan->imageBytes=imageBytes;
-    plan->tail=0;
     for (unsigned i=0;i<count;i++) {
         const uint8_t *s=opt+240+40*i;
-        uint32_t size=dword(s+8), address=dword(s+12), raw=dword(s+16), file=dword(s+20);
+        uint32_t size=ps_le32(s+8), address=ps_le32(s+12), raw=ps_le32(s+16), file=ps_le32(s+20);
         if (!size || !raw || file<lastFile || (uint64_t)file+raw>fileSize ||
             address<lastEnd || (address&4095) || (uint64_t)address+size>imageBytes)
             return 0;
         lastFile=file+raw;
         lastEnd=address+size;
         unsigned n=raw<size ? raw : size;
-        plan->region[i]=(PSImageRegion){file,address,n,size,dword(s+36)};
-        plan->tail+=size-n;
-        if ((dword(s+36)&0x20000000) && inside(entry,1,address,n)) entryInCode=1;
+        uint32_t flags=ps_le32(s+36);
+        plan->region[i]=(PSImageRegion){file,address,n,size,flags};
+        tail+=size-n;
+        if ((flags&0x20000000) && inside(entry,1,address,n)) entryInCode=1;
     }
-    unsigned descriptors=dword(dirs+12);
-    unsigned excRva=dword(dirs+3*8), excBytes=dword(dirs+3*8+4);
+    unsigned descriptors=ps_le32(dirs+12);
+    unsigned excRva=ps_le32(dirs+3*8), excBytes=ps_le32(dirs+3*8+4);
     plan->descriptors=descriptors ? descriptors/20-1 : 0;
-    plan->reloc=dword(dirs+5*8);
-    plan->relocBytes=dword(dirs+5*8+4);
-    plan->iat=dword(dirs+12*8);
-    plan->iatBytes=dword(dirs+12*8+4);
-    plan->imports=dword(dirs+8);
-    plan->records=excBytes/12;
-    return entryInCode && plan->tail==2681328 &&
+    plan->reloc=ps_le32(dirs+5*8);
+    plan->relocBytes=ps_le32(dirs+5*8+4);
+    plan->iat=ps_le32(dirs+12*8);
+    plan->iatBytes=ps_le32(dirs+12*8+4);
+    plan->imports=ps_le32(dirs+8);
+    return entryInCode && tail==2681328 &&
            descriptors==340u && plan->descriptors==16 &&
            excBytes==1145208u && backed(plan,excRva,excBytes) &&
            plan->relocBytes==PS_GAME_RELOCS && backed(plan,plan->reloc,plan->relocBytes) &&
@@ -93,10 +85,10 @@ int PSGameRelocate(const PSImagePlan *plan, uint8_t *image, PSImageResult *resul
     unsigned expected=0;
     for (unsigned pos=0;pos<plan->relocBytes;) {
         if (plan->relocBytes-pos<8) return 0;
-        unsigned length=dword(table+pos+4);
+        unsigned length=ps_le32(table+pos+4);
         if (length<8 || (length&3) || length>plan->relocBytes-pos) return 0;
         for (unsigned i=pos+8;i<pos+length;i+=2) {
-            unsigned kind=word(table+i)>>12;
+            unsigned kind=ps_le16(table+i)>>12;
             if (kind==10) ++expected;
             else if (kind) return 0;
         }
@@ -104,10 +96,10 @@ int PSGameRelocate(const PSImagePlan *plan, uint8_t *image, PSImageResult *resul
     }
     if (expected!=95733) return 0;
     for (unsigned pos=0;pos<plan->relocBytes;) {
-        uint32_t page=dword(table+pos), size=dword(table+pos+4);
+        uint32_t page=ps_le32(table+pos), size=ps_le32(table+pos+4);
         if ((page&4095) || page>=plan->imageBytes) return 0;
         for (unsigned i=pos+8;i<pos+size;i+=2) {
-            uint32_t item=word(table+i);
+            uint32_t item=ps_le16(table+i);
             if (!(item>>12)) continue;
             uint32_t slot=page+(item&4095);
             if (slot<next || (slot<plan->reloc+plan->relocBytes && slot+8>plan->reloc)) return 0;
@@ -115,10 +107,7 @@ int PSGameRelocate(const PSImagePlan *plan, uint8_t *image, PSImageResult *resul
                 ++section;
             if (section==plan->count ||
                 !inside(slot,8,plan->region[section].address,plan->region[section].size)) return 0;
-            uint64_t original=dword(image+slot) | ((uint64_t)dword(image+slot+4)<<32);
-            uint64_t value=original+delta;
-            store32(image+slot,(uint32_t)value);
-            store32(image+slot+4,(uint32_t)(value>>32));
+            ps_put64(image+slot,ps_le64(image+slot)+delta);
             ++result->fixed;
             next=slot+8;
         }
@@ -136,16 +125,6 @@ static int stringLength(const PSImagePlan *plan,const uint8_t *image,unsigned rv
     }
     return 0;
 }
-static int equal(const uint8_t *value,const char *name,int fold) {
-    for (unsigned i=0;;i++) {
-        unsigned v=value[i];
-        if (fold && v>='A' && v<='Z') v+='a'-'A';
-        unsigned n=(unsigned)name[i];
-        if (fold && n>='A' && n<='Z') n+='a'-'A';
-        if (v!=n) return 0;
-        if (!v) return 1;
-    }
-}
 
 int PSGameImports(const PSImagePlan *plan, const uint8_t *image, PSImageResult *result) {
     if (result->sections!=plan->count || result->fixed!=95733 || result->imports) return 0;
@@ -156,24 +135,24 @@ int PSGameImports(const PSImagePlan *plan, const uint8_t *image, PSImageResult *
     for (unsigned i=0;i<20;i++) if (descriptors[20*plan->descriptors+i]) return 0;
     for (unsigned i=0;i<plan->descriptors;++i) {
         const uint8_t *d=descriptors+i*20;
-        unsigned lookup=dword(d), name=dword(d+12), slot=dword(d+16);
+        unsigned lookup=ps_le32(d), name=ps_le32(d+12), slot=ps_le32(d+16);
         if (!stringLength(plan,image,name,64) || !lookup || !inside(slot,8,plan->iat,plan->iatBytes) ||
             ((slot-plan->iat)&7)) return 0;
-        int kernel=equal(image+name,"kernel32.dll",1);
+        int kernel=ps_streq_ci(image+name,"kernel32.dll");
         starts[i]=slot;
         for (;;lookup+=8,slot+=8) {
             if (!backed(plan,lookup,8) || !inside(slot,8,plan->iat,plan->iatBytes)) return 0;
-            uint32_t lo=dword(image+lookup), hi=dword(image+lookup+4);
-            if (lo!=dword(image+slot) || hi!=dword(image+slot+4)) return 0;
+            uint32_t lo=ps_le32(image+lookup), hi=ps_le32(image+lookup+4);
+            if (lo!=ps_le32(image+slot) || hi!=ps_le32(image+slot+4)) return 0;
             if (!(lo|hi)) break;
             if (!(hi==0x80000000 && lo<=65535)) {
                 if (hi || lo>=plan->imageBytes-2 || !stringLength(plan,image,lo+2,256)) return 0;
                 if (kernel) {
-                    const uint8_t *api=image+lo+2;
-                    if (equal(api,"GetModuleHandleW",0)) result->moduleSlot=slot;
-                    else if (equal(api,"GetModuleHandleA",0)) result->ansiSlot=slot;
-                    else if (equal(api,"GetProcAddress",0)) result->procSlot=slot;
-                    else if (equal(api,"LoadLibraryA",0)) result->librarySlot=slot;
+                    const char *api=(const char *)(image+lo+2);
+                    if (ps_streq(api,"GetModuleHandleW")) result->moduleSlot=slot;
+                    else if (ps_streq(api,"GetModuleHandleA")) result->ansiSlot=slot;
+                    else if (ps_streq(api,"GetProcAddress")) result->procSlot=slot;
+                    else if (ps_streq(api,"LoadLibraryA")) result->librarySlot=slot;
                 }
             }
             if (++result->imports>408) return 0;

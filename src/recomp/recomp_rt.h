@@ -68,7 +68,6 @@ int PSRecompLoadImage(const char *exe_path);
 
 // Register a native C handler and return its synthetic guest function pointer.
 uint64_t PSRecompHostFn(gfn fn, const char *name);
-const char *PSRecompHostName(uint64_t addr);
 
 // Allocate a guest CPU + 8 MiB guest stack + TEB (gsbase).
 CPU *PSRecompCreateCPU(size_t stack_bytes);
@@ -95,6 +94,13 @@ uint32_t PSRecompHostCpuCount(void);
 uint64_t PSRecompMonotonicNs(void);
 
 void PSRecompGetPerfStats(PSRecompPerfStats *out);
+void PSRecompWin32PerfStats(PSRecompPerfStats *out);
+void PSRecompFmodPerfStats(uint64_t *ns, uint64_t *calls);
+void PSRecompFmodReport(char *out, unsigned capacity);
+void PSRecompWaitReport(char *out, unsigned capacity);
+#ifdef __APPLE__
+int PSRecompReserveImage(void);
+#endif
 
 // Native software keyboard bridge for SteamUtils GamepadTextInput (callback 714).
 typedef void (*PSRecompKeyboardFn)(const char *desc, const char *existing,

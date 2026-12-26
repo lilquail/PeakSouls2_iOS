@@ -30,17 +30,16 @@
 #include "scholar_ui.h"
 #include "scholar_camera.h"
 #include "metal_temporal.h"
+#include "../graphics/ps_lock.h"
+#include "../graphics/ps_mem.h"
 #ifdef __APPLE__
 #include "recomp_ios.h"
 extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *);
 extern uint64_t mach_continuous_time(void);
 extern int pthread_set_qos_class_self_np(unsigned int qos_class, int relative_priority);
-typedef struct { uint32_t _os_unfair_lock_opaque; } ps_unfair_lock_t;
-extern void os_unfair_lock_lock(ps_unfair_lock_t *lock);
-extern void os_unfair_lock_unlock(ps_unfair_lock_t *lock);
-extern _Bool os_unfair_lock_trylock(ps_unfair_lock_t *lock);
-extern int PSAOTCancelled(void);
+#else
+static inline int PSAOTCancelled(void) { return 0; }
 #endif
 
 #include <ctype.h>
@@ -56,8 +55,6 @@ static inline uint64_t arg5(const CPU *c)  { return rds64(c->rsp + 0x28); }
 static inline uint64_t arg6(const CPU *c)  { return rds64(c->rsp + 0x30); }
 static inline uint64_t arg7(const CPU *c)  { return rds64(c->rsp + 0x38); }
 static inline uint64_t arg8(const CPU *c)  { return rds64(c->rsp + 0x40); }
-static inline uint64_t arg9(const CPU *c)  { return rds64(c->rsp + 0x48); }
-static inline uint64_t arg10(const CPU *c) { return rds64(c->rsp + 0x50); }
 
 static inline uint32_t *cur_last_error(const CPU *c) { return &PSRecompThread(c)->last_error; }
 static inline uint32_t  cur_tid(const CPU *c)        { return PSRecompThread(c)->tid; }
@@ -133,9 +130,6 @@ static inline int ps_cond_wait_ns(PSCond *cv, PSMutex *m, uint64_t ns) {
     DWORD ms = (ns == UINT64_MAX) ? INFINITE : (DWORD)((ns + 999999ULL) / 1000000ULL);
     return SleepConditionVariableCS(cv, m, ms) != 0;
 }
-static inline int ps_cond_wait_ms(PSCond *cv, PSMutex *m, uint32_t ms) {
-    return SleepConditionVariableCS(cv, m, ms == 0xffffffffu ? INFINITE : ms) != 0;
-}
 #else
 typedef pthread_mutex_t PSMutex;
 typedef pthread_cond_t PSCond;
@@ -168,18 +162,9 @@ static inline int ps_cond_wait_ns(PSCond *cv, PSMutex *m, uint64_t ns) {
     return pthread_cond_timedwait(cv, m, &ts) == 0;
 #endif
 }
-static inline int ps_cond_wait_ms(PSCond *cv, PSMutex *m, uint32_t ms) {
-    return ps_cond_wait_ns(cv, m, ms == 0xffffffffu ? UINT64_MAX : (uint64_t)ms * 1000000ULL);
-}
 #endif
 
 #ifdef __APPLE__
-typedef ps_unfair_lock_t PSFastLock;
-static inline void ps_fast_init(PSFastLock *l) { l->_os_unfair_lock_opaque = 0; }
-static inline void ps_fast_lock(PSFastLock *l) { os_unfair_lock_lock(l); }
-static inline int  ps_fast_trylock(PSFastLock *l) { return os_unfair_lock_trylock(l) != 0; }
-static inline void ps_fast_unlock(PSFastLock *l) { os_unfair_lock_unlock(l); }
-
 static inline void ps_apply_win32_priority(int prio) {
     // Cap guest threads at USER_INITIATED (0x19) so XNU schedules on P-cores
     // without forcing max-voltage CLPC UI-animation turbo boost, and keep
@@ -211,11 +196,7 @@ static inline void ps_exit_if_cancelled(CPU *c) {
     }
 }
 #else
-typedef PSMutex PSFastLock;
-static inline void ps_fast_init(PSFastLock *l) { ps_mutex_init(l); }
-static inline void ps_fast_lock(PSFastLock *l) { ps_mutex_lock(l); }
-static inline int  ps_fast_trylock(PSFastLock *l) { return ps_mutex_trylock(l); }
-static inline void ps_fast_unlock(PSFastLock *l) { ps_mutex_unlock(l); }
+static inline void ps_apply_win32_priority(int prio) { (void)prio; }
 static inline void ps_sync_thread_qos(PSRecompThreadState *ts) { (void)ts; }
 static inline void ps_exit_if_cancelled(CPU *c) { (void)c; }
 #endif
@@ -228,7 +209,6 @@ enum {
     H_MUTEX = 3,
     H_SEMA = 4,
     H_THREAD = 5,
-    H_HEAP = 6,
     H_FIND = 7,
     H_DIRECTORY = 8,
 };
@@ -289,6 +269,8 @@ extern PSCond  g_sync_cond;
 extern PSFastLock g_d3d_lock;
 
 extern _Atomic uint32_t g_perf_focus_tid;
+extern _Atomic uint64_t g_perf_main_wait_ns, g_perf_main_wait_calls;
+extern _Atomic uint64_t g_perf_main_cs_ns, g_perf_main_cs_contended;
 extern _Atomic uint64_t g_perf_io_ns, g_perf_io_reads, g_perf_io_writes;
 extern _Atomic uint64_t g_perf_read_bytes, g_perf_archive_bytes, g_perf_archive_ns;
 extern _Atomic uint64_t g_perf_archive_hints, g_perf_main_d3d_wait_ns, g_perf_main_io_ns;
@@ -296,9 +278,19 @@ extern _Atomic uint64_t g_perf_archive_hints, g_perf_main_d3d_wait_ns, g_perf_ma
 void ps_focus_blocked(uint64_t start, uint64_t fn, unsigned kind);
 void ps_focus_resumed(uint64_t start);
 
+// Sync, handle table, CS, TLS/FLS, and thread helpers (recomp_sync.c)
+void ps_recomp_sync_init(void);
+void ps_recomp_sync_reset(void);
+void ps_stub_FlsAlloc(CPU *c);
+void ps_stub_FlsGetValue(CPU *c);
+void ps_stub_FlsSetValue(CPU *c);
+void ps_stub_FlsFree(CPU *c);
+void ps_stub_InitializeCriticalSectionEx(CPU *c);
+void ps_stub_CreateEventExW(CPU *c);
+void ps_stub_CreateSemaphoreExW(CPU *c);
+
 uint64_t ps_alloc_handle_locked(int kind);
 GuestHandle *ps_get_handle_locked(uint64_t h);
-void ps_notify_handle_locked(uint64_t handle);
 enum { PS_WAKE_BATCH_MAX = 16 };
 unsigned ps_notify_handle_collect_locked(uint64_t handle, PSCond *out[PS_WAKE_BATCH_MAX]);
 static inline void ps_signal_collected(PSCond *const *list, unsigned n) {
@@ -317,7 +309,25 @@ uint64_t ps_heap_alloc(size_t sz, int zero);
 int ps_heap_free(uint64_t ptr);
 
 // File services (recomp_files.c)
-void ps_destroy_file_resources(FILE *fp, int fd, PSMutex *fl, uint8_t *ra_buf);
+typedef struct PSFileResources {
+    FILE *fp;
+    int fd;
+    PSMutex *file_lock;
+    uint8_t *ra_buf;
+} PSFileResources;
+
+static inline PSFileResources ps_detach_file_resources_locked(GuestHandle *gh) {
+    PSFileResources res = { gh->fp, gh->fd, gh->file_lock, gh->ra_buf };
+    gh->fp = NULL;
+    gh->file_lock = NULL;
+    gh->ra_buf = NULL;
+    gh->ra_len = 0;
+    gh->fd = -1;
+    gh->close_pending = 0;
+    return res;
+}
+
+void ps_destroy_file_resources(PSFileResources res);
 void ps_search_close(void *find);
 int ps_resolve_guest_path(const char *guest, char *out, size_t cap);
 int64_t ps_seek_guest_file(GuestHandle *gh, int64_t delta, int whence);

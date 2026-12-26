@@ -9,6 +9,7 @@ import tempfile
 import unittest
 import zipfile
 
+from tests import _build
 from tools import config, depot_codec
 
 
@@ -57,7 +58,7 @@ def manifest():
             section(0x1B81B817, b"") + struct.pack("<I", 0x32C415AB))
 
 
-@unittest.skipUnless(config.find_clang(), "LLVM required")
+@unittest.skipUnless(_build.CLANG, "LLVM required")
 class DepotTests(unittest.TestCase):
     def test_native_download(self):
         depot_codec.sources()
@@ -75,10 +76,11 @@ class DepotTests(unittest.TestCase):
             frame = (b"VZa" + struct.pack("<IBI", 0, 0x5D, 1 << 20) + stream +
                      struct.pack("<II", 0, len(chunk)) + b"zv")
             (folder / "test.vz").write_bytes(frame)
-            exe = folder / "test.exe"
-            subprocess.run([config.find_clang(), "-std=c11", "-Wall", "-Wextra", "-Werror",
-                            "-D_CRT_SECURE_NO_WARNINGS", "-I", config.SRC_DRM, "-I", depot_codec.DIR,
-                            config.SRC_DRM / "steam_depot.c", config.SRC_DRM / "steam_vzip.c",
-                            depot_codec.DIR / "LzmaDec.c", config.ROOT / "tests/steam_depot_test.c",
-                            "-o", exe], cwd=output, check=True)
+            exe = _build.compile_host(
+                (config.SRC_DRM / "steam_depot.c", config.SRC_DRM / "steam_vzip.c",
+                 depot_codec.DIR / "LzmaDec.c", config.ROOT / "tests/steam_depot_test.c"),
+                folder / "test.exe", cwd=folder,
+                opt="", defines=("_CRT_SECURE_NO_WARNINGS",),
+                includes=(config.SRC_DRM, depot_codec.DIR),
+            )
             subprocess.run([exe], cwd=output, check=True, timeout=15)

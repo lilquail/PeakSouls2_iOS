@@ -1,6 +1,7 @@
 #import "SteamInstall.h"
 #import "GameFolder.h"
-#import "LoginPlatform.h"
+#import "SteamHTTP.h"
+#import "UIHelpers.h"
 #include "steam_depot.h"
 
 #if __has_include(<CommonCrypto/CommonCryptor.h>)
@@ -8,10 +9,6 @@
 #include <CommonCrypto/CommonDigest.h>
 #else
 extern NSString *const NSURLIsExcludedFromBackupKey, *const NSURLVolumeAvailableCapacityForImportantUsageKey;
-@interface NSURL (PSInstallResources)
-- (BOOL)setResourceValue:(id)value forKey:(NSString *)name error:(NSError **)error;
-- (BOOL)getResourceValue:(id *)value forKey:(NSString *)name error:(NSError **)error;
-@end
 extern unsigned char *CC_SHA1(const void *, unsigned, unsigned char *);
 extern unsigned char *CC_SHA256(const void *, unsigned, unsigned char *);
 extern int CCCrypt(unsigned, unsigned, unsigned, const void *, unsigned long, const void *,
@@ -26,11 +23,7 @@ static NSString *const directory=@"https://api.steampowered.com/IContentServerDi
 static NSString *const diskError=@"Couldn’t write the install. Check free space, then resume.";
 static NSString *const networkError=@"Steam download interrupted. Check Wi-Fi and try again.";
 static NSString *const accessError=@"Steam didn’t authorize this depot. Reconnect with the account that owns Scholar and try again.";
-static NSURL *staging(void) {
-    NSURL *support=[[NSFileManager defaultManager] URLForDirectory:NSApplicationSupportDirectory
-        inDomain:NSUserDomainMask appropriateForURL:nil create:1 error:0];
-    return [support URLByAppendingPathComponent:@"SteamInstall-9527516" isDirectory:1];
-}
+static NSURL *staging(void) { return PSAppSupportDir(@"SteamInstall-9527516", 0); }
 static BOOL exists(NSURL *url) {
     return url && [[NSFileManager defaultManager] fileExistsAtPath:url.path];
 }
@@ -45,9 +38,7 @@ static BOOL spaceFor(uint64_t bytes) {
         || !freeSpace || freeSpace.longLongValue<0) return 1; // Still handle ENOSPC on every write.
     return (uint64_t)freeSpace.longLongValue>=bytes+256*1024*1024;
 }
-static PSBytes bytes(NSData *d) {
-    return d.length>UINT32_MAX ? (PSBytes){0} : (PSBytes){d.bytes,(unsigned)d.length};
-}
+static PSBytes bytes(NSData *d) { return PSDataBytes(d, UINT32_MAX); }
 static void digest(const void *p,unsigned n,uint8_t *hash) { CC_SHA256(p,n,hash); }
 
 static BOOL matches(const PSDepotChunk *chunk,const void *data) {
@@ -78,25 +69,12 @@ static BOOL unzip(PSZipEntry entry,void *out) {
         __builtin_memcpy(out,entry.data.p,entry.size);
         return 1;
     }
-    z_stream z={0};
-    z.next_in=(unsigned char *)entry.data.p;
-    z.avail_in=entry.data.n;
-    z.next_out=out;
-    z.avail_out=entry.size;
-    if (inflateInit2_(&z,-15,zlibVersion(),sizeof z)) return 0;
-    BOOL ok=inflate(&z,Z_FINISH)==Z_STREAM_END && !z.avail_out && !z.avail_in;
-    inflateEnd(&z);
-    return ok;
+    return PSInflateExact(entry.data,out,entry.size,-15);
 }
 
 static NSArray *steamCaches(NSData *data) {
-    if (!data || data.length>1048576) return nil;
-    NSDictionary *root=[NSJSONSerialization JSONObjectWithData:data options:0 error:0];
-    if (![root isKindOfClass:[NSDictionary class]]) return nil;
-    NSDictionary *response=root[@"response"];
-    if (![response isKindOfClass:[NSDictionary class]]) return nil;
-    NSArray *rows=response[@"servers"];
-    if (![rows isKindOfClass:[NSArray class]] || rows.count>2048) return nil;
+    NSArray *rows=PSExtractSteamResponseList(data,@"servers",2048);
+    if (!rows) return nil;
     id servers[12];
     unsigned count=0;
     for (NSUInteger i=0;i<rows.count && count<12;i++) {
@@ -110,7 +88,7 @@ static NSArray *steamCaches(NSData *data) {
     return count ? [NSArray arrayWithObjects:servers count:count] : nil;
 }
 
-@interface PSSteamInstall () <NSURLSessionTaskDelegate> {
+@interface PSSteamInstall () {
     __weak id<PSInstallObserver> observer;
     PSSteamLogin *login;
     NSOperationQueue *queue;
@@ -168,12 +146,6 @@ static NSArray *steamCaches(NSData *data) {
     NSString *status=[NSString stringWithFormat:@"%.2f of 19.30 GB verified. Keep PeakSouls open.",transfer.completed/1e9];
     [self report:checking ? @"Checking files" : @"Downloading" detail:status fraction:(double)transfer.completed/PS_SCHOLAR_BYTES];
 }
-- (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t
- willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
- completionHandler:(void (^)(NSURLRequest *))completion {
-    (void)s; (void)t; (void)response; (void)request;
-    completion(nil);
-}
 - (void)get:(NSString *)address limit:(unsigned)limit done:(void (^)(NSData *,NSInteger))done {
     if (finished || self.paused) return;
     NSURL *url=[NSURL URLWithString:address];
@@ -224,15 +196,7 @@ static NSArray *steamCaches(NSData *data) {
     game=includeGame;
     queue=[NSOperationQueue new];
     queue.maxConcurrentOperationCount=1;
-    NSURLSessionConfiguration *cfg=[NSURLSessionConfiguration ephemeralSessionConfiguration];
-    cfg.HTTPShouldSetCookies=0;
-    cfg.HTTPCookieStorage=nil;
-    cfg.URLCache=nil;
-    cfg.URLCredentialStorage=nil;
-    cfg.allowsCellularAccess=0;
-    cfg.timeoutIntervalForRequest=30;
-    cfg.timeoutIntervalForResource=300;
-    session=[NSURLSession sessionWithConfiguration:cfg delegate:self delegateQueue:queue];
+    session=PSMakeSteamSession(queue,0,30,300);
     [queue addOperationWithBlock:^{
         if (!prepare(staging())) { [self finish:diskError]; return; }
         if (self->game && exists([PSGameFolder installedFolder:0])) {

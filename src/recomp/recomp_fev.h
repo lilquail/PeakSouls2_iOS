@@ -3,11 +3,11 @@
 #ifndef PS_RECOMP_FEV_H
 #define PS_RECOMP_FEV_H
 
-#include <ctype.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include "../audio/audio_mixer.h"
+#include "../graphics/ps_mem.h"
 
 typedef struct {
     char name[256];
@@ -76,7 +76,6 @@ typedef struct {
 } PSFevEvent;
 
 typedef struct {
-    char name[256];
     char (*wavebanks)[64];
     uint8_t *wb_types; // 0 = stream (0x80), 1 = load into memory (0x200)
     uint32_t wb_count;
@@ -108,15 +107,6 @@ static float fev_f32(const uint8_t *p) {
     float value;
     memcpy(&value, p, sizeof value);
     return value;
-}
-
-static int fev_strcasecmp(const char *a, const char *b) {
-    while (*a && *b) {
-        int ca = tolower((unsigned char)*a++);
-        int cb = tolower((unsigned char)*b++);
-        if (ca != cb) return ca - cb;
-    }
-    return tolower((unsigned char)*a) - tolower((unsigned char)*b);
 }
 
 static int fev_parse(PSFev *out, const uint8_t *data, size_t size) {
@@ -240,39 +230,16 @@ static void fev_graph_free(PSFevGraph *g) {
     memset(g, 0, sizeof *g);
 }
 
-static int fev_push_cat(PSFevGraph *g, const PSFevCategory *c) {
-    if (g->cat_count == g->cat_cap) {
-        uint32_t ncap = g->cat_cap ? g->cat_cap * 2u : 16u;
-        PSFevCategory *nc = (PSFevCategory *)realloc(g->cats, (size_t)ncap * sizeof(*nc));
-        if (!nc) return 0;
-        g->cats = nc;
-        g->cat_cap = ncap;
+static int fev_push(void **buf, uint32_t *count, uint32_t *cap, uint32_t init_cap,
+                    const void *elem, size_t elem_size) {
+    if (*count == *cap) {
+        uint32_t ncap = *cap ? *cap * 2u : init_cap;
+        void *nb = realloc(*buf, (size_t)ncap * elem_size);
+        if (!nb) return 0;
+        *buf = nb;
+        *cap = ncap;
     }
-    g->cats[g->cat_count++] = *c;
-    return 1;
-}
-
-static int fev_push_event(PSFevGraph *g, const PSFevEvent *e) {
-    if (g->event_count == g->event_cap) {
-        uint32_t ncap = g->event_cap ? g->event_cap * 2u : 64u;
-        PSFevEvent *ne = (PSFevEvent *)realloc(g->events, (size_t)ncap * sizeof(*ne));
-        if (!ne) return 0;
-        g->events = ne;
-        g->event_cap = ncap;
-    }
-    g->events[g->event_count++] = *e;
-    return 1;
-}
-
-static int fev_push_entry(PSFevGraph *g, const PSFevSdefEntry *e) {
-    if (g->entry_count == g->entry_cap) {
-        uint32_t ncap = g->entry_cap ? g->entry_cap * 2u : 128u;
-        PSFevSdefEntry *ne = (PSFevSdefEntry *)realloc(g->entries, (size_t)ncap * sizeof(*ne));
-        if (!ne) return 0;
-        g->entries = ne;
-        g->entry_cap = ncap;
-    }
-    g->entries[g->entry_count++] = *e;
+    memcpy((uint8_t *)(*buf) + (size_t)(*count)++ * elem_size, elem, elem_size);
     return 1;
 }
 
@@ -285,7 +252,7 @@ static int fev_read_cat_tree(FevReader *r, PSFevGraph *g, int depth) {
         !fevr_f32(r, &cat.volume) || !fevr_f32(r, &cat.pitch) ||
         !fevr_u32(r, &max_pb) || !fevr_u32(r, &beh) || !fevr_u32(r, &nchild))
         return 0;
-    if (!fev_push_cat(g, &cat)) return 0;
+    if (!fev_push((void **)&g->cats, &g->cat_count, &g->cat_cap, 16u, &cat, sizeof cat)) return 0;
     for (uint32_t i = 0; i < nchild; ++i) {
         if (!fev_read_cat_tree(r, g, depth + 1)) return 0;
     }
@@ -303,15 +270,15 @@ static int fev_read_uprops(FevReader *r, PSFevEvent *ev) {
             uint32_t iv = 0;
             if (!fevr_u32(r, &iv)) return 0;
             if (ev) {
-                if (fev_strcasecmp(pname, "returnType") == 0) { ev->return_type = (int32_t)iv; ev->has_return_type = 1; }
-                else if (fev_strcasecmp(pname, "NoHDR") == 0) { ev->no_hdr = (int32_t)iv; ev->has_no_hdr = 1; }
+                if (ps_ascii_casecmp(pname, "returnType") == 0) { ev->return_type = (int32_t)iv; ev->has_return_type = 1; }
+                else if (ps_ascii_casecmp(pname, "NoHDR") == 0) { ev->no_hdr = (int32_t)iv; ev->has_no_hdr = 1; }
             }
         } else if (ptype == 1) {
             float fv = 0.0f;
             if (!fevr_f32(r, &fv)) return 0;
             if (ev) {
-                if (fev_strcasecmp(pname, "playDistance") == 0) { ev->play_dist = fv; ev->has_play_dist = 1; }
-                else if (fev_strcasecmp(pname, "stopDistance") == 0) { ev->stop_dist = fv; ev->has_stop_dist = 1; }
+                if (ps_ascii_casecmp(pname, "playDistance") == 0) { ev->play_dist = fv; ev->has_play_dist = 1; }
+                else if (ps_ascii_casecmp(pname, "stopDistance") == 0) { ev->stop_dist = fv; ev->has_stop_dist = 1; }
             }
         } else if (ptype == 2) {
             if (!fevr_lstr(r, NULL, 0)) return 0;
@@ -350,14 +317,8 @@ static int fev_add_volume_curve(PSFevGraph *g, const PSFev *fev, const uint8_t *
             (i && x < curve.points[i - 1].distance)) return 1;
         curve.points[i] = (PsAudioCurvePoint){x, y, fev_u32(p + 8)};
     }
-    if (g->curve_count == g->curve_cap) {
-        uint32_t cap = g->curve_cap ? g->curve_cap * 2u : 64u;
-        PsAudioDistanceCurve *curves = realloc(g->curves, (size_t)cap * sizeof(*curves));
-        if (!curves) return 0;
-        g->curves = curves;
-        g->curve_cap = cap;
-    }
-    g->curves[g->curve_count++] = curve;
+    if (!fev_push((void **)&g->curves, &g->curve_count, &g->curve_cap, 64u, &curve, sizeof curve))
+        return 0;
     *id = g->curve_count;
     return 1;
 }
@@ -461,7 +422,7 @@ static int fev_read_event(FevReader *r, const PSFev *fev, PSFevGraph *g) {
             break;
         }
     }
-    return fev_push_event(g, &ev);
+    return fev_push((void **)&g->events, &g->event_count, &g->event_cap, 64u, &ev, sizeof ev);
 }
 
 static int fev_read_group(FevReader *r, const PSFev *fev, PSFevGraph *g, int depth) {
@@ -482,53 +443,45 @@ static int fev_read_group(FevReader *r, const PSFev *fev, PSFevGraph *g, int dep
 static int fev_parse_lgcy(PSFevGraph *g, const PSFev *fev) {
     memset(g, 0, sizeof *g);
     if (!fev || !fev->lgcy || fev->lgcy_size < 16) return 0;
-    memcpy(g->name, fev->name, sizeof g->name);
 
+    typedef struct { float vol, vol_rand, pitch, pitch_rand; } FevSdefPropTmp;
+    FevSdefPropTmp *sprops = NULL;
     FevReader r = { fev->lgcy, 0, fev->lgcy_size };
     uint32_t u0 = 0, u1 = 0, num_wb = 0, wb_ver = 0;
     if (!fevr_u32(&r, &u0) || !fevr_u32(&r, &u1) || !fevr_lstr(&r, NULL, 0) ||
-        !fevr_u32(&r, &num_wb) || !fevr_u32(&r, &wb_ver)) {
-        fev_graph_free(g);
-        return 0;
-    }
-    if (num_wb > 4096) { fev_graph_free(g); return 0; }
+        !fevr_u32(&r, &num_wb) || !fevr_u32(&r, &wb_ver) || num_wb > 4096)
+        goto fail;
     if (num_wb) {
         g->wavebanks = (char (*)[64])calloc(num_wb, 64);
         g->wb_types = (uint8_t *)calloc(num_wb, 1);
-        if (!g->wavebanks || !g->wb_types) { fev_graph_free(g); return 0; }
+        if (!g->wavebanks || !g->wb_types) goto fail;
         g->wb_count = num_wb;
         for (uint32_t i = 0; i < num_wb; ++i) {
             uint32_t wflags = 0;
-            if (!fevr_u32(&r, &wflags) || !fevr_skip(&r, 16) || !fevr_lstr(&r, g->wavebanks[i], 64)) {
-                fev_graph_free(g);
-                return 0;
-            }
+            if (!fevr_u32(&r, &wflags) || !fevr_skip(&r, 16) || !fevr_lstr(&r, g->wavebanks[i], 64))
+                goto fail;
             g->wb_types[i] = (wflags & 0x80u) ? 0u : 1u;
-            for (char *p = g->wavebanks[i]; *p; ++p) *p = (char)tolower((unsigned char)*p);
+            for (char *p = g->wavebanks[i]; *p; ++p) *p = (char)ps_ascii_lower((unsigned char)*p);
             size_t n = strlen(g->wavebanks[i]);
             if (n > 4 && strcmp(g->wavebanks[i] + n - 4, ".fsb") == 0) g->wavebanks[i][n - 4] = '\0';
         }
     }
 
-    if (!fev_read_cat_tree(&r, g, 0)) { fev_graph_free(g); return 0; }
+    if (!fev_read_cat_tree(&r, g, 0)) goto fail;
 
     uint32_t top_groups = 0;
-    if (!fevr_u32(&r, &top_groups)) { fev_graph_free(g); return 0; }
+    if (!fevr_u32(&r, &top_groups)) goto fail;
     for (uint32_t i = 0; i < top_groups; ++i) {
-        if (!fev_read_group(&r, fev, g, 0)) { fev_graph_free(g); return 0; }
+        if (!fev_read_group(&r, fev, g, 0)) goto fail;
     }
 
-    typedef struct { float vol, vol_rand, pitch, pitch_rand; } FevSdefPropTmp;
     uint32_t nsdef_props = 0, nsdefs = 0;
     if (!fevr_u32(&r, &nsdef_props) || nsdef_props > 65536u ||
-        r.n - r.p < (size_t)nsdef_props * 74u) {
-        fev_graph_free(g);
-        return 0;
-    }
-    FevSdefPropTmp *sprops = NULL;
+        r.n - r.p < (size_t)nsdef_props * 74u)
+        goto fail;
     if (nsdef_props) {
         sprops = (FevSdefPropTmp *)malloc((size_t)nsdef_props * sizeof(*sprops));
-        if (!sprops) { fev_graph_free(g); return 0; }
+        if (!sprops) goto fail;
         for (uint32_t i = 0; i < nsdef_props; ++i) {
             const uint8_t *sp = r.b + r.p;
             float v  = fev_f32(sp + 16);
@@ -542,22 +495,15 @@ static int fev_parse_lgcy(PSFevGraph *g, const PSFev *fev) {
             r.p += 74u;
         }
     }
-    if (!fevr_u32(&r, &nsdefs) || nsdefs > 65536u) {
-        free(sprops);
-        fev_graph_free(g);
-        return 0;
-    }
+    if (!fevr_u32(&r, &nsdefs) || nsdefs > 65536u) goto fail;
     if (nsdefs) {
         g->sdefs = (PSFevSdef *)calloc(nsdefs, sizeof(*g->sdefs));
-        if (!g->sdefs) { free(sprops); fev_graph_free(g); return 0; }
+        if (!g->sdefs) goto fail;
         g->sdef_count = nsdefs;
         for (uint32_t i = 0; i < nsdefs; ++i) {
             uint32_t sni = 0, spi = 0, nent = 0;
-            if (!fevr_u32(&r, &sni) || !fevr_u32(&r, &spi) || !fevr_u32(&r, &nent)) {
-                free(sprops);
-                fev_graph_free(g);
-                return 0;
-            }
+            if (!fevr_u32(&r, &sni) || !fevr_u32(&r, &spi) || !fevr_u32(&r, &nent))
+                goto fail;
             if (sprops && spi < nsdef_props) {
                 g->sdefs[i].volume     = sprops[spi].vol;
                 g->sdefs[i].vol_rand   = sprops[spi].vol_rand;
@@ -573,33 +519,25 @@ static int fev_parse_lgcy(PSFevGraph *g, const PSFev *fev) {
             uint16_t added = 0;
             for (uint32_t j = 0; j < nent; ++j) {
                 uint32_t etype = 0, weight = 0;
-                if (!fevr_u32(&r, &etype) || !fevr_u32(&r, &weight)) {
-                    free(sprops);
-                    fev_graph_free(g);
-                    return 0;
-                }
+                if (!fevr_u32(&r, &etype) || !fevr_u32(&r, &weight)) goto fail;
                 if (etype == 0) {
                     uint32_t wbi = 0, sub = 0, len_ms = 0;
                     if (!fevr_lstr(&r, NULL, 0) || !fevr_u32(&r, &wbi) ||
-                        !fevr_u32(&r, &sub) || !fevr_u32(&r, &len_ms)) {
-                        free(sprops);
-                        fev_graph_free(g);
-                        return 0;
-                    }
+                        !fevr_u32(&r, &sub) || !fevr_u32(&r, &len_ms))
+                        goto fail;
                     PSFevSdefEntry ent = {
                         .wb_idx = (uint16_t)wbi,
                         .subsound_idx = (uint16_t)sub,
                         .weight = weight ? weight : 100u,
                         .length_ms = len_ms,
                     };
-                    if (!fev_push_entry(g, &ent)) { free(sprops); fev_graph_free(g); return 0; }
+                    if (!fev_push((void **)&g->entries, &g->entry_count, &g->entry_cap, 128u, &ent, sizeof ent))
+                        goto fail;
                     ++added;
                 } else if (etype == 1 || etype == 2) {
-                    if (!fevr_skip(&r, 8)) { free(sprops); fev_graph_free(g); return 0; }
+                    if (!fevr_skip(&r, 8)) goto fail;
                 } else {
-                    free(sprops);
-                    fev_graph_free(g);
-                    return 0;
+                    goto fail;
                 }
             }
             g->sdefs[i].entry_count = added;
@@ -607,6 +545,10 @@ static int fev_parse_lgcy(PSFevGraph *g, const PSFev *fev) {
     }
     free(sprops);
     return 1;
+fail:
+    free(sprops);
+    fev_graph_free(g);
+    return 0;
 }
 
 #endif

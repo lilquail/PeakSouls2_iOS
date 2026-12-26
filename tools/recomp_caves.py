@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import collections
-import os
 from pathlib import Path
 import re
 import struct
@@ -189,10 +188,6 @@ def switch_targets(pe, tables: set[int]) -> set[int]:
     return targets
 
 
-def is_text_va(addr: int) -> bool:
-    return scholar_target.is_text_va(addr)
-
-
 XCHG_RSP_MARKER = "__atomic_exchange_n((uint64_t *)(uintptr_t)(uint64_t)(R_rsp),"
 STACK_TARGET = re.compile(
     r"(R_\w+) = \(uint64_t\)\((?:\(uint64_t\))?(0x14[01][0-9a-f]{6})ull\);\s*"
@@ -204,15 +199,15 @@ def collect_targets(text: str, pending: set[int], outside: set[int]) -> None:
     """Distinguish control transfers from ordinary pointers to image data."""
     for m in MISSING_RE.finditer(text):
         target = int(m[1], 16)
-        (pending if is_text_va(target) else outside).add(target)
+        (pending if scholar_target.is_text_va(target) else outside).add(target)
     for m in LEA_TARGET_RE.finditer(text):
         target = int(m[1], 16)
-        if is_text_va(target):
+        if scholar_target.is_text_va(target):
             pending.add(target)
     if XCHG_RSP_MARKER in text:
         for m in STACK_TARGET.finditer(text):
             target = int(m[2], 16)
-            if not is_text_va(target):
+            if not scholar_target.is_text_va(target):
                 outside.add(target)
 
 
@@ -239,7 +234,7 @@ def section_tail_blocks(pe, md, targets: set[int]) -> dict[int, int]:
             for ins in md.disasm(pe.read(target, end - target), target):
                 if ins.id == x86.X86_INS_JMP:
                     op = ins.operands[0]
-                    to_text = op.type == x86.X86_OP_IMM and is_text_va(op.imm) and pe.is_code(op.imm)
+                    to_text = op.type == x86.X86_OP_IMM and scholar_target.is_text_va(op.imm) and pe.is_code(op.imm)
                     via_stack = (op.type == x86.X86_OP_MEM and op.mem.base == x86.X86_REG_RSP
                                  and not op.mem.index and op.mem.disp == -8)
                     if stack_used and (to_text or via_stack):

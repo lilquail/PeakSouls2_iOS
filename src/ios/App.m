@@ -3,6 +3,10 @@
 #import "SteamInstall.h"
 #import "SettingsSheet.h"
 #import "DiagnosticsSheet.h"
+#import "StartupReport.h"
+#import "UIHelpers.h"
+#import "UITheme.h"
+#import "DS2UI.h"
 #ifndef BUILD_ID
 #include "build_id.h"
 #endif
@@ -12,45 +16,7 @@
 #include "metal_pass.h"
 #include "Prologue.h"
 #include "recomp_ios.h"
-#endif
 
-#ifdef PS_AOT
-#if __has_include(<mach/mach.h>)
-#include <mach/mach.h>
-_Static_assert(TASK_VM_INFO==22 && TASK_VM_INFO_REV1_COUNT==38 &&
-               offsetof(task_vm_info_data_t,phys_footprint)==144,"Unexpected TASK_VM_INFO layout");
-#else
-extern unsigned mach_task_self_;
-extern int task_info(unsigned task, unsigned flavor, int *out, unsigned *count);
-#endif
-
-typedef struct {
-    unsigned long long current, peak;
-    BOOL valid;
-} PSMemorySample;
-
-static void sampleFootprint(PSMemorySample *m) {
-    int words[38]={0};
-    unsigned count=38;
-    if (task_info(mach_task_self_,22,words,&count)==0 && count>=38) {
-        unsigned long long bytes=(unsigned long long)(unsigned)words[36] |
-                                 ((unsigned long long)(unsigned)words[37] << 32);
-        m->current=bytes;
-        if (bytes>m->peak) m->peak=bytes;
-        m->valid=1;
-    }
-}
-
-static NSString *mib(unsigned long long bytes) {
-    return bytes ? [NSString stringWithFormat:@"%.1f MiB",bytes/1048576.0] : @"N/A";
-}
-#endif
-
-#import "StartupReport.h"
-#import "UITheme.h"
-#import "DS2UI.h"
-
-#ifdef PS_AOT
 // The guest drives presentation. UIKit owns the viewport in points and the
 // session owns the pixel dimensions, even across rotation and app switches.
 @interface PSGameView : UIView
@@ -70,9 +36,10 @@ static NSString *mib(unsigned long long bytes) {
     PSGameFolder *launching;
     double launchBegan, firstSubmit;
     NSString *lastStartupReport;
+    NSString *pendingReportSummary;
     NSString *folderSource;
     unsigned bootStep;
-    BOOL reading, picking, pickingClient, sceneActive, showLaunchResult, showRecoveredCrash;
+    BOOL reading, picking, pickingClient, sceneActive;
 #ifdef PS_AOT
     UIView *gameSurface;
     PSGameView *gameView;
@@ -84,8 +51,6 @@ static NSString *mib(unsigned long long bytes) {
     UIButton *aspectToggle;
     UIButton *displayToggle;
     PSGameDisplayMenu *displayMenu;
-    UILabel *motionLegend;
-    PSMotionView motionView;
     PSGamepadOverlay *gamepad;
     PSGameFolder *compiledSession;
     PSMemorySample gameMemory;
@@ -95,135 +60,43 @@ static NSString *mib(unsigned long long bytes) {
     unsigned gameSamples;
 #endif
 }
+#ifdef PS_AOT
+- (void)presentKeyboardWithTitle:(NSString *)title existing:(NSString *)existing
+                        maxChars:(uint32_t)maxChars password:(BOOL)isPwd;
+#endif
 @end
 
 #ifdef PS_AOT
-@interface PSKeyboardRequest : NSObject {
-@public
-    NSString *title;
-    NSString *existing;
-    uint32_t maxChars;
-    BOOL isPassword;
-}
-@end
-@implementation PSKeyboardRequest @end
-
-static __weak id g_activeController = nil;
+static __weak PSController *g_activeController = nil;
 
 static void psShowKeyboardCallback(const char *desc, const char *existing,
                                    uint32_t max_chars, int is_password) {
     @autoreleasepool {
-        id ctrl = g_activeController;
+        PSController *ctrl = g_activeController;
         if (!ctrl) {
             PSAOTSubmitKeyboard(0, "");
             return;
         }
-        PSKeyboardRequest *req = [PSKeyboardRequest new];
-        req->title = (desc && desc[0]) ? [NSString stringWithUTF8String:desc] : @"Enter Text";
-        req->existing = (existing && existing[0]) ? [NSString stringWithUTF8String:existing] : @"";
-        req->maxChars = max_chars ? max_chars : 16;
-        req->isPassword = is_password != 0;
-        [ctrl performSelectorOnMainThread:@selector(presentKeyboard:) withObject:req waitUntilDone:0];
+        NSString *title = (desc && desc[0]) ? [NSString stringWithUTF8String:desc] : @"Character Name";
+        NSString *cur = (existing && existing[0]) ? [NSString stringWithUTF8String:existing] : @"";
+        uint32_t limit = max_chars ? max_chars : 16;
+        BOOL isPwd = is_password != 0;
+        [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+            [ctrl presentKeyboardWithTitle:title existing:cur maxChars:limit password:isPwd];
+        }];
     }
 }
 #endif
 
 static void psUncaughtException(NSException *exc) {
-    NSString *stack = [exc.callStackSymbols componentsJoinedByString:@"\n"];
-    NSString *report = [NSString stringWithFormat:
-        @"PeakSouls " PS_DEVICE_TEST " · " BUILD_ID " | Uncaught Objective-C Exception\n"
-         "Name: %@\nReason: %@\n\nStack:\n%@",
-        exc.name ?: @"(unknown)", exc.reason ?: @"(none)", stack ?: @"(unavailable)"];
-#ifdef PS_AOT
-    const char *utf8 = report.UTF8String;
-    if (utf8) PSAOTLogLine("objc-exc", utf8);
-    PSAOTLogFlush();
-    char logBuf[4096];
-    if (PSAOTLogRead(logBuf, sizeof logBuf)) {
-        report = [NSString stringWithFormat:@"%@\n\nSession log:\n%s", report, logBuf];
-    }
-#endif
-    [[NSUserDefaults standardUserDefaults] setObject:report forKey:PSStartupReportKey];
+    PSHandleUncaughtException(exc, @BUILD_ID);
 }
-
-#ifdef PS_AOT
-static NSString *psLogField(char *buf, const char *tag) {
-    char *start = strstr(buf,tag);
-    if (!start) return nil;
-    start += __builtin_strlen(tag);
-    char *end = strstr(start,"\n");
-    if (!end || end == start) return nil;
-    *end = 0;
-    NSString *value = [NSString stringWithUTF8String:start];
-    *end = '\n';
-    return value;
-}
-
-static NSString *psRecoverUnfinishedSessionLog(void) {
-    NSURL *support = [[NSFileManager defaultManager] URLForDirectory:NSApplicationSupportDirectory
-        inDomain:NSUserDomainMask appropriateForURL:nil create:0 error:0];
-    NSURL *logURL = [[support URLByAppendingPathComponent:@"PeakSouls" isDirectory:1]
-        URLByAppendingPathComponent:@"last_session.log" isDirectory:0];
-    const char *path = logURL.fileSystemRepresentation;
-    if (!path) return nil;
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return nil;
-    // Keep the original build and session identity, even after an IPA update.
-    // The shutdown/crash marker is at the END even for a long play session.
-    char head[768], buf[4096];
-    long nHead = read(fd,head,sizeof head - 1);
-    head[nHead > 0 ? nHead : 0] = 0;
-    NSString *header = psLogField(head,"[report] ");
-    if (header.length) header = [header stringByReplacingOccurrencesOfString:@" | iOS "
-        withString:@" | Recovered crash log · iOS "];
-    NSString *tag = psLogField(head,"[run] ");
-    long long length = lseek(fd,0,2);
-    BOOL clipped = length >= (long long)sizeof buf;
-    if (lseek(fd,clipped ? length - (long long)sizeof buf + 1 : 0,0) < 0) {
-        close(fd);
-        return nil;
-    }
-    long total = 0;
-    while (total < (long)(sizeof buf - 1)) {
-        long n = read(fd, buf + total, (unsigned long)(sizeof buf - 1 - (unsigned long)total));
-        if (n <= 0) break;
-        total += n;
-    }
-    close(fd);
-    if (total <= 0) return nil;
-    buf[total] = '\0';
-    // Clean sessions always finish with "[ui] folderReady done".
-    if (strstr(buf, "[ui] folderReady done")) return nil;
-    // Mark recovered so subsequent normal launches don't re-pop the same report.
-    int wfd = open(path, O_WRONLY | O_APPEND);
-    if (wfd >= 0) {
-        const char marker[] = "[ui] folderReady done (recovered)\n";
-        (void)write(wfd, marker, sizeof marker - 1);
-        close(wfd);
-    }
-    char *tail = buf;
-    if (clipped) {
-        char *line = strstr(buf,"\n");
-        if (line) tail = line + 1;
-    }
-    if (!header.length) header = [NSString stringWithFormat:
-        @"PeakSouls " PS_DEVICE_TEST " · %@ | Recovered crash log · iOS %@",
-        @BUILD_ID, [UIDevice currentDevice].systemVersion];
-    NSString *saved = [[NSUserDefaults standardUserDefaults] stringForKey:PSStartupReportKey];
-    // A previous launch's report can outlive a crash during initial setup.
-    BOOL matches = tag.length && saved.length && strstr(saved.UTF8String, tag.UTF8String);
-    NSString *snapshot = matches ? [NSString stringWithFormat:@"\nLast checkpoint\n%@",saved] : @"";
-    NSString *reason = strstr(tail,"[fault]") ? @"Native fault recorded." :
-        strstr(tail,"[objc-exc]") ? @"Objective-C exception recorded." :
-        strstr(tail,"[aot-fatal]") ? @"Compiled game error recorded." :
-        @"No fault was recorded. The last event alone does not identify the cause.";
-    return [NSString stringWithFormat:
-        @"%@\nPrevious session ended before returning to the launcher. %@\n\nSession log:\n%@%@",
-        header, reason, [NSString stringWithUTF8String:tail] ?: [NSString stringWithFormat:@"%s",tail], snapshot];
-}
-#endif
 
 @implementation PSController
+- (void)saveReport:(NSString *)report {
+    lastStartupReport = report;
+    PSSaveStartupReport(report);
+}
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor=PSInk(PS_COLOR_PAPER);
@@ -239,11 +112,10 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
         name:UIApplicationUserDidTakeScreenshotNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(gameMemoryWarning:)
         name:UIApplicationDidReceiveMemoryWarningNotification object:nil];
-    NSString *recovered = psRecoverUnfinishedSessionLog();
+    NSString *recovered = PSRecoverUnfinishedSessionLog(@BUILD_ID);
     if (recovered.length) {
-        lastStartupReport = recovered;
-        [[NSUserDefaults standardUserDefaults] setObject:recovered forKey:PSStartupReportKey];
-        showRecoveredCrash = 1;
+        [self saveReport:recovered];
+        pendingReportSummary = @"Recovered crash log from the previous session. Copy or share below.";
     }
 #endif
     [self steamDidChange];
@@ -366,10 +238,6 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     padToggle.frame    = PSBox(padX + btnW + gap, 4.0, btnW, btnH);
     aspectToggle.frame = PSBox(padX + 2.0 * (btnW + gap), 4.0, btnW, btnH);
     displayToggle.frame = PSBox(hudW - padX - btnW, 4.0, btnW, btnH);
-    if (motionLegend) {
-        double labelW = __builtin_fmin(400.0, rect.size.width - safe.left - safe.right - 12.0);
-        motionLegend.frame = PSBox((rect.size.width - labelW) * 0.5, hudY + hudH + 4.0, labelW, 24.0);
-    }
 #endif
 }
 - (void)launchWillVerify:(PSGameFolder *)attempt {
@@ -410,34 +278,15 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
                                           : @"arrow.up.left.and.arrow.down.right";
     aspectToggle.configuration = PSOverlayButtonConfig(nil, aspSym, bg,
                                                        PSPrefAspectFill() ? PSInk(PS_COLOR_GOLD) : PSInk(PS_COLOR_BRIGHT));
-    displayToggle.configuration = PSOverlayButtonConfig(nil, @"gearshape.fill", bg,
-        PSInk(motionView == PSMotionOff ? PS_COLOR_BRIGHT : PS_COLOR_GOLD));
-}
-- (void)updateMotionLegend:(PSGameFolder *)attempt {
-    if (!motionLegend || attempt != launching || motionView == PSMotionOff) return;
-    unsigned sources = [attempt->renderer motionSources];
-    NSString *label = nil;
-    switch (motionView) {
-        case PSMotionCoverage: label = @"Coverage · cyan skinned · gold rigid · red depth mismatch"; break;
-        case PSMotionObjects: label = @"Object vectors · hue shows direction · brightness shows speed"; break;
-        case PSMotionMetalFX: label = @"MetalFX input · final motion vectors"; break;
-        case PSMotionRelative: label = @"Object motion · camera motion removed"; break;
-        default: return;
-    }
-    if (!(sources & PSMotionHasCamera)) label = @"Motion vectors · waiting for world";
-    else if (!(sources & PSMotionHasObjects))
-        label = motionView == PSMotionMetalFX ? @"MetalFX input · camera only" : @"No object vectors this frame";
-    if (![motionLegend.text isEqualToString:label]) motionLegend.text = label;
-    [self performSelector:@selector(updateMotionLegend:) withObject:attempt afterDelay:0.25];
+    displayToggle.configuration = PSOverlayButtonConfig(nil, @"gearshape.fill", bg, PSInk(PS_COLOR_BRIGHT));
 }
 - (void)openGameDisplay {
     if (!launching || !gameSurface || displayMenu || self.presentedViewController) return;
     PSHapticImpact(PSImpactLight);
-    displayMenu = [[PSGameDisplayMenu alloc] initWithRenderer:launching->renderer native:nativeSize
-        current:renderSize motion:motionView target:self apply:@selector(applyGameDisplay) cancel:@selector(closeGameDisplay)];
+    displayMenu = [[PSGameDisplayMenu alloc] initWithNative:nativeSize current:renderSize
+        target:self apply:@selector(applyGameDisplay) cancel:@selector(closeGameDisplay)];
     displayMenu.frame = gameSurface.bounds;
     hudContainer.hidden = 1;
-    motionLegend.hidden = 1;
     [gamepad setMenuOpen:1];
     [gameSurface addSubview:displayMenu];
 }
@@ -445,13 +294,11 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     [displayMenu removeFromSuperview];
     displayMenu = nil;
     hudContainer.hidden = 0;
-    motionLegend.hidden = motionView == PSMotionOff;
     [gamepad setMenuOpen:0];
 }
 - (void)applyGameDisplay {
     if (!displayMenu || !launching) return;
     PSRenderSize next = displayMenu.renderSize;
-    PSMotionView mode = displayMenu.motionView;
     unsigned preset = displayMenu.preset, percent = displayMenu.percent;
     [self closeGameDisplay];
     __weak PSController *owner = self;
@@ -469,7 +316,6 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
         controller->renderSize = next;
         controller->outputSize = PSPrefTemporalUpscale() ? controller->nativeSize : next;
         PSAOTLogLine("display", PSRenderSizeLabel(next, controller->outputSize).UTF8String);
-        [controller selectMotionView:mode];
         [controller layoutPages];
         [controller->launcher updateDisplayChoice];
     };
@@ -480,46 +326,31 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
         [launching->renderer requestWidth:next.width height:next.height completion:finish];
     }
 }
-- (void)selectMotionView:(PSMotionView)mode {
-    motionView = mode;
-    [launching->renderer setMotionView:motionView];
-    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(updateMotionLegend:) object:launching];
-    motionLegend.hidden = motionView == PSMotionOff;
-    [self updateMotionLegend:launching];
-    [self refreshHudIcons];
-}
 - (void)logGameEvent:(const char *)event {
     if (!gameSurface || !launching) return;
-    sampleFootprint(&gameMemory);
+    PSSampleFootprint(&gameMemory);
     NSString *sample = [NSString stringWithFormat:
         @"%@, footprint %@, peak %@",[launching->renderer progressSummary],
-        mib(gameMemory.current),mib(gameMemory.peak)];
+        PSFormatMiB(gameMemory.current),PSFormatMiB(gameMemory.peak)];
     PSAOTLogLine(event,sample.UTF8String);
 }
 - (void)gameScreenshot:(id)note {
     (void)note;
     [self logGameEvent:"screenshot"];
 }
+- (void)saveLiveReport:(NSString *)status attempt:(PSGameFolder *)attempt {
+    if (!attempt->renderer) return;
+    unsigned elapsed = (unsigned)(CACurrentMediaTime() - launchBegan);
+    [self saveReport:PSFormatLiveReport(@BUILD_ID, status, elapsed,
+        attempt->renderer.displayedFrames, gameMemory, sessionTag, [attempt->renderer timingReport])];
+}
 - (void)gameMemoryWarning:(id)note {
     (void)note;
     if (!gameSurface || !launching) return;
     [self logGameEvent:"memory warning"];
     unsigned bytes = [launching->renderer discardReusableBuffers];
-    PSAOTLogLine("released buffers",mib(bytes).UTF8String);
-    if (launching->renderer) {
-        lastStartupReport = [self formatLiveReport:@"Memory warning" attempt:launching];
-        [[NSUserDefaults standardUserDefaults] setObject:lastStartupReport forKey:PSStartupReportKey];
-    }
-}
-- (NSString *)formatLiveReport:(NSString *)status attempt:(PSGameFolder *)attempt {
-    char perf[1024] = {0};
-    PSAOTPerfReport(perf, sizeof perf);
-    unsigned elapsed = (unsigned)(CACurrentMediaTime() - launchBegan);
-    return [NSString stringWithFormat:
-        @"PeakSouls " PS_DEVICE_TEST " · %@ | Scholar startup · iOS %@\n%@ at %u s.\nDisplayed %u frames, footprint %@, sampled peak %@.\n%@\n%@\n%s",
-        @BUILD_ID, [UIDevice currentDevice].systemVersion, status, elapsed,
-        attempt->renderer.displayedFrames, mib(gameMemory.current), mib(gameMemory.peak),
-        sessionTag, [attempt->renderer timingReport], perf];
+    PSAOTLogLine("released buffers",PSFormatMiB(bytes).UTF8String);
+    [self saveLiveReport:@"Memory warning" attempt:launching];
 }
 - (void)sampleGameMemory:(PSGameFolder *)attempt {
     if (!gameSurface || attempt!=launching || !sceneActive) return;
@@ -529,14 +360,14 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
         [self logGameEvent:resumeFrame ? "frames resumed" : "first display"];
     }
     if (awaitingFrame) {
-        sampleFootprint(&gameMemory);
+        PSSampleFootprint(&gameMemory);
         [self performSelector:@selector(sampleGameMemory:) withObject:attempt afterDelay:1.0];
         return;
     }
     // Steady state: poll every 5 s, log every 15 s (persist NSUserDefaults only on lifecycle/stop events).
     unsigned tick = gameSamples++;
     if (!(tick % 3)) [self logGameEvent:"sample"];
-    else sampleFootprint(&gameMemory);
+    else PSSampleFootprint(&gameMemory);
     [self performSelector:@selector(sampleGameMemory:) withObject:attempt afterDelay:5.0];
 }
 - (void)prepareGameDisplay:(PSGameFolder *)attempt {
@@ -544,15 +375,13 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     unsigned long long nonce;
     arc4random_buf(&nonce,sizeof nonce);
     sessionTag = [NSString stringWithFormat:@"Session %016llx",nonce];
-    PSAOTLogLine("report",[NSString stringWithFormat:
-        @"PeakSouls " PS_DEVICE_TEST " · %@ | iOS %@",
-        @BUILD_ID, [UIDevice currentDevice].systemVersion].UTF8String);
+    PSAOTLogLine("report",PSReportHeader(@BUILD_ID, nil).UTF8String);
     PSAOTLogLine("run",sessionTag.UTF8String);
     awaitingFrame = 1;
     resumeFrame = 0;
     PSAOTLogLine("ui", "prepareGameDisplay start");
-    sampleFootprint(&gameMemory);
-    PSAOTLogLine("before Metal",mib(gameMemory.current).UTF8String);
+    PSSampleFootprint(&gameMemory);
+    PSAOTLogLine("before Metal",PSFormatMiB(gameMemory.current).UTF8String);
     id<MTLDevice> displayDevice=MTLCreateSystemDefaultDevice();
     if (!displayDevice) return;
     gameView = [[PSGameView alloc] initWithFrame:self.view.bounds];
@@ -591,20 +420,6 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
                                         self, @selector(openGameDisplay));
     displayToggle.accessibilityLabel = @"Display settings";
     [hudContainer addSubview:displayToggle];
-    motionView = PSMotionOff;
-    if (temporal) {
-        motionLegend = [UILabel new];
-        motionLegend.userInteractionEnabled = 0;
-        motionLegend.textAlignment = NSTextAlignmentCenter;
-        motionLegend.font = [UIFont systemFontOfSize:12.0 weight:0.4];
-        motionLegend.textColor = PSInk(PS_COLOR_BRIGHT);
-        motionLegend.backgroundColor = PSInkAlpha(0x101419, 0.88);
-        motionLegend.adjustsFontSizeToFitWidth = 1;
-        motionLegend.minimumScaleFactor = 0.7;
-        motionLegend.hidden = 1;
-        PSSetCapsuleCorners(motionLegend, 12.0);
-        [gameSurface addSubview:motionLegend];
-    }
 
     [gamepad startPolling];
     g_activeController = self;
@@ -624,46 +439,35 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     if (!launching || self.presentedViewController) return;
     PSAOTLogLine("ui", "confirmStopGame");
     PSHapticImpact(PSImpactLight);
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Stop Scholar?"
-        message:@"Make sure you quit to title in-game to save your progress." preferredStyle:1];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Keep Playing" style:1 handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Stop" style:2 handler:^(UIAlertAction *a) {
-        (void)a;
-        // Let the alert finish dismissing before stopping Scholar and rotating back to portrait.
-        [self performSelector:@selector(stopActiveGame) withObject:nil afterDelay:0.15];
-    }]];
-    [self presentViewController:alert animated:1 completion:nil];
+    PSPresentConfirm(self, @"Stop Scholar?",
+        @"Make sure you quit to title in-game to save your progress.",
+        @"Stop", @"Keep Playing", 1, ^{
+            // Let the alert finish dismissing before stopping Scholar and rotating back to portrait.
+            [self performSelector:@selector(stopActiveGame) withObject:nil afterDelay:0.15];
+        });
 }
-- (void)presentKeyboard:(PSKeyboardRequest *)req {
+- (void)presentKeyboardWithTitle:(NSString *)title existing:(NSString *)existing
+                        maxChars:(uint32_t)maxChars password:(BOOL)isPwd {
     if (!sceneActive || !gameSurface || self.presentedViewController) {
         PSAOTSubmitKeyboard(0, "");
         return;
     }
-    NSString *title = req->title.length ? req->title : @"Character Name";
-    NSString *existing = req->existing ?: @"";
-    uint32_t maxChars = req->maxChars;
-    BOOL isPwd = req->isPassword;
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
-        message:nil preferredStyle:1];
+    UIAlertController *alert = PSMakeAlert(title.length ? title : @"Character Name", nil);
     [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.text = existing;
+        tf.text = existing ?: @"";
         tf.placeholder = @"Enter name";
         tf.secureTextEntry = isPwd;
     }];
     __weak UIAlertController *weakAlert = alert;
-    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:1 handler:^(UIAlertAction *a) {
-        (void)a;
-        PSAOTSubmitKeyboard(0, "");
-    }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:0 handler:^(UIAlertAction *a) {
-        (void)a;
+    PSAlertAddAction(alert, @"Cancel", PSAlertActionCancel, ^{ PSAOTSubmitKeyboard(0, ""); });
+    PSAlertAddAction(alert, @"OK", PSAlertActionDefault, ^{
         UIAlertController *strongAlert = weakAlert;
         UITextField *tf = strongAlert ? strongAlert.textFields.firstObject : nil;
         NSString *txt = tf.text ?: @"";
         if (maxChars && txt.length > maxChars) txt = [txt substringToIndex:maxChars];
         const char *utf8 = txt.UTF8String;
         PSAOTSubmitKeyboard(1, utf8 ? utf8 : "");
-    }]];
+    });
     [self presentViewController:alert animated:1 completion:nil];
 }
 - (void)toggleGamepad {
@@ -715,9 +519,8 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
 #ifdef PS_AOT
     PSAOTLogLine("ui", "stopActiveGame start");
     if (gameSurface && launching->renderer) {
-        sampleFootprint(&gameMemory);
-        lastStartupReport = [self formatLiveReport:@"Stopped by user" attempt:launching];
-        [[NSUserDefaults standardUserDefaults] setObject:lastStartupReport forKey:PSStartupReportKey];
+        PSSampleFootprint(&gameMemory);
+        [self saveLiveReport:@"Stopped by user" attempt:launching];
     }
     stopGame.enabled = 0;
     if (gameSurface)
@@ -730,10 +533,8 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     if (!launcher.hidden) [launcher launchStage:PSLaunchStopping];
 }
 - (void)installNotice:(NSString *)message {
-    if (!sceneActive || self.presentedViewController) return;
-    UIAlertController *a=[UIAlertController alertControllerWithTitle:@"PeakSouls Setup" message:message preferredStyle:1];
-    [a addAction:[UIAlertAction actionWithTitle:@"OK" style:0 handler:nil]];
-    [self presentViewController:a animated:1 completion:nil];
+    if (!sceneActive) return;
+    PSPresentNotice(self, @"PeakSouls Setup", message);
 }
 - (void)installProgress:(NSString *)status detail:(NSString *)detail fraction:(double)fraction {
     if (installer) [launcher installProgress:status detail:detail fraction:fraction];
@@ -766,19 +567,14 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     NSString *message=game ?
         @"Install Scholar and Steam files in On My iPhone → PeakSouls. Allow 20 GB free and keep PeakSouls open on Wi-Fi. New folders are linked automatically. Your originals stay in place." :
         @"Download the Windows update package from Valve over Wi-Fi (about 73 MB). PeakSouls keeps only steamclient64.dll in its Steam folder in Files.";
-    UIAlertController *a=[UIAlertController alertControllerWithTitle:game ? @"Install Scholar" : @"Set Up Steam Files"
-        message:message preferredStyle:1];
-    [a addAction:[UIAlertAction actionWithTitle:partial ? @"Resume Download" : @"Download from Steam"
-        style:0 handler:^(UIAlertAction *action){
-            (void)action;
-            [self beginInstall:game];
-        }]];
-    [a addAction:[UIAlertAction actionWithTitle:game ? @"Choose Game Folder" : @"Choose Steam Folder"
-        style:0 handler:^(UIAlertAction *action){
-            (void)action;
-            [self openFolderPicker:!game];
-        }]];
-    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:1 handler:nil]];
+    UIAlertController *a=PSMakeAlert(game ? @"Install Scholar" : @"Set Up Steam Files",message);
+    PSAlertAddAction(a,partial ? @"Resume Download" : @"Download from Steam",PSAlertActionDefault,^{
+        [self beginInstall:game];
+    });
+    PSAlertAddAction(a,game ? @"Choose Game Folder" : @"Choose Steam Folder",PSAlertActionDefault,^{
+        [self openFolderPicker:!game];
+    });
+    PSAlertAddAction(a,@"Cancel",PSAlertActionCancel,nil);
     [self presentViewController:a animated:1 completion:nil];
 }
 - (void)steamLogin:(UIButton *)sender {
@@ -810,9 +606,8 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     if (reading) return 0;
     BOOL passed=!folder || (folder->passed && folder->imageOK && folder->saved);
     NSString *folderReport=folder ? [folder summaryFor:folderSource] : @"No game folder selected.";
-    NSString *text=[NSString stringWithFormat:
-        @"PeakSouls " PS_DEVICE_TEST " · %@ | Offline diagnostics   ·   iOS %@\n%@\n%@",
-        @BUILD_ID,[UIDevice currentDevice].systemVersion,passed ? @"ALL PASSED" : @"FAILED",folderReport];
+    NSString *text=[NSString stringWithFormat:@"%@\n%@\n%@",
+        PSReportHeader(@BUILD_ID,@"Offline diagnostics"),passed ? @"ALL PASSED" : @"FAILED",folderReport];
     return PSWriteReportToPasteboard(text);
 }
 - (void)diagnosticsForgetFolder {
@@ -842,6 +637,13 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     }
     [self presentViewController:nav animated:1 completion:nil];
 }
+- (void)presentReportSheet:(NSString *)details summary:(NSString *)summary {
+    PSStartupReport *screen=[PSStartupReport new];
+    if (!screen) return;
+    screen->details=details;
+    screen->summary=summary;
+    [self presentSheet:screen detents:@[[UISheetPresentationControllerDetent largeDetent]]];
+}
 #ifdef PS_AOT
 - (void)reportPendingStop:(PSGameFolder *)attempt {
     // The guest may never get back to PeekMessage. Keep its objects alive,
@@ -851,34 +653,22 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     PSAOTPerfReport(perf,sizeof perf);
     NSString *details=[NSString stringWithFormat:
         @"%@\nStop still pending at %u frames\n%s",lastStartupReport ?: @"",attempt->renderer.displayedFrames,perf];
-    [[NSUserDefaults standardUserDefaults] setObject:details forKey:PSStartupReportKey];
-    PSStartupReport *screen=[PSStartupReport new];
-    screen->details=details;
-    screen->summary=@"Scholar hasn’t stopped. Copy these details before reopening PeakSouls.";
-    [self presentSheet:screen detents:@[[UISheetPresentationControllerDetent largeDetent]]];
+    [self saveReport:details];
+    [self presentReportSheet:details summary:@"Scholar hasn’t stopped. Copy these details before reopening PeakSouls."];
 }
 #endif
 - (void)showStartupReport:(NSString *)summary {
     if (!sceneActive || reading || !lastStartupReport.length) return;
-    if (self.presentedViewController) {
-        [self performSelector:@selector(showStartupReport:) withObject:summary afterDelay:0.25];
-        return;
-    }
-    PSStartupReport *screen=[PSStartupReport new];
-    if (!screen) return;
-    screen->details=lastStartupReport;
-    screen->summary=summary;
-    [self presentSheet:screen detents:@[[UISheetPresentationControllerDetent largeDetent]]];
+    [self ps_runWhenReady:^{
+        if (!self->sceneActive || self->reading || !self->lastStartupReport.length) return;
+        [self presentReportSheet:self->lastStartupReport summary:summary];
+    }];
 }
-- (void)presentLaunchResult {
-    if (showRecoveredCrash && sceneActive && !reading && lastStartupReport.length) {
-        showRecoveredCrash = 0;
-        [self showStartupReport:@"Recovered crash log from the previous session. Copy or share below."];
-        return;
-    }
-    if (!showLaunchResult || !sceneActive || !folder || !folder->attempting) return;
-    showLaunchResult=0;
-    [self showStartupReport:[folder launchNote]];
+- (void)presentPendingReport {
+    if (!pendingReportSummary || !sceneActive || reading || !lastStartupReport.length) return;
+    NSString *summary=pendingReportSummary;
+    pendingReportSummary=nil;
+    [self showStartupReport:summary];
 }
 - (void)folderReady:(PSGameFolder *)result {
     folder=result;
@@ -902,10 +692,8 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
         gameSurface=nil;
         gameView=nil;
         hudContainer=nil;
-        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(updateMotionLegend:) object:launching];
         displayMenu=nil;
         displayToggle=nil;
-        motionLegend=nil;
         stopGame=nil;
         padToggle=nil;
         aspectToggle=nil;
@@ -919,11 +707,11 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
 #ifdef PS_AOT
         PSAOTLogLine("ui", "launchDetails");
 #endif
-        lastStartupReport=[result launchDetails:@BUILD_ID];
+        NSString *report=[result launchDetails:@BUILD_ID];
 #ifdef PS_AOT
         if (result->reachedAOT) {
-            lastStartupReport=[NSString stringWithFormat:@"%@\nApp sampled peak %@",lastStartupReport,mib(gameMemory.peak)];
-            [[NSUserDefaults standardUserDefaults] setObject:lastStartupReport forKey:PSStartupReportKey];
+            report=[NSString stringWithFormat:@"%@\nApp sampled peak %@",report,PSFormatMiB(gameMemory.peak)];
+            [self saveReport:report];
             if (canReuse) {
                 PSAOTLogLine("ui", "renderer shutdown");
                 [result->renderer shutdown];
@@ -931,11 +719,11 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
                 PSAOTLogLine("ui", "PSAOTResetSession");
                 PSAOTResetSession();
                 PSMemorySample afterReset = {0};
-                sampleFootprint(&afterReset);
+                PSSampleFootprint(&afterReset);
                 NSString *memory = [NSString stringWithFormat:@"Footprint after Metal drain %@, after guest reset %@",
-                    mib(gameMemory.current), mib(afterReset.current)];
+                    PSFormatMiB(gameMemory.current), PSFormatMiB(afterReset.current)];
                 PSAOTLogLine("ui",memory.UTF8String);
-                lastStartupReport=[NSString stringWithFormat:@"%@\n%@",lastStartupReport,memory];
+                report=[NSString stringWithFormat:@"%@\n%@",report,memory];
                 gameMemory=(PSMemorySample){0};
                 gameSamples=0;
             } else if (result->renderer && !compiledSession) {
@@ -943,10 +731,9 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
             }
         }
 #endif
-        if (lastStartupReport.length)
-            [[NSUserDefaults standardUserDefaults] setObject:lastStartupReport forKey:PSStartupReportKey];
-        showLaunchResult=1;
-        [self presentLaunchResult];
+        [self saveReport:report];
+        pendingReportSummary=[result launchNote];
+        [self presentPendingReport];
 #ifdef PS_AOT
         PSAOTLogLine("ui", "folderReady done");
         PSAOTLogFlush();
@@ -978,7 +765,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
 }
 - (void)openSettings {
     if (installer || login.busy || reading || picking || self.presentedViewController) return;
-    if (!lastStartupReport) lastStartupReport=[[NSUserDefaults standardUserDefaults] stringForKey:PSStartupReportKey];
+    if (!lastStartupReport) lastStartupReport=PSLoadStartupReport();
     PSSettingsSheet *sheet = [PSSettingsSheet new];
     sheet->delegate = self;
     sheet->canPickSteam = PSOfferLaunch(login, folder);
@@ -1000,17 +787,14 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     [self setupFiles:![PSGameFolder usingInstalledFolder:0]];
 }
 - (void)settingsDiscardDownload {
-    if (installer || self.presentedViewController) return;
-    UIAlertController *a=[UIAlertController alertControllerWithTitle:@"Discard partial download?"
-        message:@"This frees the space used by unfinished game files. Installed folders and saves stay in place." preferredStyle:1];
-    [a addAction:[UIAlertAction actionWithTitle:@"Discard" style:2 handler:^(UIAlertAction *action){
-        (void)action;
-        if (self->installer) return;
-        if (![PSSteamInstall discardPartialGame]) [self installNotice:@"Couldn’t remove the partial download."];
-        [self steamDidChange];
-    }]];
-    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:1 handler:nil]];
-    [self presentViewController:a animated:1 completion:nil];
+    if (installer) return;
+    PSPresentConfirm(self, @"Discard partial download?",
+        @"This frees the space used by unfinished game files. Installed folders and saves stay in place.",
+        @"Discard", @"Cancel", 1, ^{
+            if (self->installer) return;
+            if (![PSSteamInstall discardPartialGame]) [self installNotice:@"Couldn’t remove the partial download."];
+            [self steamDidChange];
+        });
 }
 - (void)settingsDidChangePreferences {
     [launcher updateDisplayChoice];
@@ -1069,10 +853,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
         [launching->renderer setPaused:1];
         PSAudioOutSetPaused(1);
         [launching->renderer discardReusableBuffers];
-        if (launching->renderer) {
-            lastStartupReport = [self formatLiveReport:@"Backgrounded" attempt:launching];
-            [[NSUserDefaults standardUserDefaults] setObject:lastStartupReport forKey:PSStartupReportKey];
-        }
+        [self saveLiveReport:@"Backgrounded" attempt:launching];
         [self logGameEvent:"background ready"];
     }
 #endif
@@ -1120,7 +901,7 @@ static NSString *psRecoverUnfinishedSessionLog(void) {
     }
 #endif
     [login active:isActive];
-    if (isActive) [self presentLaunchResult];
+    if (isActive) [self presentPendingReport];
 }
 @end
 

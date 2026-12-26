@@ -11,15 +11,12 @@
 @end
 
 #ifdef PS_AOT
-#import "MetalD3D11.h"
 @interface PSGameDisplayMenu : UIView
-- (instancetype)initWithRenderer:(PSMetalD3D11 *)renderer native:(PSRenderSize)native
-                         current:(PSRenderSize)current motion:(PSMotionView)motion
-                          target:(id)target apply:(SEL)apply cancel:(SEL)cancel;
+- (instancetype)initWithNative:(PSRenderSize)native current:(PSRenderSize)current
+                        target:(id)target apply:(SEL)apply cancel:(SEL)cancel;
 @property(readonly) unsigned preset;
 @property(readonly) unsigned percent;
 @property(readonly) PSRenderSize renderSize;
-@property(readonly) PSMotionView motionView;
 @end
 #endif
 

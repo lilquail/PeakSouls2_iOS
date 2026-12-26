@@ -2,7 +2,7 @@
 #include "entry_internal.h"
 
 int ps_pages_allow(Machine *m,U64 at,unsigned n,unsigned access) {
-    if (!n || !range(at,m->area,m->out->reserved,n)) return 0;
+    if (!n || !range(at,m->area,m->reserved,n)) return 0;
     unsigned offset=(unsigned)(at-m->area);
     for (unsigned i=offset/4096;i<=(offset+n-1)/4096;i++) {
         unsigned mode=m->cpu->permission[i];
@@ -12,21 +12,21 @@ int ps_pages_allow(Machine *m,U64 at,unsigned n,unsigned access) {
 }
 
 unsigned ps_block_index(Machine *m,U64 at) {
-    unsigned lo=0,hi=m->out->blocks;
+    unsigned lo=0,hi=m->blocks;
     PSHeapBlock *blocks=m->game->blocks;
     while (lo<hi) {
         unsigned i=lo+(hi-lo)/2;
         if (PROCESS_DATA+blocks[i].offset<=at) lo=i+1;
         else hi=i;
     }
-    return lo ? lo-1 : m->out->blocks;
+    return lo ? lo-1 : m->blocks;
 }
 
 static uint8_t *guestData(Machine *m,U64 at,unsigned n,int writing) {
     if (range(at,STACK_BASE,PS_ENTRY_STACK,n)) return m->cpu->stack+(at-STACK_BASE);
     if (range(at,PROCESS_DATA,sizeof m->game->heap,n)) {
         unsigned i=ps_block_index(m,at);
-        if (i<m->out->blocks) {
+        if (i<m->blocks) {
             PSHeapBlock *b=m->game->blocks+i;
             if (b->size && range(at,PROCESS_DATA+b->offset,b->size,n))
                 return m->game->heap+(at-PROCESS_DATA);
@@ -85,20 +85,19 @@ static U64 resolveGameIAT(Machine *m,unsigned rva) {
     const uint8_t *img=m->image;
     for (unsigned d=0;d<p->descriptors;d++) {
         unsigned off=p->imports+d*20;
-        unsigned oft=(unsigned)little(img+off,4);
-        unsigned nameRva=(unsigned)little(img+off+12,4);
-        unsigned ft=(unsigned)little(img+off+16,4);
+        unsigned oft=ps_le32(img+off);
+        unsigned nameRva=ps_le32(img+off+12);
+        unsigned ft=ps_le32(img+off+16);
         if (!ft || rva<ft || ((rva-ft)&7)) continue;
         unsigned idx=(rva-ft)/8;
         unsigned tbl=(oft ? oft : ft)+idx*8;
         if (tbl+8>p->imageBytes) continue;
-        // Verify no null terminator before idx
         int valid=1;
         for (unsigned k=0;k<=idx;k++) {
-            if (ft+k*8+8>p->imageBytes || !little(img+ft+k*8,8)) { valid=0; break; }
+            if (ft+k*8+8>p->imageBytes || !ps_le64(img+ft+k*8)) { valid=0; break; }
         }
         if (!valid) continue;
-        U64 thunk=little(img+tbl,8);
+        U64 thunk=ps_le64(img+tbl);
         if (thunk>>63) return IMPORT_BASE+rva;
         unsigned fnRva=(unsigned)thunk+2;
         if (nameRva>=p->imageBytes || fnRva>=p->imageBytes) return IMPORT_BASE+rva;
@@ -155,14 +154,12 @@ int ps_load(Machine *m,U64 at,unsigned n,U64 *value) {
         case 96: *value=PEB_BASE; break;
         default: return stop(m,PS_ENTRY_CONTEXT);
         }
-        m->out->threadReads++;
         return 1;
     }
     if (range(at,PEB_BASE,4096,n)) {
         if (at==PEB_BASE+2 && n==1) *value=0;
         else if (at==PEB_BASE+16 && n==8) *value=m->base;
         else return stop(m,PS_ENTRY_CONTEXT);
-        m->out->processReads++;
         return 1;
     }
     int id=ps_module_range(m,at,n);
@@ -184,7 +181,7 @@ int ps_load(Machine *m,U64 at,unsigned n,U64 *value) {
             else if (rva==m->imports->ansiSlot) *value=m->ansi;
             else if (rva==m->imports->procSlot) *value=m->lookup;
             else if (rva==m->imports->librarySlot) *value=m->library;
-            else if (little(m->image+rva,8)) *value=resolveGameIAT(m,rva);
+            else if (ps_le64(m->image+rva)) *value=resolveGameIAT(m,rva);
             else *value=0;
             return 1;
         }
@@ -206,9 +203,9 @@ int ps_load(Machine *m,U64 at,unsigned n,U64 *value) {
 int ps_store(Machine *m,U64 at,unsigned n,U64 value) {
     uint8_t *p=ps_writable(m,at,n);
     if (!p) return stop(m,PS_ENTRY_WRITE);
-    if (n==4) { uint32_t v=(uint32_t)value; __builtin_memcpy(p,&v,4); }
-    else if (n==8) { __builtin_memcpy(p,&value,8); }
-    else if (n==1) { p[0]=(uint8_t)value; }
+    if (n==4) ps_put32(p,(uint32_t)value);
+    else if (n==8) ps_put64(p,value);
+    else if (n==1) p[0]=(uint8_t)value;
     else if (n==2) { uint16_t v=(uint16_t)value; __builtin_memcpy(p,&v,2); }
     else for (unsigned j=0;j<n;j++) p[j]=(uint8_t)(value>>(8*j));
     return 1;
@@ -301,6 +298,9 @@ static int push(Machine *m,U64 value) {
 }
 
 enum { ADD, SUB, AND, OR, XOR };
+// Standard x86 3-bit ALU code: 0=ADD 1=OR 2=ADC 3=SBB 4=AND 5=SUB 6=XOR 7=CMP
+static const uint8_t aluKind[8]={ADD,OR,ADD,SUB,AND,SUB,XOR,SUB};
+
 static U64 arithmetic(PSGuestState *cpu,unsigned kind,U64 a,U64 b,unsigned n,int keepCarry) {
     U64 sign=1ULL<<(8*n-1),limit=mask(n);
     a&=limit;
@@ -318,6 +318,33 @@ static U64 arithmetic(PSGuestState *cpu,unsigned kind,U64 a,U64 b,unsigned n,int
     }
     cpu->flags=flags;
     return r;
+}
+
+static U64 addCarry(PSGuestState *cpu,U64 a,U64 b,unsigned size) {
+    U64 carry=cpu->flags&CF,sign=1ULL<<(8*size-1);
+    U64 sum=arithmetic(cpu,ADD,a,b+carry,size,0);
+    cpu->flags&=~(U64)(OF|AF);
+    if (carry && sum==a) cpu->flags|=CF;
+    if ((a^b^sum)&16) cpu->flags|=AF;
+    if (~(a^b)&(a^sum)&sign) cpu->flags|=OF;
+    return sum;
+}
+
+static U64 subtractBorrow(PSGuestState *cpu,U64 a,U64 b,unsigned n) {
+    unsigned borrow=(unsigned)cpu->flags&CF;
+    b&=mask(n);
+    U64 result=arithmetic(cpu,SUB,a,b+borrow,n,0);
+    cpu->flags&=~(U64)(OF|AF|CF);
+    if (a<b || (borrow && a==b)) cpu->flags|=CF;
+    if ((a^b^result)&16) cpu->flags|=AF;
+    if (((a^b)&(a^result))>>(8*n-1)&1) cpu->flags|=OF;
+    return result;
+}
+
+static U64 aluApply(PSGuestState *cpu,unsigned op3,U64 a,U64 b,unsigned size) {
+    if (op3==2) return addCarry(cpu,a,b,size);
+    if (op3==3) return subtractBorrow(cpu,a,b,size);
+    return arithmetic(cpu,aluKind[op3],a,b,size,0);
 }
 
 // DIV consumes the double-width dividend DX:AX. Avoid a dependency on
@@ -352,7 +379,6 @@ static int divide(Machine *m,U64 divisor,unsigned n,int isSigned) {
     return 1;
 }
 
-
 // Masked invalid conversions yield integer indefinite. Model the guest's
 // rounding control locally, without changing the host floating-point mode.
 static U64 sseInteger(double x,unsigned width,unsigned mode) {
@@ -370,20 +396,62 @@ static U64 sseInteger(double x,unsigned width,unsigned mode) {
 
 // The CRT uses legacy SSE moves and byte interleaving. Keep the low and
 // high lanes private, checking both halves before changing the destination.
-// MSVC's string routines can read into the zero padding of one live
-// allocation. For a full SIMD load, validate both halves as one lane.
-// No reads starting in padding, from a retired block or across its end.
 static int readLane(Machine *m,U64 at,U64 *lo,U64 *hi) {
     return ps_load(m,at,8,lo) && ps_load(m,at+8,8,hi);
 }
 
+static int isVectorOp(unsigned op,unsigned word) {
+    switch (op) {
+    case 0x110: case 0x111: case 0x112: case 0x113: case 0x114: case 0x116: case 0x117:
+    case 0x128: case 0x129: case 0x12a: case 0x12c: case 0x12d: case 0x12e: case 0x12f:
+    case 0x151: case 0x154: case 0x155: case 0x158: case 0x159: case 0x15a: case 0x15b:
+    case 0x15c: case 0x15d: case 0x15e: case 0x15f:
+    case 0x160: case 0x162: case 0x16c: case 0x16e: case 0x16f:
+    case 0x170: case 0x172: case 0x173: case 0x174: case 0x175: case 0x176: case 0x17e: case 0x17f:
+    case 0x1c5: case 0x1d4: case 0x1d6: case 0x1d7: case 0x1db: case 0x1df:
+    case 0x1e6: case 0x1eb: case 0x1ef: case 0x1fa: case 0x1fb: case 0x1fe:
+        return 1;
+    case 0x156:
+        return word!=0;
+    default:
+        return 0;
+    }
+}
+
+static int isWordOp(unsigned op) {
+    if ((op<=0x3b && (op&5)==1) || (op>=0xb8 && op<=0xbf) || (op>=0x140 && op<=0x14f)) return 1;
+    switch (op) {
+    case 0x81: case 0x83: case 0x85: case 0x89: case 0x8b: case 0x90: case 0xab:
+    case 0xc1: case 0xc7: case 0xd3: case 0xf7: case 0xff:
+    case 0x11f: case 0x157: case 0x1b1: case 0x1ba:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int loadXmm16(Machine *m,Operand rm,int aligned,U64 out[2]) {
+    if (rm.reg>=0) {
+        out[0]=m->cpu->xmm[rm.reg][0];
+        out[1]=m->cpu->xmm[rm.reg][1];
+        return 1;
+    }
+    if (aligned && (rm.address&15)) return stop(m,PS_ENTRY_ARGUMENT);
+    return readLane(m,rm.address,out,out+1);
+}
+
+static int loadXmmScalar(Machine *m,Operand rm,unsigned bytes,U64 *out) {
+    if (rm.reg>=0) { *out=m->cpu->xmm[rm.reg][0]; return 1; }
+    return ps_load(m,rm.address,bytes,out);
+}
+
 static int vectorOp(Machine *m,unsigned op,unsigned word,unsigned repeat,
                     unsigned rex,unsigned r,Operand rm,unsigned imm) {
-    U64 *v=m->cpu->xmm[r],lo,hi;
-    if (op==0x151) { // SQRTSS / SQRTSD leave the upper destination bits intact.
+    U64 *v=m->cpu->xmm[r],lo,src[2];
+    switch (op) {
+    case 0x151: { // SQRTSS / SQRTSD leave the upper destination bits intact.
         if (word || (repeat!=1 && repeat!=2)) return stop(m,PS_ENTRY_OPCODE);
-        if (rm.reg>=0) lo=m->cpu->xmm[rm.reg][0];
-        else if (!ps_load(m,rm.address,repeat==1 ? 4 : 8,&lo)) return 0;
+        if (!loadXmmScalar(m,rm,repeat==1 ? 4 : 8,&lo)) return 0;
         if (repeat==1) {
             float value;
             __builtin_memcpy(&value,&lo,4);
@@ -397,16 +465,33 @@ static int vectorOp(Machine *m,unsigned op,unsigned word,unsigned repeat,
         }
         return 1;
     }
-    if (!repeat && (op==0x154 || op==0x155 || op==0x158 || op==0x159 || op==0x15c ||
-            (word && (op==0x156 || op==0x1db || op==0x1df || op==0x1eb ||
-            op==0x1ef || op==0x1d4 || op==0x1fe || op==0x1fa || op==0x1fb ||
-            op==0x162 || op==0x114)))) {
-        U64 src[2];
-        if (rm.reg>=0) __builtin_memcpy(src,m->cpu->xmm[rm.reg],16);
-        else {
-            if (rm.address&15) return stop(m,PS_ENTRY_ARGUMENT);
-            if (!ps_load(m,rm.address,8,src) || !ps_load(m,rm.address+8,8,src+1)) return 0;
+    case 0x158: case 0x159: case 0x15c: // ADD/MUL/SUB PS/PD/SS/SD
+        if (repeat==1 && !word) {
+            float a,b;
+            __builtin_memcpy(&a,v,4);
+            if (!loadXmmScalar(m,rm,4,&lo)) return 0;
+            __builtin_memcpy(&b,&lo,4);
+            a=op==0x158 ? a+b : op==0x159 ? a*b : a-b;
+            __builtin_memcpy(v,&a,4);
+            return 1;
         }
+        if (repeat==2 && !word) {
+            double a,b;
+            __builtin_memcpy(&a,v,8);
+            if (!loadXmmScalar(m,rm,8,&lo)) return 0;
+            __builtin_memcpy(&b,&lo,8);
+            a=op==0x158 ? a+b : op==0x159 ? a*b : a-b;
+            __builtin_memcpy(v,&a,8);
+            return 1;
+        }
+        if (repeat) return stop(m,PS_ENTRY_OPCODE);
+        /* fall through to packed 128-bit ALU */
+    case 0x154: case 0x155: case 0x156:
+    case 0x1db: case 0x1df: case 0x1eb: case 0x1ef:
+    case 0x1d4: case 0x1fe: case 0x1fa: case 0x1fb: case 0x162: case 0x114: {
+        if (repeat || (!word && op!=0x154 && op!=0x155 && op!=0x158 && op!=0x159 && op!=0x15c))
+            return stop(m,PS_ENTRY_OPCODE);
+        if (!loadXmm16(m,rm,1,src)) return 0;
         if (!word && (op==0x158 || op==0x159 || op==0x15c)) { // ADDPS / MULPS / SUBPS
             float a[4],b[4];
             __builtin_memcpy(a,v,16);
@@ -416,8 +501,9 @@ static int vectorOp(Machine *m,unsigned op,unsigned word,unsigned repeat,
         } else if (op==0x162) { // PUNPCKLDQ
             v[1]=(v[0]>>32)|(src[0]&0xffffffff00000000ULL);
             v[0]=(uint32_t)v[0]|(src[0]<<32);
-        } else if (op==0x114) v[1]=src[0];
-        else for (unsigned i=0;i<2;i++) {
+        } else if (op==0x114) {
+            v[1]=src[0];
+        } else for (unsigned i=0;i<2;i++) {
             if (op==0x154 || op==0x1db) v[i]&=src[i];
             else if (op==0x155 || op==0x1df) v[i]=~v[i]&src[i]; // ANDNPS / ANDNPD / PANDN
             else if (op==0x156 || op==0x1eb) v[i]|=src[i];
@@ -440,46 +526,93 @@ static int vectorOp(Machine *m,unsigned op,unsigned word,unsigned repeat,
         }
         return 1;
     }
-    if (!word && !repeat && (op==0x15a || op==0x15b)) {
+    case 0x15d: case 0x15f: // MINSS / MAXSS / MAXSD
+        if (word) return stop(m,PS_ENTRY_OPCODE);
+        if (repeat==1) {
+            float a,b;
+            __builtin_memcpy(&a,v,4);
+            if (!loadXmmScalar(m,rm,4,&lo)) return 0;
+            __builtin_memcpy(&b,&lo,4);
+            // MINSS and MAXSS select the source bits on equality or unordered input.
+            if (!(op==0x15d ? a<b : a>b))
+                v[0]=(v[0]&~(U64)UINT32_MAX)|(uint32_t)lo;
+            return 1;
+        }
+        if (op==0x15f && repeat==2) {
+            double a,b;
+            __builtin_memcpy(&a,v,8);
+            if (!loadXmmScalar(m,rm,8,&lo)) return 0;
+            __builtin_memcpy(&b,&lo,8);
+            if (!(a>b)) v[0]=lo;
+            return 1;
+        }
+        return stop(m,PS_ENTRY_OPCODE);
+    case 0x15b: { // CVTDQ2PS
+        if (word || repeat || rm.reg<0) return stop(m,PS_ENTRY_OPCODE);
+        int32_t in[4];
+        float out[4];
+        __builtin_memcpy(in,m->cpu->xmm[rm.reg],16);
+        for (unsigned i=0;i<4;i++) out[i]=(float)in[i];
+        __builtin_memcpy(v,out,16);
+        return 1;
+    }
+    case 0x15a: { // CVTPS2PD / CVTSS2SD / CVTSD2SS / CVTPD2PS
         if (rm.reg<0) return stop(m,PS_ENTRY_OPCODE);
-        if (op==0x15a) { // CVTPS2PD
+        if (!word && !repeat) {
             float pair[2];
             __builtin_memcpy(pair,m->cpu->xmm[rm.reg],8);
             double out[]={pair[0],pair[1]};
             __builtin_memcpy(v,out,16);
-        } else { // CVTDQ2PS
-            int32_t src[4];
-            float out[4];
-            __builtin_memcpy(src,m->cpu->xmm[rm.reg],16);
-            for (unsigned i=0;i<4;i++) out[i]=(float)src[i];
-            __builtin_memcpy(v,out,16);
-        }
+        } else if (!word && repeat==1) {
+            float single;
+            __builtin_memcpy(&single,m->cpu->xmm[rm.reg],4);
+            double pair=single;
+            __builtin_memcpy(v,&pair,8);
+        } else if (!word && repeat==2) {
+            double pair;
+            __builtin_memcpy(&pair,m->cpu->xmm[rm.reg],8);
+            float single=(float)pair;
+            __builtin_memcpy(v,&single,4);
+        } else if (word && !repeat) {
+            double pair[2];
+            __builtin_memcpy(pair,m->cpu->xmm[rm.reg],16);
+            float out[]={(float)pair[0],(float)pair[1]};
+            __builtin_memcpy(v,out,8);
+            v[1]=0;
+        } else return stop(m,PS_ENTRY_OPCODE);
         return 1;
     }
-    if (op==0x15b || op==0x162 || op==0x114 || op==0x154 || op==0x155 || op==0x156 ||
-        op==0x1db || op==0x1df || op==0x1eb || op==0x1ef || op==0x1d4 || op==0x1fe || op==0x1fa || op==0x1fb) return stop(m,PS_ENTRY_OPCODE);
-    if (!word && repeat==1 && (op==0x158 || op==0x159 || op==0x15c || op==0x15d || op==0x15f)) {
-        float a,b;
-        __builtin_memcpy(&a,v,4);
-        if (rm.reg<0) {
-            if (!ps_load(m,rm.address,4,&lo)) return 0;
+    case 0x1e6: { // CVTDQ2PD / CVT(T)PD2DQ
+        if (rm.reg<0) return stop(m,PS_ENTRY_OPCODE);
+        double pair[2];
+        if (repeat==1 && !word) {
+            int32_t in[2];
+            __builtin_memcpy(in,m->cpu->xmm[rm.reg],8);
+            pair[0]=in[0]; pair[1]=in[1];
+            __builtin_memcpy(v,pair,16);
+        } else if ((word && !repeat) || (!word && repeat==2)) {
+            __builtin_memcpy(pair,m->cpu->xmm[rm.reg],16);
+            int32_t out[2];
+            for (unsigned i=0;i<2;i++)
+                out[i]=(int32_t)sseInteger(pair[i],4,word ? 3 : (m->mxcsr>>13)&3);
+            __builtin_memcpy(v,out,8);
+            v[1]=0;
+        } else return stop(m,PS_ENTRY_OPCODE);
+        return 1;
+    }
+    case 0x12c: case 0x12d: { // CVT(T)SS2SI / CVT(T)SD2SI
+        if (word || !repeat) return stop(m,PS_ENTRY_OPCODE);
+        if (op==0x12c && repeat==1) { // CVTTSS2SI allows memory operand
+            if (!loadXmmScalar(m,rm,4,&lo)) return 0;
+            float b;
             __builtin_memcpy(&b,&lo,4);
-        } else __builtin_memcpy(&b,m->cpu->xmm[rm.reg],4);
-        // MINSS and MAXSS select the source bits on equality or unordered input.
-        if (op==0x15d || op==0x15f) {
-            if (!(op==0x15d ? a<b : a>b)) {
-                U64 bits=rm.reg<0 ? lo : m->cpu->xmm[rm.reg][0];
-                v[0]=(v[0]&~(U64)UINT32_MAX)|(uint32_t)bits;
-            }
+            unsigned bytes=rex&8 ? 8 : 4;
+            float limit=bytes==8 ? 0x1p63f : 0x1p31f;
+            U64 out=b>=-limit && b<limit ? (U64)(int64_t)b : 1ULL<<(8*bytes-1);
+            writeReg(m->cpu->regs,r,bytes,rex,out);
             return 1;
         }
-        a=op==0x158 ? a+b : op==0x159 ? a*b : a-b;
-        __builtin_memcpy(v,&a,4);
-        return 1;
-    }
-    if (op==0x15d) return stop(m,PS_ENTRY_OPCODE);
-    if (op==0x12d || (op==0x12c && repeat==2)) {
-        if (word || !repeat || rm.reg<0) return stop(m,PS_ENTRY_OPCODE);
+        if (rm.reg<0) return stop(m,PS_ENTRY_OPCODE);
         double x;
         if (repeat==2) __builtin_memcpy(&x,m->cpu->xmm[rm.reg],8);
         else {
@@ -491,88 +624,40 @@ static int vectorOp(Machine *m,unsigned op,unsigned word,unsigned repeat,
         writeReg(m->cpu->regs,r,width,rex,sseInteger(x,width,op==0x12c ? 3 : (m->mxcsr>>13)&3));
         return 1;
     }
-    if (op==0x1c5) { // PEXTRW r32, xmm, imm8
-        if (!word || repeat || rm.reg<0) return stop(m,PS_ENTRY_OPCODE);
-        m->cpu->regs[r]=(m->cpu->xmm[rm.reg][(imm>>2)&1]>>(16*(imm&3)))&65535;
-        return 1;
-    }
-    if (op==0x170) { // PSHUFD or PSHUFLW. Snapshot the source for in-place shuffles.
-        if (rm.reg<0 || (word ? repeat!=0 : repeat!=2)) return stop(m,PS_ENTRY_OPCODE);
-        U64 *src=m->cpu->xmm[rm.reg];
-        unsigned bits=word ? 32 : 16;
-        U64 out[2]={0,word ? 0 : src[1]};
-        for (unsigned i=0;i<4;i++) {
-            unsigned from=((imm>>(2*i))&3)*bits,to=i*bits;
-            U64 part=(src[from/64]>>(from%64))&((1ULL<<bits)-1);
-            out[to/64]|=part<<(to%64);
-        }
-        v[0]=out[0]; v[1]=out[1];
-        return 1;
-    }
-    if (op==0x174 || op==0x175 || op==0x176 || op==0x1d7) { // PCMPEQB/W/D and PMOVMSKB
-        if (!word || repeat) return stop(m,PS_ENTRY_OPCODE);
-        if (op==0x1d7) {
-            if (rm.reg<0) return stop(m,PS_ENTRY_OPCODE);
-            unsigned mask=0;
-            for (unsigned i=0;i<16;i++)
-                mask|=((m->cpu->xmm[rm.reg][i/8]>>(8*(i%8)+7))&1)<<i;
-            m->cpu->regs[r]=mask;
-            return 1;
-        }
-        if (rm.reg>=0) {
-            lo=m->cpu->xmm[rm.reg][0]; hi=m->cpu->xmm[rm.reg][1];
-        } else {
-            if (rm.address&15) return stop(m,PS_ENTRY_ARGUMENT);
-            if (!readLane(m,rm.address,&lo,&hi)) return 0;
-        }
-        for (unsigned i=0;i<2;i++) {
-            U64 diff=v[i]^(i ? hi : lo);
-            v[i]=0;
-            unsigned bits=op==0x176 ? 32 : op==0x175 ? 16 : 8;
-            U64 lane=mask(bits/8);
-            for (unsigned j=0;j<64;j+=bits) if (!((diff>>j)&lane)) v[i]|=lane<<j;
-        }
-        return 1;
-    }
-    if (repeat==1 && !word && (op==0x110 || op==0x111)) { // MOVSS
-        U64 *other=rm.reg>=0 ? m->cpu->xmm[rm.reg] : 0;
-        if (op==0x111) {
-            if (!other) return ps_store(m,rm.address,4,v[0]);
-            other[0]=(other[0]&~(U64)UINT32_MAX)|(uint32_t)v[0];
-        } else if (other) v[0]=(v[0]&~(U64)UINT32_MAX)|(uint32_t)other[0];
-        else {
-            if (!ps_load(m,rm.address,4,&lo)) return 0;
-            v[0]=lo; v[1]=0;
-        }
-        return 1;
-    }
-    if (!word && repeat==1 && (op==0x12a || op==0x15e || op==0x12c)) {
-        float a,b;
-        if (op==0x12a) { // CVTSI2SS
-            if (!readOperand(m,rm,rex&8 ? 8 : 4,rex,&lo)) return 0;
-            a=rex&8 ? (float)(int64_t)lo : (float)(int32_t)lo;
-        } else {
-            if (rm.reg>=0) lo=m->cpu->xmm[rm.reg][0];
-            else if (!ps_load(m,rm.address,4,&lo)) return 0;
-            __builtin_memcpy(&b,&lo,4);
-            if (op==0x12c) { // CVTTSS2SI, masked invalid operations produce integer indefinite.
-                unsigned bytes=rex&8 ? 8 : 4;
-                float limit=bytes==8 ? 0x1p63f : 0x1p31f;
-                U64 out=b>=-limit && b<limit ? (U64)(int64_t)b : 1ULL<<(8*bytes-1);
-                writeReg(m->cpu->regs,r,bytes,rex,out);
-                return 1;
+    case 0x12a: case 0x15e: { // CVTSI2SS/SD, DIVSS/SD
+        if (word || (repeat!=1 && repeat!=2)) return stop(m,PS_ENTRY_OPCODE);
+        if (repeat==1) {
+            float a,b;
+            if (op==0x12a) {
+                if (!readOperand(m,rm,rex&8 ? 8 : 4,rex,&lo)) return 0;
+                a=rex&8 ? (float)(int64_t)lo : (float)(int32_t)lo;
+            } else {
+                if (!loadXmmScalar(m,rm,4,&lo)) return 0;
+                __builtin_memcpy(&b,&lo,4);
+                if (b==0) return stop(m,PS_ENTRY_DIVIDE);
+                __builtin_memcpy(&a,v,4);
+                a/=b;
             }
-            if (b==0) return stop(m,PS_ENTRY_DIVIDE);
-            __builtin_memcpy(&a,v,4);
-            a/=b;
+            __builtin_memcpy(v,&a,4);
+        } else {
+            double a,b;
+            if (op==0x12a) {
+                if (!readOperand(m,rm,rex&8 ? 8 : 4,rex,&lo)) return 0;
+                a=rex&8 ? (double)(int64_t)lo : (double)(int32_t)lo;
+            } else {
+                __builtin_memcpy(&a,v,8);
+                if (!loadXmmScalar(m,rm,8,&lo)) return 0;
+                __builtin_memcpy(&b,&lo,8);
+                if (b==0) return stop(m,PS_ENTRY_DIVIDE);
+                a/=b;
+            }
+            __builtin_memcpy(v,&a,8);
         }
-        __builtin_memcpy(v,&a,4);
         return 1;
     }
-    if (op==0x12f || op==0x12e) { // COMIS and UCOMIS with masked exceptions
+    case 0x12e: case 0x12f: { // UCOMIS / COMIS with masked exceptions
         if (repeat) return stop(m,PS_ENTRY_OPCODE);
-        if (rm.reg>=0) lo=m->cpu->xmm[rm.reg][0];
-        else if (!ps_load(m,rm.address,word ? 8 : 4,&lo)) return 0;
+        if (!loadXmmScalar(m,rm,word ? 8 : 4,&lo)) return 0;
         double a,b;
         if (word) {
             __builtin_memcpy(&a,v,8);
@@ -587,101 +672,50 @@ static int vectorOp(Machine *m,unsigned op,unsigned word,unsigned repeat,
         m->cpu->flags|=a<b ? CF : a==b ? ZF : a>b ? 0 : CF|PF|ZF;
         return 1;
     }
-    if (op==0x15a && !word && (repeat==1 || repeat==2)) { // CVTSS2SD / CVTSD2SS
-        if (rm.reg<0) return stop(m,PS_ENTRY_OPCODE);
-        float single;
-        double pair;
-        if (repeat==1) {
-            __builtin_memcpy(&single,m->cpu->xmm[rm.reg],4);
-            pair=single;
-            __builtin_memcpy(v,&pair,8);
-        } else {
-            __builtin_memcpy(&pair,m->cpu->xmm[rm.reg],8);
-            single=(float)pair;
-            __builtin_memcpy(v,&single,4);
+    case 0x1c5: // PEXTRW r32, xmm, imm8
+        if (!word || repeat || rm.reg<0) return stop(m,PS_ENTRY_OPCODE);
+        m->cpu->regs[r]=(m->cpu->xmm[rm.reg][(imm>>2)&1]>>(16*(imm&3)))&65535;
+        return 1;
+    case 0x170: { // PSHUFD or PSHUFLW. Snapshot the source for in-place shuffles.
+        if (rm.reg<0 || (word ? repeat!=0 : repeat!=2)) return stop(m,PS_ENTRY_OPCODE);
+        U64 *in=m->cpu->xmm[rm.reg];
+        unsigned bits=word ? 32 : 16;
+        U64 out[2]={0,word ? 0 : in[1]};
+        for (unsigned i=0;i<4;i++) {
+            unsigned from=((imm>>(2*i))&3)*bits,to=i*bits;
+            U64 part=(in[from/64]>>(from%64))&((1ULL<<bits)-1);
+            out[to/64]|=part<<(to%64);
+        }
+        v[0]=out[0]; v[1]=out[1];
+        return 1;
+    }
+    case 0x1d7: { // PMOVMSKB
+        if (!word || repeat || rm.reg<0) return stop(m,PS_ENTRY_OPCODE);
+        unsigned bits=0;
+        for (unsigned i=0;i<16;i++)
+            bits|=((m->cpu->xmm[rm.reg][i/8]>>(8*(i%8)+7))&1)<<i;
+        m->cpu->regs[r]=bits;
+        return 1;
+    }
+    case 0x174: case 0x175: case 0x176: { // PCMPEQB/W/D
+        if (!word || repeat) return stop(m,PS_ENTRY_OPCODE);
+        if (!loadXmm16(m,rm,1,src)) return 0;
+        unsigned bits=op==0x176 ? 32 : op==0x175 ? 16 : 8;
+        U64 lane=mask(bits/8);
+        for (unsigned i=0;i<2;i++) {
+            U64 diff=v[i]^src[i];
+            v[i]=0;
+            for (unsigned j=0;j<64;j+=bits) if (!((diff>>j)&lane)) v[i]|=lane<<j;
         }
         return 1;
     }
-    if (op==0x1e6 || op==0x15a) { // CVTDQ2PD and CVTPD2PS
-        if (rm.reg<0) return stop(m,PS_ENTRY_OPCODE);
-        double pair[2];
-        if (op==0x1e6 && repeat==1 && !word) {
-            int32_t src[2];
-            __builtin_memcpy(src,m->cpu->xmm[rm.reg],8);
-            pair[0]=src[0]; pair[1]=src[1];
-            __builtin_memcpy(v,pair,16);
-        } else if (op==0x1e6 && ((word && !repeat) || (!word && repeat==2))) { // CVT(T)PD2DQ
-            __builtin_memcpy(pair,m->cpu->xmm[rm.reg],16);
-            int32_t out[2];
-            for (unsigned i=0;i<2;i++)
-                out[i]=(int32_t)sseInteger(pair[i],4,word ? 3 : (m->mxcsr>>13)&3);
-            __builtin_memcpy(v,out,8);
-            v[1]=0;
-        } else if (op==0x15a && word && !repeat) {
-            __builtin_memcpy(pair,m->cpu->xmm[rm.reg],16);
-            float out[]={(float)pair[0],(float)pair[1]};
-            __builtin_memcpy(v,out,8);
-            v[1]=0;
-        } else return stop(m,PS_ENTRY_OPCODE);
-        return 1;
-    }
-    if (op==0x159 || op==0x158 || op==0x15c || op==0x15f) {
-        if (repeat!=2 || word) return stop(m,PS_ENTRY_OPCODE);
-        double a,b;
-        __builtin_memcpy(&a,v,8);
-        if (rm.reg<0) {
-            if (!ps_load(m,rm.address,8,&lo)) return 0;
-            __builtin_memcpy(&b,&lo,8);
-        } else __builtin_memcpy(&b,m->cpu->xmm[rm.reg],8);
-        // MAXSD takes the source on equality and unordered comparisons.
-        // Copy its bits directly to preserve signed zero and NaN payloads.
-        if (op==0x15f) {
-            if (!(a>b)) v[0]=rm.reg<0 ? lo : m->cpu->xmm[rm.reg][0];
-            return 1;
-        }
-        a=op==0x159 ? a*b : op==0x15c ? a-b : a+b;
-        __builtin_memcpy(v,&a,8);
-        return 1;
-    }
-    if (op==0x12c) return stop(m,PS_ENTRY_OPCODE);
-    if (repeat==2) { // F2 scalar double operations
-        if (word) return stop(m,PS_ENTRY_OPCODE);
-        if (op==0x111) {
-            if (rm.reg<0) return ps_store(m,rm.address,8,v[0]);
-            m->cpu->xmm[rm.reg][0]=v[0];
-        } else if (op==0x110) {
-            if (rm.reg>=0) v[0]=m->cpu->xmm[rm.reg][0];
-            else {
-                if (!ps_load(m,rm.address,8,&lo)) return 0;
-                v[0]=lo; v[1]=0;
-            }
-        } else if (op==0x12a || op==0x15e) {
-            double a,b;
-            if (op==0x12a) {
-                if (!readOperand(m,rm,rex&8 ? 8 : 4,rex,&lo)) return 0;
-                a=rex&8 ? (double)(int64_t)lo : (double)(int32_t)lo;
-            } else {
-                __builtin_memcpy(&a,v,8);
-                if (rm.reg<0) {
-                    if (!ps_load(m,rm.address,8,&lo)) return 0;
-                    __builtin_memcpy(&b,&lo,8);
-                } else __builtin_memcpy(&b,m->cpu->xmm[rm.reg],8);
-                if (b==0) return stop(m,PS_ENTRY_DIVIDE);
-                a/=b;
-            }
-            __builtin_memcpy(v,&a,8);
-        } else return stop(m,PS_ENTRY_OPCODE);
-        return 1;
-    }
-    if (op==0x12a || op==0x15e) return stop(m,PS_ENTRY_OPCODE);
-    if (op==0x1d6) { // MOVQ xmm/m64, xmm
+    case 0x1d6: // MOVQ xmm/m64, xmm
         if (!word || repeat) return stop(m,PS_ENTRY_OPCODE);
         if (rm.reg<0) return ps_store(m,rm.address,8,v[0]);
         m->cpu->xmm[rm.reg][0]=v[0];
         m->cpu->xmm[rm.reg][1]=0;
         return 1;
-    }
-    if (op==0x112 || op==0x113 || op==0x116 || op==0x117) {
+    case 0x112: case 0x113: case 0x116: case 0x117: {
         // MOVLPS/MOVLPD and MOVHPS/MOVHPD touch exactly one 64-bit lane.
         unsigned lane=(op>>2)&1;
         if (repeat || (rm.reg>=0 && (word || (op&1)))) return stop(m,PS_ENTRY_OPCODE);
@@ -691,28 +725,24 @@ static int vectorOp(Machine *m,unsigned op,unsigned word,unsigned repeat,
         v[lane]=lo;
         return 1;
     }
-    if (op==0x17e && repeat==1 && !word) { // F3 MOVQ xmm, xmm/m64
-        if (rm.reg>=0) lo=m->cpu->xmm[rm.reg][0];
-        else if (!ps_load(m,rm.address,8,&lo)) return 0;
-        v[0]=lo; v[1]=0;
-        return 1;
-    }
-    if (op==0x17e) { // MOVD / MOVQ from XMM
+    case 0x17e:
+        if (repeat==1 && !word) { // F3 MOVQ xmm, xmm/m64
+            if (!loadXmmScalar(m,rm,8,&lo)) return 0;
+            v[0]=lo; v[1]=0;
+            return 1;
+        }
         if (!word || repeat) return stop(m,PS_ENTRY_OPCODE);
         return writeOperand(m,rm,(rex&8) ? 8 : 4,rex,v[0]);
-    }
-    if (op==0x16e) { // MOVD / MOVQ into XMM
+    case 0x16e: // MOVD / MOVQ into XMM
         if (!word || repeat) return stop(m,PS_ENTRY_OPCODE);
         if (!readOperand(m,rm,(rex&8) ? 8 : 4,rex,&lo)) return 0;
         v[0]=lo; v[1]=0;
         return 1;
-    }
-    if (op==0x16c) { // PUNPCKLQDQ xmm, xmm
+    case 0x16c: // PUNPCKLQDQ xmm, xmm
         if (!word || repeat || rm.reg<0) return stop(m,PS_ENTRY_OPCODE);
         v[1]=m->cpu->xmm[rm.reg][0];
         return 1;
-    }
-    if (op==0x160) { // PUNPCKLBW
+    case 0x160: { // PUNPCKLBW
         if (!word || repeat || rm.reg<0) return stop(m,PS_ENTRY_OPCODE);
         U64 a=v[0],b=m->cpu->xmm[rm.reg][0];
         v[0]=v[1]=0;
@@ -722,24 +752,42 @@ static int vectorOp(Machine *m,unsigned op,unsigned word,unsigned repeat,
         }
         return 1;
     }
-    int aligned=op==0x128 || op==0x129 || ((op==0x16f || op==0x17f) && word);
-    if ((op==0x16f || op==0x17f) ? word==repeat : repeat) return stop(m,PS_ENTRY_OPCODE);
-    if (aligned && rm.reg<0 && (rm.address&15)) return stop(m,PS_ENTRY_ARGUMENT);
-    if (op==0x111 || op==0x129 || op==0x17f) {
-        if (rm.reg>=0) {
-            m->cpu->xmm[rm.reg][0]=v[0];
-            m->cpu->xmm[rm.reg][1]=v[1];
+    case 0x110: case 0x111:
+        if (repeat && !word) { // MOVSS (repeat==1) / MOVSD (repeat==2)
+            unsigned bytes=repeat==1 ? 4 : 8;
+            U64 *other=rm.reg>=0 ? m->cpu->xmm[rm.reg] : 0;
+            if (op==0x111) {
+                if (!other) return ps_store(m,rm.address,bytes,v[0]);
+                other[0]=bytes==4 ? (other[0]&~(U64)UINT32_MAX)|(uint32_t)v[0] : v[0];
+            } else if (other) {
+                v[0]=bytes==4 ? (v[0]&~(U64)UINT32_MAX)|(uint32_t)other[0] : other[0];
+            } else {
+                if (!ps_load(m,rm.address,bytes,&lo)) return 0;
+                v[0]=lo; v[1]=0;
+            }
             return 1;
         }
-        if (!ps_writable(m,rm.address,16)) return stop(m,PS_ENTRY_WRITE);
-        return ps_store(m,rm.address,8,v[0]) && ps_store(m,rm.address+8,8,v[1]);
+        /* fall through to 128-bit move */
+    case 0x128: case 0x129: case 0x16f: case 0x17f: {
+        int aligned=op==0x128 || op==0x129 || ((op==0x16f || op==0x17f) && word);
+        if ((op==0x16f || op==0x17f) ? word==repeat : repeat) return stop(m,PS_ENTRY_OPCODE);
+        if (op==0x111 || op==0x129 || op==0x17f) {
+            if (rm.reg>=0) {
+                m->cpu->xmm[rm.reg][0]=v[0];
+                m->cpu->xmm[rm.reg][1]=v[1];
+                return 1;
+            }
+            if (aligned && (rm.address&15)) return stop(m,PS_ENTRY_ARGUMENT);
+            if (!ps_writable(m,rm.address,16)) return stop(m,PS_ENTRY_WRITE);
+            return ps_store(m,rm.address,8,v[0]) && ps_store(m,rm.address+8,8,v[1]);
+        }
+        if (!loadXmm16(m,rm,aligned,src)) return 0;
+        v[0]=src[0]; v[1]=src[1];
+        return 1;
     }
-    if (rm.reg>=0) {
-        lo=m->cpu->xmm[rm.reg][0];
-        hi=m->cpu->xmm[rm.reg][1];
-    } else if (!readLane(m,rm.address,&lo,&hi)) return 0;
-    v[0]=lo; v[1]=hi;
-    return 1;
+    default:
+        return stop(m,PS_ENTRY_OPCODE);
+    }
 }
 
 // One guest thread retires a complete read/modify/write before the next
@@ -755,27 +803,6 @@ __attribute__((noinline)) static int compareExchange(Machine *m,Operand dst,unsi
     return 1;
 }
 
-static U64 addCarry(PSGuestState *cpu,U64 a,U64 b,unsigned size) {
-    U64 carry=cpu->flags&CF,sign=1ULL<<(8*size-1);
-    U64 sum=arithmetic(cpu,ADD,a,b+carry,size,0);
-    cpu->flags&=~(U64)(OF|AF);
-    if (carry && sum==a) cpu->flags|=CF;
-    if ((a^b^sum)&16) cpu->flags|=AF;
-    if (~(a^b)&(a^sum)&sign) cpu->flags|=OF;
-    return sum;
-}
-
-static U64 subtractBorrow(PSGuestState *cpu,U64 a,U64 b,unsigned n) {
-    unsigned borrow=(unsigned)cpu->flags&CF;
-    b&=mask(n);
-    U64 result=arithmetic(cpu,SUB,a,b+borrow,n,0);
-    cpu->flags&=~(U64)(OF|AF|CF);
-    if (a<b || (borrow && a==b)) cpu->flags|=CF;
-    if ((a^b^result)&16) cpu->flags|=AF;
-    if (((a^b)&(a^result))>>(8*n-1)&1) cpu->flags|=OF;
-    return result;
-}
-
 // Jcc, CMOVcc and SETcc use the same four-bit condition code.
 static int condition(unsigned op,unsigned f) {
     int less=!!(f&SF)!=!!(f&OF);
@@ -784,8 +811,6 @@ static int condition(unsigned op,unsigned f) {
     return conditions[(op>>1)&7]!=(int)(op&1);
 }
 
-// Observe calls from Steam into SDL. The guest executes the export itself.
-// A mapping must survive both conversions before we advance to the next one.
 static U64 rotateValue(PSGuestState *cpu,U64 value,unsigned bits,unsigned by,int right) {
     U64 result=right ? (value>>by)|(value<<(bits-by)) : (value<<by)|(value>>(bits-by));
     U64 carry=right ? (value>>(by-1))&1 : result&1;
@@ -826,14 +851,14 @@ static int decodeModRM(const uint8_t *code,unsigned maxLen,unsigned pos,unsigned
         if (mod==0 && (base&7)==5) {
             if (pos+4>maxLen) return -1;
             fo->base=0xff;
-            int32_t d; __builtin_memcpy(&d,code+pos,4); fo->disp=d;
+            fo->disp=(int32_t)ps_le32(code+pos);
             return (int)(pos+4);
         }
         fo->base=(uint8_t)base;
     } else if (mod==0 && rm==5) {
         if (pos+4>maxLen) return -1;
         fo->base=0x10; // RIP-relative
-        int32_t d; __builtin_memcpy(&d,code+pos,4); fo->disp=d;
+        fo->disp=(int32_t)ps_le32(code+pos);
         return (int)(pos+4);
     } else {
         fo->base=(uint8_t)(rm+((rex&1)<<3));
@@ -843,7 +868,7 @@ static int decodeModRM(const uint8_t *code,unsigned maxLen,unsigned pos,unsigned
         fo->disp=(int8_t)code[pos++];
     } else if (mod==2) {
         if (pos+4>maxLen) return -1;
-        int32_t d; __builtin_memcpy(&d,code+pos,4); fo->disp=d;
+        fo->disp=(int32_t)ps_le32(code+pos);
         pos+=4;
     } else {
         fo->disp=0;
@@ -865,16 +890,15 @@ static void decodeFast(const uint8_t *code,unsigned maxLen,uint32_t tag,PSFastOp
     }
     if (op>=0x180 && op<=0x18f) {
         if (pos+4>maxLen) return;
-        int32_t d; __builtin_memcpy(&d,code+pos,4);
-        fo->kind=FO_JCC; fo->sub=(uint8_t)(op&15); fo->disp=d; fo->len=(uint8_t)(pos+4);
+        fo->kind=FO_JCC; fo->sub=(uint8_t)(op&15); fo->disp=(int32_t)ps_le32(code+pos); fo->len=(uint8_t)(pos+4);
         return;
     }
     if (op==0xeb || op==0xe9) {
         unsigned nb=op==0xeb ? 1 : 4;
         if (pos+nb>maxLen) return;
-        int32_t d=nb==1 ? (int8_t)code[pos] : 0;
-        if (nb==4) __builtin_memcpy(&d,code+pos,4);
-        fo->kind=FO_JMP; fo->disp=d; fo->len=(uint8_t)(pos+nb);
+        fo->kind=FO_JMP;
+        fo->disp=nb==1 ? (int8_t)code[pos] : (int32_t)ps_le32(code+pos);
+        fo->len=(uint8_t)(pos+nb);
         return;
     }
     if (op>=0x1c8 && op<=0x1cf) {
@@ -883,13 +907,13 @@ static void decodeFast(const uint8_t *code,unsigned maxLen,uint32_t tag,PSFastOp
         fo->kind=FO_BSWAP; fo->dst=(uint8_t)reg; fo->scale_w=(uint8_t)((n==8 ? 3 : 2)<<2); fo->len=(uint8_t)pos;
         return;
     }
-    if (op==0x05 || op==0x0d || op==0x25 || op==0x2d || op==0x35 || op==0x3d) {
+    if (op<=0x3d && (op&7)==5 && op!=0x15 && op!=0x1d) {
         if (pos+4>maxLen) return;
-        int32_t d; __builtin_memcpy(&d,code+pos,4);
+        unsigned op3=(op>>3)&7;
         fo->kind=FO_ALU_R_IMM;
-        fo->sub=(uint8_t)(op==0x05 ? ADD : op==0x0d ? OR : op==0x25 ? AND : op==0x35 ? XOR : SUB);
-        fo->dst=AX; fo->src=(uint8_t)(op==0x3d); // src=1 means CMP (no writeback)
-        fo->scale_w=(uint8_t)((n==8 ? 3 : 2)<<2); fo->disp=d; fo->len=(uint8_t)(pos+4);
+        fo->sub=aluKind[op3];
+        fo->dst=AX; fo->src=(uint8_t)(op3==7); // src=1 means CMP (no writeback)
+        fo->scale_w=(uint8_t)((n==8 ? 3 : 2)<<2); fo->disp=(int32_t)ps_le32(code+pos); fo->len=(uint8_t)(pos+4);
         return;
     }
     if (op==0x3c) {
@@ -932,14 +956,14 @@ static void decodeFast(const uint8_t *code,unsigned maxLen,uint32_t tag,PSFastOp
         return;
     }
     if (op==0x80 || op==0x83 || op==0x81) {
-        if (mr<192 || (group!=0 && group!=1 && group!=4 && group!=5 && group!=6 && group!=7)) return;
+        if (mr<192 || group==2 || group==3) return;
         if (group!=7 && b==SP) return;
         if (op==0x80 && !rex && b>=4) return;
         int32_t imm;
-        if (op==0x81) { if (pos+4>maxLen) return; __builtin_memcpy(&imm,code+pos,4); pos+=4; }
+        if (op==0x81) { if (pos+4>maxLen) return; imm=(int32_t)ps_le32(code+pos); pos+=4; }
         else { if (pos>=maxLen) return; imm=(int8_t)code[pos++]; }
         fo->kind=FO_ALU_R_IMM;
-        fo->sub=(uint8_t)(group==0 ? ADD : group==1 ? OR : group==4 ? AND : group==6 ? XOR : SUB);
+        fo->sub=aluKind[group];
         fo->dst=(uint8_t)b; fo->src=(uint8_t)(group==7);
         fo->scale_w=(uint8_t)((op==0x80 ? 0 : (n==8 ? 3 : 2))<<2); fo->disp=imm; fo->len=(uint8_t)pos;
         return;
@@ -977,37 +1001,24 @@ static void decodeFast(const uint8_t *code,unsigned maxLen,uint32_t tag,PSFastOp
         fo->dst=(uint8_t)r; fo->len=(uint8_t)end;
         return;
     }
-    if (op==0x03 || op==0x0b || op==0x23 || op==0x2b || op==0x33 || op==0x3b) {
-        if (op!=0x3b && r==SP) return;
+    if (op<=0x3b && (op&5)==1 && ((op>>3)&7)!=2 && ((op>>3)&7)!=3) {
+        unsigned op3=(op>>3)&7,toReg=(op&2)!=0;
+        if (toReg && op3!=7 && r==SP) return;
         fo->scale_w=(uint8_t)((n==8 ? 3 : 2)<<2);
         int end=decodeModRM(code,maxLen,pos,rex,mr,fo);
         if (end<0) return;
-        if (n==4 && fo->src!=0xff && op!=0x3b) {
-            fo->kind=(uint8_t)(op==0x03 ? FO_ADD32_RR : op==0x33 ? FO_XOR32_RR :
-                               op==0x23 ? FO_AND32_RR : op==0x0b ? FO_OR32_RR : FO_SUB32_RR);
-            fo->dst=(uint8_t)r; fo->len=(uint8_t)end;
+        if (!toReg && fo->src!=0xff && op3!=7 && fo->src==SP) return;
+        if (n==4 && fo->src!=0xff && op3!=7) {
+            static const uint8_t rr32[8]={FO_ADD32_RR,FO_OR32_RR,0,0,FO_AND32_RR,FO_SUB32_RR,FO_XOR32_RR,0};
+            fo->kind=rr32[op3];
+            if (toReg) { fo->dst=(uint8_t)r; }
+            else { fo->dst=fo->src; fo->src=(uint8_t)r; }
+            fo->len=(uint8_t)end;
             return;
         }
-        fo->kind=FO_ALU_R_RM;
-        fo->sub=(uint8_t)(op==0x03 ? ADD : op==0x0b ? OR : op==0x23 ? AND : op==0x33 ? XOR : SUB);
-        if (op==0x3b) fo->scale_w|=16;
-        fo->dst=(uint8_t)r; fo->len=(uint8_t)end;
-        return;
-    }
-    if (op==0x01 || op==0x09 || op==0x21 || op==0x29 || op==0x31 || op==0x39) {
-        fo->scale_w=(uint8_t)((n==8 ? 3 : 2)<<2);
-        int end=decodeModRM(code,maxLen,pos,rex,mr,fo);
-        if (end<0) return;
-        if (fo->src!=0xff && op!=0x39 && fo->src==SP) return;
-        if (n==4 && fo->src!=0xff && op!=0x39) {
-            fo->kind=(uint8_t)(op==0x01 ? FO_ADD32_RR : op==0x31 ? FO_XOR32_RR :
-                               op==0x21 ? FO_AND32_RR : op==0x09 ? FO_OR32_RR : FO_SUB32_RR);
-            fo->dst=fo->src; fo->src=(uint8_t)r; fo->len=(uint8_t)end;
-            return;
-        }
-        fo->kind=FO_ALU_RM_R;
-        fo->sub=(uint8_t)(op==0x01 ? ADD : op==0x09 ? OR : op==0x21 ? AND : op==0x31 ? XOR : SUB);
-        if (op==0x39) fo->scale_w|=16; // CMP (no writeback)
+        fo->kind=toReg ? FO_ALU_R_RM : FO_ALU_RM_R;
+        fo->sub=aluKind[op3];
+        if (op3==7) fo->scale_w|=16; // CMP (no writeback)
         fo->dst=(uint8_t)r; fo->len=(uint8_t)end;
         return;
     }
@@ -1049,7 +1060,7 @@ int ps_x64_fast_run(Machine *m,unsigned maxSteps) {
     U64 *regs=cpu->regs;
     U64 ip=cpu->ip;
     const U64 area=m->area;
-    const unsigned reserved=m->out->reserved;
+    const unsigned reserved=m->reserved;
     const uint8_t *pages=cpu->pages;
     const uint8_t *perm=cpu->permission;
     uint8_t *stack=cpu->stack;
@@ -1188,7 +1199,7 @@ int ps_x64_fast_run(Machine *m,unsigned maxSteps) {
         _p = guestData(m, (ea_), (w_), (wr_)); \
         if (_p && range((ea_), PROCESS_DATA, sizeof m->game->heap, (w_))) { \
             unsigned _bi = ps_block_index(m, (ea_)); \
-            if (_bi < m->out->blocks) { \
+            if (_bi < m->blocks) { \
                 PSHeapBlock *_blk = m->game->blocks + _bi; \
                 heapLo = PROCESS_DATA + _blk->offset; \
                 heapLen = _blk->size; \
@@ -1207,12 +1218,8 @@ int ps_x64_fast_run(Machine *m,unsigned maxSteps) {
         } else {
             U64 ea=fastEA(fo,regs,nextIP);
             uint8_t *ptr=FAST_MEM(ea,width,0);
-            if (ptr) {
-                if (width==4) { uint32_t v; __builtin_memcpy(&v,ptr,4); val=v; }
-                else { __builtin_memcpy(&val,ptr,8); }
-            } else {
-                if (!ps_load(m,ea,width,&val)) { fault=1; goto leave; }
-            }
+            if (ptr) val=width==4 ? ps_le32(ptr) : ps_le64(ptr);
+            else if (!ps_load(m,ea,width,&val)) { fault=1; goto leave; }
         }
         regs[fo->dst]=width==8 ? val : (uint32_t)val;
         ip=nextIP; ++done; DISPATCH();
@@ -1242,9 +1249,9 @@ int ps_x64_fast_run(Machine *m,unsigned maxSteps) {
             U64 ea=fastEA(fo,regs,nextIP);
             uint8_t *ptr=FAST_MEM(ea,width,1);
             if (!ptr) { fault=1; stop(m,PS_ENTRY_WRITE); goto leave; }
-            if (width==4) { uint32_t v=(uint32_t)val; __builtin_memcpy(ptr,&v,4); }
-            else if (width==8) { __builtin_memcpy(ptr,&val,8); }
-            else { *ptr=(uint8_t)val; }
+            if (width==4) ps_put32(ptr,(uint32_t)val);
+            else if (width==8) ps_put64(ptr,val);
+            else *ptr=(uint8_t)val;
         }
         ip=nextIP; ++done; DISPATCH();
     }
@@ -1257,10 +1264,8 @@ int ps_x64_fast_run(Machine *m,unsigned maxSteps) {
         } else {
             U64 ea=fastEA(fo,regs,nextIP);
             uint8_t *ptr=FAST_MEM(ea,width,0);
-            if (ptr) {
-                if (width==4) { uint32_t v; __builtin_memcpy(&v,ptr,4); rhs=v; }
-                else { __builtin_memcpy(&rhs,ptr,8); }
-            } else if (!ps_load(m,ea,width,&rhs)) { fault=1; goto leave; }
+            if (ptr) rhs=width==4 ? ps_le32(ptr) : ps_le64(ptr);
+            else if (!ps_load(m,ea,width,&rhs)) { fault=1; goto leave; }
         }
         U64 a=width==8 ? regs[fo->dst] : (uint32_t)regs[fo->dst];
         U64 b=width==8 ? rhs : (uint32_t)rhs;
@@ -1287,18 +1292,16 @@ int ps_x64_fast_run(Machine *m,unsigned maxSteps) {
             U64 ea=fastEA(fo,regs,nextIP);
             uint8_t *ptr=FAST_MEM(ea,width,!isCmp);
             U64 a;
-            if (ptr) {
-                if (width==4) { uint32_t v; __builtin_memcpy(&v,ptr,4); a=v; }
-                else { __builtin_memcpy(&a,ptr,8); }
-            } else if (isCmp) {
+            if (ptr) a=width==4 ? ps_le32(ptr) : ps_le64(ptr);
+            else if (isCmp) {
                 if (!ps_load(m,ea,width,&a)) { fault=1; goto leave; }
                 if (width==4) a=(uint32_t)a;
             } else { fault=1; stop(m,PS_ENTRY_WRITE); goto leave; }
             U64 res=opk==ADD ? a+rhs : opk==SUB ? a-rhs : opk==AND ? a&rhs : opk==OR ? a|rhs : a^rhs;
             if (width==4) res=(uint32_t)res;
             if (!isCmp) {
-                if (width==4) { uint32_t v=(uint32_t)res; __builtin_memcpy(ptr,&v,4); }
-                else { __builtin_memcpy(ptr,&res,8); }
+                if (width==4) ps_put32(ptr,(uint32_t)res);
+                else ps_put64(ptr,res);
             }
             lfKind=opk+1; lfN=width; lfA=a; lfB=rhs; lfR=res; lfMod=0;
         }
@@ -1387,11 +1390,9 @@ int ps_x64_fast_run(Machine *m,unsigned maxSteps) {
 leave:
     flushLazyFlags(cpu,&lfKind,&lfN,lfA,lfB,lfR,&lfMod,lfRotCF);
     cpu->ip=ip;
-    m->out->steps+=done;
-    m->out->pageSteps+=done;
+    m->steps+=done;
     return fault ? -1 : (int)done;
 }
-
 
 int ps_x64_step(Machine *m) {
     Decoder d;
@@ -1428,18 +1429,9 @@ int ps_x64_step(Machine *m) {
     if (hint && !((op>=0x70 && op<=0x7f) || (op>=0x180 && op<=0x18f))) return stop(m,PS_ENTRY_OPCODE);
     if (address32 && op!=0x8d && op!=0xf7 && op!=0xc1 && op!=0x89) return stop(m,PS_ENTRY_OPCODE);
     if (gs && op!=0x8b) return stop(m,PS_ENTRY_OPCODE);
-    int vector=op==0x12d || op==0x12e || op==0x151 || op==0x15b || op==0x15d || op==0x15f || op==0x162 || op==0x114 ||
-               op==0x154 || op==0x155 || (word && op==0x156) || op==0x1db || op==0x1df || op==0x1eb || op==0x1ef ||
-               op==0x1d4 || op==0x1fe || op==0x1fa || op==0x1fb || op==0x172 ||
-               op==0x12c || op==0x12f || op==0x1e6 || op==0x15a || op==0x159 || op==0x158 || op==0x15c ||
-               op==0x110 || op==0x111 || op==0x112 || op==0x113 || op==0x116 || op==0x117 || op==0x128 || op==0x129 ||
-               op==0x160 || op==0x16c || op==0x16e || op==0x16f || op==0x17f || op==0x1d6 ||
-               op==0x1c5 || op==0x170 || op==0x173 || op==0x174 || op==0x175 || op==0x176 || op==0x1d7 || op==0x12a || op==0x15e || op==0x17e;
+    int vector=isVectorOp(op,word);
     if (prefixes>1 && op!=0x11f && op!=0x90) return stop(m,PS_ENTRY_OPCODE);
-    if (word && !vector && (op<0x140 || op>0x14f) && op!=0x157 && op!=0x03 && op!=0x31 && op!=0x33 && op!=0x0b && op!=0x2b && op!=0x85 && op!=0x89 && op!=0x8b && op!=0x39 &&
-        op!=0x81 && op!=0x83 && op!=0xc7 && op!=0xf7 && op!=0xab && op!=0x11f && op!=0x90 &&
-        op!=0xc1 && op!=0x3b && op!=0x1b && op!=0x1ba && op!=0x1b1 && op!=0xff && op!=0xd3 && op!=0x21 && op!=0x23 && (op<0xb8 || op>0xbf))
-        return stop(m,PS_ENTRY_OPCODE);
+    if (word && !vector && !isWordOp(op)) return stop(m,PS_ENTRY_OPCODE);
     if (locked && op!=0x1b1 && op!=0x1b0 &&
         (word || (op!=0xff && op!=0x1c1 && op!=0x09 && op!=0x01 && op!=0x83 && op!=0x81)))
         return stop(m,PS_ENTRY_OPCODE);
@@ -1452,11 +1444,17 @@ int ps_x64_step(Machine *m) {
         regs[DX]=(regs[AX]>>(n*8-1))&1 ? mask(n) : 0;
     } else if (op==0x98 && n==8) {
         regs[AX]=extend(regs[AX],4);
-    } else if (op==0xa8 || op==0xa9 || op==0x0c || op==0x24 || op==0x34 || op==0x2c) {
-        U64 immediate=op==0xa9 ? extend(take(&d,4),4) : take(&d,1);
+    } else if ((op<=0x3d && (op&6)==4) || op==0xa8 || op==0xa9) {
+        unsigned w=(op&1) ? n : 1;
+        U64 imm=(op&1) ? extend(take(&d,4),4) : take(&d,1);
         if (d.pos>d.length) return stop(m,PS_ENTRY_FETCH);
-        U64 value=arithmetic(cpu,op==0x0c ? OR : op==0x34 ? XOR : op==0x2c ? SUB : AND,regs[AX],immediate,op==0xa9 ? n : 1,0);
-        if (op==0x0c || op==0x24 || op==0x34 || op==0x2c) writeReg(regs,AX,1,d.rex,value);
+        if (op>=0xa8) {
+            arithmetic(cpu,AND,regs[AX],imm,w,0);
+        } else {
+            unsigned op3=(op>>3)&7;
+            U64 res=aluApply(cpu,op3,regs[AX],imm,w);
+            if (op3!=7) writeReg(regs,AX,w,d.rex,res);
+        }
     } else if (op==0x1ae) {
         unsigned byte=(unsigned)take(&d,1);
         if (byte!=0xe8) { // LDMXCSR/STMXCSR. No sticky exception reporting.
@@ -1485,7 +1483,6 @@ int ps_x64_step(Machine *m) {
             regs[DX]=0x6c756f53; // Soul
             regs[CX]=0x55504373; // sCPU
         }
-        m->out->cpuIds++;
     } else if (op==0xae && repeat==2) { // REPNE SCASB, often starts at RCX = -1.
         if (cpu->flags&1024) return stop(m,PS_ENTRY_OPCODE);
         for (unsigned i=0;regs[CX];i++) {
@@ -1547,26 +1544,12 @@ int ps_x64_step(Machine *m) {
         U64 value=take(&d,n);
         if (d.pos>d.length) return stop(m,PS_ENTRY_FETCH);
         writeReg(regs,(op&7)+((d.rex&1)<<3),n,d.rex,value);
-    } else if (op==0x04 || op==0x3c) {
-        U64 imm=take(&d,1);
-        if (d.pos>d.length) return stop(m,PS_ENTRY_FETCH);
-        U64 result=arithmetic(cpu,op==0x04 ? ADD : SUB,regs[AX],imm,1,0);
-        if (op==0x04) writeReg(regs,AX,1,d.rex,result);
-    } else if (op==0x05 || op==0x0d || op==0x25 || op==0x35 || op==0x2d || op==0x3d) {
-        U64 imm=extend(take(&d,4),4);
-        if (d.pos>d.length) return stop(m,PS_ENTRY_FETCH);
-        unsigned kind=op==0x05 ? ADD : op==0x0d ? OR : op==0x25 ? AND : op==0x35 ? XOR : SUB;
-        U64 result=arithmetic(cpu,kind,regs[AX],imm,n,0);
-        if (op!=0x3d) writeReg(regs,AX,n,d.rex,result);
     } else if (op==0xe8 || op==0xe9 || op==0xeb ||
                (op>=0x70 && op<=0x7f) || (op>=0x180 && op<=0x18f)) {
         unsigned bytes=(op==0xeb || op<0x80) ? 1 : 4;
         U64 displacement=extend(take(&d,bytes),bytes);
         if (d.pos>d.length) return stop(m,PS_ENTRY_FETCH);
-        if (op==0xe8) {
-            if (!push(m,ip+d.pos)) return 0;
-            m->out->calls++;
-        }
+        if (op==0xe8 && !push(m,ip+d.pos)) return 0;
         int taken=(op>=0xe8 && op<=0xeb) || condition(op,(unsigned)cpu->flags);
         cpu->ip=ip+d.pos+(taken ? displacement : 0);
         return 1;
@@ -1576,9 +1559,9 @@ int ps_x64_step(Machine *m) {
         if (address32 && op!=0x8d && mr<0xc0) return stop(m,PS_ENTRY_OPCODE);
         unsigned r=group+((d.rex&4)<<1);
         Operand rm=operand(&d,mr,regs);
-        unsigned size=op==0x88 || op==0x8a || op==0x80 || op==0x84 || op==0xc6 || op==0x38 ||
-                      op==0x22 || op==0x32 || op==0x2a || op==0xf6 || op==0x0a || op==0x3a ||
-                      op==0x20 || op==0x30 || op==0x08 || op==0x1a || op==0x1b0 || op==0 || op==2 || op==0x28 ? 1 : n;
+        unsigned size=(op<=0x3b && (op&7)<4) ? ((op&1) ? n : 1)
+            : (op==0x80 || op==0x84 || op==0x88 || op==0x8a ||
+               op==0xc6 || op==0xf6 || op==0x1b0) ? 1 : n;
         if (locked && ((op==0xff && group>1) || ((op==0x83 || op==0x81) && group!=0 && group!=1 && group!=4) || rm.reg>=0))
             return stop(m,PS_ENTRY_OPCODE);
         U64 imm=0;
@@ -1615,6 +1598,16 @@ int ps_x64_step(Machine *m) {
             }
         } else if (vector) {
             if (!vectorOp(m,op,word,repeat,d.rex,r,rm,(unsigned)imm)) return 0;
+        } else if (op<=0x3b && (op&7)<4) {
+            if (!readOperand(m,rm,size,d.rex,&value)) return 0;
+            unsigned op3=(op>>3)&7;
+            if (op&2) {
+                U64 res=aluApply(cpu,op3,reg,value,size);
+                if (op3!=7) writeReg(regs,r,size,d.rex,res);
+            } else {
+                U64 res=aluApply(cpu,op3,value,reg,size);
+                if (op3!=7 && !writeOperand(m,rm,size,d.rex,res)) return 0;
+            }
         } else switch (op) {
         case 0x1b0: case 0x1b1:
             if (!compareExchange(m,rm,size,d.rex,reg)) return 0;
@@ -1631,11 +1624,6 @@ int ps_x64_step(Machine *m) {
                 cpu->flags&=~(U64)ZF;
                 writeReg(regs,r,n,d.rex,op==0x1bc ? __builtin_ctzll(value) : 63-__builtin_clzll(value));
             }
-            break;
-        case 0x0a: case 0x3a:
-            if (!readOperand(m,rm,1,d.rex,&value)) return 0;
-            if (op==0x3a) arithmetic(cpu,SUB,reg,value,1,0);
-            else writeReg(regs,r,1,d.rex,arithmetic(cpu,OR,reg,value,1,0));
             break;
         case 0x157: // XORPS / XORPD, register source
             if (rm.reg<0) return stop(m,PS_ENTRY_OPCODE);
@@ -1696,22 +1684,6 @@ int ps_x64_step(Machine *m) {
             if (!writeOperand(m,rm,n,d.rex,shifted)) return 0;
             break;
         }
-        case 0x00: case 0x02: case 0x20: case 0x28:
-            if (!readOperand(m,rm,1,d.rex,&value)) return 0;
-            if (op==2) writeReg(regs,r,1,d.rex,arithmetic(cpu,ADD,reg,value,1,0));
-            else if (!writeOperand(m,rm,1,d.rex,arithmetic(cpu,op==0x28 ? SUB : op==0x20 ? AND : ADD,value,reg,1,0))) return 0;
-            break;
-        case 0x01: case 0x21: case 0x29: case 0x22: case 0x2a: case 0x32: case 0x38: case 0x1c1:
-            if (!readOperand(m,rm,size,d.rex,&value)) return 0;
-            if (op==0x38) arithmetic(cpu,SUB,value,reg,1,0);
-            else if (op==0x22 || op==0x2a || op==0x32)
-                writeReg(regs,r,1,d.rex,arithmetic(cpu,op==0x22 ? AND : op==0x2a ? SUB : XOR,reg,value,1,0));
-            else {
-                U64 result=arithmetic(cpu,op==0x21 ? AND : op==0x29 ? SUB : ADD,value,reg,n,0);
-                if (op==0x1c1) writeReg(regs,r,n,d.rex,value);
-                if (!writeOperand(m,rm,n,d.rex,result)) return 0;
-            }
-            break;
         case 0x1a4: case 0x1ac: { // SHLD or SHRD r/m32 or r/m64, reg, imm8
             unsigned bits=8*n,by=(unsigned)imm&(bits-1);
             if (!readOperand(m,rm,n,d.rex,&value)) return 0;
@@ -1724,40 +1696,21 @@ int ps_x64_step(Machine *m) {
             if (!writeOperand(m,rm,n,d.rex,shifted)) return 0;
             break;
         }
-        case 0x19: // SBB r/m32 or r/m64, register
-            if (!readOperand(m,rm,n,d.rex,&value) ||
-                !writeOperand(m,rm,n,d.rex,subtractBorrow(cpu,value,reg,n))) return 0;
-            break;
-        case 0x13: case 0x11:
-            if (!readOperand(m,rm,n,d.rex,&value)) return 0;
-            if (op==0x13) writeReg(regs,r,n,d.rex,addCarry(cpu,reg,value,n));
-            else if (!writeOperand(m,rm,n,d.rex,addCarry(cpu,value,reg,n))) return 0;
-            break;
-        case 0x03: case 0x23: case 0x2b: case 0x33: case 0x39: case 0x3b:
-        case 0x85: case 0x84: case 0x0b: case 0x08: case 0x09: case 0x30: case 0x31: case 0x1a: case 0x1b:
+        case 0x84: case 0x85:
             if (!readOperand(m,rm,size,d.rex,&value)) return 0;
-            if (op==0x39 || op==0x85 || op==0x84)
-                arithmetic(cpu,op==0x39 ? SUB : AND,value,reg,size,0);
-            else if (op==0x3b) arithmetic(cpu,SUB,reg,value,n,0);
-            else if (op==0x30 || op==0x31 || op==0x09 || op==0x08) {
-                if (!writeOperand(m,rm,size,d.rex,arithmetic(cpu,op==0x30 || op==0x31 ? XOR : OR,value,reg,size,0))) return 0;
-            } else if (op==0x1b || op==0x1a) {
-                writeReg(regs,r,size,d.rex,subtractBorrow(cpu,reg,value,size));
-            } else {
-                unsigned kind=op==0x03 ? ADD : op==0x23 ? AND : op==0x2b ? SUB : op==0x0b ? OR : XOR;
-                writeReg(regs,r,n,d.rex,arithmetic(cpu,kind,reg,value,n,0));
-            }
+            arithmetic(cpu,AND,value,reg,size,0);
             break;
+        case 0x1c1: { // XADD
+            if (!readOperand(m,rm,n,d.rex,&value)) return 0;
+            U64 res=arithmetic(cpu,ADD,value,reg,n,0);
+            writeReg(regs,r,n,d.rex,value);
+            if (!writeOperand(m,rm,n,d.rex,res)) return 0;
+            break;
+        }
         case 0x80: case 0x81: case 0x83: {
             if (!readOperand(m,rm,size,d.rex,&value)) return 0;
-            if (group==2) { // ADC with an immediate
-                U64 sum=addCarry(cpu,value,imm,size);
-                if (!writeOperand(m,rm,size,d.rex,sum)) return 0;
-                break;
-            }
-            unsigned kind=group==0 ? ADD : group==1 ? OR : group==4 ? AND : group==6 ? XOR : SUB;
-            U64 result=group==3 ? subtractBorrow(cpu,value,imm,size) : arithmetic(cpu,kind,value,imm,size,0);
-            if (group!=7 && !writeOperand(m,rm,size,d.rex,result)) return 0;
+            U64 res=aluApply(cpu,group,value,imm,size);
+            if (group!=7 && !writeOperand(m,rm,size,d.rex,res)) return 0;
             break;
         }
         case 0x86: case 0x87:
@@ -1782,27 +1735,21 @@ int ps_x64_step(Machine *m) {
             }
             if (group<4 || (rm.reg<0 && op!=0x1ba)) return stop(m,PS_ENTRY_OPCODE);
             if (!readOperand(m,rm,n,d.rex,&value)) return 0;
-            U64 mask=1ULL<<(imm&(8*n-1));
+            U64 bit=1ULL<<(imm&(8*n-1));
             if (group!=4 && !writeOperand(m,rm,n,d.rex,
-                    group==5 ? value|mask : group==6 ? value&~mask : value^mask)) return 0;
-            cpu->flags=(cpu->flags&~(U64)CF)|!!(value&mask);
+                    group==5 ? value|bit : group==6 ? value&~bit : value^bit)) return 0;
+            cpu->flags=(cpu->flags&~(U64)CF)|!!(value&bit);
             break;
         }
         case 0xfe: case 0xff:
             if (word && group>1) return stop(m,PS_ENTRY_OPCODE);
             if (op==0xff && (group==2 || group==4)) {
                 if (!readOperand(m,rm,8,d.rex,&value)) return 0;
-                if (ps_module_range(m,value,1)>=0 ||
-                    (m->launch->exports && (value==DIRECT_FACTORY ||
-                    (value && value==m->peer->method) || (m->launch->pipeHandle &&
-                    range(value,DIRECT_CLIENT_BASE,0x10000,1)))))
+                if (ps_call_kind(m,value))
                     return ps_module_call(m,value,ip+d.pos,group==4);
                 if (!ps_pages_allow(m,value,1,EXEC_READ) && !range(value,m->base,m->plan->imageBytes,1))
                     return stop(m,PS_ENTRY_IMPORT);
-                if (group==2) {
-                    if (!push(m,ip+d.pos)) return 0;
-                    m->out->calls++;
-                }
+                if (group==2 && !push(m,ip+d.pos)) return 0;
                 cpu->ip=value;
                 return 1;
             }
@@ -1860,4 +1807,3 @@ int ps_x64_step(Machine *m) {
     cpu->ip=ip+d.pos;
     return 1;
 }
-

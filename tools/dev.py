@@ -7,7 +7,6 @@ import io
 import ipaddress
 import json
 import os
-from pathlib import Path
 import plistlib
 import re
 import secrets
@@ -95,7 +94,7 @@ def inputs(fast=False):
     if fast:
         paths.extend(ROOT / "tools" / name for name in (
             "build_ios.py", "build_movie.py", "config.py", "depot_codec.py",
-            "recomp_camera.py", "recomp_ui.py", "winmodule.py",
+            "recomp_camera.py", "recomp_stage.py", "recomp_ui.py", "winmodule.py",
         ))
     else:
         folders += [ROOT / "tests", ROOT / "tools"]

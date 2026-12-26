@@ -32,44 +32,14 @@ int PSAuthEndpoint(const char *s,unsigned size) {
     return port==443 || (port>=27014 && port<=27050);
 }
 
-static int raw(PSFrame *f,const void *p,unsigned n) {
-    if (!p || n>sizeof f->data-f->n) return 0;
-    __builtin_memcpy(f->data+f->n,p,n);
-    f->n+=n;
-    return 1;
-}
-static int number(PSFrame *f,uint64_t v) {
-    do {
-        uint8_t c=(v&127)|(v>=128 ? 128 : 0);
-        if (!raw(f,&c,1)) return 0;
-        v>>=7;
-    } while (v);
-    return 1;
-}
-static int integer(PSFrame *f,unsigned k,uint64_t v) {
-    return number(f,k*8) && number(f,v);
-}
-static int fixed(PSFrame *f,unsigned k,uint64_t v) {
-    return number(f,k*8+1) && raw(f,&v,8);
-}
-static int bytes(PSFrame *f,unsigned k,const void *p,unsigned n) {
-    return number(f,k*8+2) && number(f,n) && raw(f,p,n);
-}
-static int text(PSFrame *f,unsigned k,const char *s) {
-    unsigned n=0;
-    while (s[n]) ++n;
-    return bytes(f,k,s,n);
-}
 // Connection Manager messages use the same protobuf envelope as sign-in.
-static int cmHeader(PSFrame *f,uint32_t type,uint64_t user,uint32_t session,uint64_t job,const char *method) {
-    f->n=8;
-    if (!fixed(f,1,user) || !integer(f,2,(uint64_t)(int64_t)(int32_t)session)) return 0;
-    if (job && !fixed(f,10,job)) return 0;
-    if (method && (!text(f,12,method) || !integer(f,32,1))) return 0;
-    type|=0x80000000u;
-    uint32_t n=f->n-8;
-    __builtin_memcpy(f->data,&type,4);
-    __builtin_memcpy(f->data+4,&n,4);
+static int cmHeader(WireOut *w,uint32_t type,uint64_t user,uint32_t session,uint64_t job,const char *method) {
+    w->n=8;
+    if (!wire_fixed64(w,1,user) || !wire_u64(w,2,(uint64_t)(int64_t)(int32_t)session)) return 0;
+    if (job && !wire_fixed64(w,10,job)) return 0;
+    if (method && (!wire_str(w,12,method) || !wire_u64(w,32,1))) return 0;
+    ps_put32(w->p,type|0x80000000u);
+    ps_put32(w->p+4,w->n-8);
     return 1;
 }
 
@@ -81,33 +51,35 @@ typedef struct {
     Input body;
 } Envelope;
 
+// Returns 1 for a valid protobuf envelope, 0 for a non-protobuf frame, -1 on error.
 static int parseEnvelope(PSBytes data, Envelope *env, unsigned max_bytes) {
     *env = (Envelope){0};
-    if (!data.p || data.n < 8 || data.n > max_bytes) return 0;
-    uint32_t type, n;
-    __builtin_memcpy(&type, data.p, 4);
-    __builtin_memcpy(&n, data.p + 4, 4);
-    if (!(type & 0x80000000u) || n > data.n - 8) return 0;
-    env->type = type & 0x7fffffffu;
+    if (!data.p || data.n < 4 || data.n > max_bytes) return -1;
+    uint32_t rawType = ps_le32(data.p);
+    if (!(rawType & 0x80000000u)) return 0;
+    if (data.n < 8) return -1;
+    uint32_t n = ps_le32(data.p + 4);
+    if (n > data.n - 8) return -1;
+    env->type = rawType & 0x7fffffffu;
     Input hdr = {data.p + 8, n};
     env->body = (Input){data.p + 8 + n, data.n - 8 - n};
     while (hdr.n) {
         Field f;
-        if (!field(&hdr, &f)) return 0;
+        if (!field(&hdr, &f)) return -1;
         if (f.key == 1) {
-            if ((env->seen & 1u) || f.wire != 1) return 0;
+            if ((env->seen & 1u) || f.wire != 1) return -1;
             env->seen |= 1u;
-            __builtin_memcpy(&env->user, f.bytes.p, 8);
+            env->user = ps_le64(f.bytes.p);
         } else if (f.key == 2) {
-            if ((env->seen & 2u) || f.wire || (f.value > UINT32_MAX && f.value < 0xffffffff80000000ULL)) return 0;
+            if ((env->seen & 2u) || f.wire || (f.value > UINT32_MAX && f.value < 0xffffffff80000000ULL)) return -1;
             env->seen |= 2u;
             env->session = (uint32_t)f.value;
         } else if (f.key == 11) {
-            if ((env->seen & 4u) || f.wire != 1) return 0;
+            if ((env->seen & 4u) || f.wire != 1) return -1;
             env->seen |= 4u;
-            __builtin_memcpy(&env->target, f.bytes.p, 8);
+            env->target = ps_le64(f.bytes.p);
         } else if (f.key == 13) {
-            if ((env->seen & 8u) || f.wire || f.value > UINT32_MAX) return 0;
+            if ((env->seen & 8u) || f.wire || f.value > UINT32_MAX) return -1;
             env->seen |= 8u;
             env->result = (unsigned)f.value;
         }
@@ -119,39 +91,40 @@ int PSAuthFrame(PSFrame *f,unsigned op,uint64_t job,PSBytes name,PSBytes secret,
                 uint64_t stamp,PSGuard *g,uint64_t now,int remember) {
     f->n=0;
     if (op>PS_POLL || (op && !job)) return 0;
-    if (!cmHeader(f, op ? 9804u : 9805u, 0, 0, op ? job : 0, op ? methods[op] : 0)) return 0;
-    if (!op) return integer(f,1,65581);
-    if (op==PS_POLL) {
+    WireOut w={f->data,0,sizeof f->data};
+    if (!cmHeader(&w, op ? 9804u : 9805u, 0, 0, op ? job : 0, op ? methods[op] : 0)) return 0;
+    int ok=0;
+    if (!op) {
+        ok=wire_u64(&w,1,65581);
+    } else if (op==PS_POLL) {
         if (!g) return 0;
-        unsigned n=PSGuardPoll(g,now,f->data+f->n,sizeof f->data-f->n);
-        f->n+=n;
-        return n!=0;
-    }
-    if (op==PS_CODE) {
+        unsigned n=PSGuardPoll(g,now,w.p+w.n,w.cap-w.n);
+        w.n+=n;
+        ok=n!=0;
+    } else if (op==PS_CODE) {
         if (!g || !g->account || !g->client || now>=g->deadline ||
             (g->method!=PS_DEVICE_CODE && g->method!=PS_EMAIL_CODE) || secret.n!=5 || !secret.p) return 0;
         for (unsigned i=0;i<5;i++) {
             unsigned c=secret.p[i];
             if (!(c>='0' && c<='9') && !(c>='A' && c<='Z')) return 0;
         }
-        return integer(f,1,g->client) && fixed(f,2,g->account) && bytes(f,3,secret.p,5) && integer(f,4,g->method);
+        ok=wire_u64(&w,1,g->client) && wire_fixed64(&w,2,g->account) &&
+           wire_bytes(&w,3,secret.p,5) && wire_u64(&w,4,g->method);
+    } else if (!name.p || !name.n || name.n>64) {
+        return 0;
+    } else if (op==PS_KEY) {
+        ok=wire_bytes(&w,1,name.p,name.n);
+    } else if (stamp && secret.n==344 && secret.p) {
+        // Only the base64 encoding of a 2048-bit RSA ciphertext belongs here.
+        uint8_t devBuf[64];
+        WireOut dev={devBuf,0,sizeof devBuf};
+        ok=wire_str(&dev,1,"PeakSouls on iPhone") && wire_u64(&dev,2,1) &&
+           wire_bytes(&w,2,name.p,name.n) && wire_bytes(&w,3,secret.p,secret.n) && wire_u64(&w,4,stamp) &&
+           wire_u64(&w,5,!!remember) && wire_u64(&w,6,1) && wire_u64(&w,7,!!remember) &&
+           wire_str(&w,8,"Unknown") && wire_bytes(&w,9,dev.p,dev.n);
     }
-    if (!name.p || !name.n || name.n>64) return 0;
-    if (op==PS_KEY) return bytes(f,1,name.p,name.n);
-    // Only the base64 encoding of a 2048-bit RSA ciphertext belongs here.
-    if (!stamp || secret.n!=344 || !secret.p) return 0;
-    PSFrame device={0};
-    return text(&device,1,"PeakSouls on iPhone") && integer(&device,2,1) &&
-        bytes(f,2,name.p,name.n) && bytes(f,3,secret.p,secret.n) && integer(f,4,stamp) &&
-        integer(f,5,!!remember) && integer(f,6,1) && integer(f,7,!!remember) &&
-        text(f,8,"Unknown") && bytes(f,9,device.data,device.n);
-}
-
-static int hexByte(uint8_t c) {
-    if (c>='0' && c<='9') return c-'0';
-    if (c>='a' && c<='f') return c-'a'+10;
-    if (c>='A' && c<='F') return c-'A'+10;
-    return -1;
+    if (ok) f->n=w.n;
+    return ok;
 }
 
 // Construct a PKCS#1 public key for Apple's Security framework. No private
@@ -169,14 +142,13 @@ int PSAuthKey(PSBytes body,PSRSAKey *k) {
         if (f.key==1) {
             if (f.wire!=2 || f.bytes.n!=512) return 0;
             for (unsigned i=0;i<256;i++) {
-                int a=hexByte(f.bytes.p[2*i]),b=hexByte(f.bytes.p[2*i+1]);
+                int a=ps_hex_nibble(f.bytes.p[2*i],1),b=ps_hex_nibble(f.bytes.p[2*i+1],1);
                 if (a<0 || b<0) return 0;
                 k->der[9+i]=(uint8_t)(a*16+b);
             }
             if (!(k->der[9]&128) || !(k->der[264]&1)) return 0;
         } else if (f.key==2) {
-            if (f.wire!=2 || !((f.bytes.n==6 && !__builtin_memcmp(f.bytes.p,"010001",6)) ||
-                                (f.bytes.n==5 && !__builtin_memcmp(f.bytes.p,"10001",5)))) return 0;
+            if (f.wire!=2 || !(ps_bytes_eq(f.bytes,"010001") || ps_bytes_eq(f.bytes,"10001"))) return 0;
         } else {
             if (f.wire || !f.value) return 0;
             k->timestamp=f.value;
@@ -213,7 +185,7 @@ int PSAuthRead(PSBytes data,uint64_t job,PSBytes *body,unsigned *result) {
     *result=0;
     *body=(PSBytes){0};
     Envelope env;
-    if (!job || !parseEnvelope(data, &env, 1024*1024)) return PS_FRAME_BAD;
+    if (!job || parseEnvelope(data, &env, 1024*1024)!=1) return PS_FRAME_BAD;
     if (env.type==1) {
         Input in=env.body;
         unsigned expanded=0;
@@ -248,31 +220,35 @@ int PSCMCanDownload(const PSCM *cm) {
 int PSCMContentRequest(PSFrame *f,const PSCM *cm,unsigned action,uint64_t job) {
     f->n=0;
     if (!PSCMCanDownload(cm) || !job || job==UINT64_MAX) return 0;
+    WireOut w={f->data,0,sizeof f->data};
+    int ok=0;
     if (action==PS_DEPOT_KEY)
-        return cmHeader(f,5438,cm->user,cm->session,job,0) &&
-            integer(f,1,PS_SCHOLAR_DEPOT) && integer(f,2,PS_SCHOLAR_APP_ID);
-    return action==PS_MANIFEST_CODE &&
-        cmHeader(f,151,cm->user,cm->session,job,"ContentServerDirectory.GetManifestRequestCode#1") &&
-        integer(f,1,PS_SCHOLAR_APP_ID) && integer(f,2,PS_SCHOLAR_DEPOT) &&
-        integer(f,3,PS_SCHOLAR_MANIFEST);
+        ok=cmHeader(&w,5438,cm->user,cm->session,job,0) &&
+            wire_u64(&w,1,PS_SCHOLAR_DEPOT) && wire_u64(&w,2,PS_SCHOLAR_APP_ID);
+    else if (action==PS_MANIFEST_CODE)
+        ok=cmHeader(&w,151,cm->user,cm->session,job,"ContentServerDirectory.GetManifestRequestCode#1") &&
+            wire_u64(&w,1,PS_SCHOLAR_APP_ID) && wire_u64(&w,2,PS_SCHOLAR_DEPOT) &&
+            wire_u64(&w,3,PS_SCHOLAR_MANIFEST);
+    if (ok) f->n=w.n;
+    return ok;
 }
 
 int PSCMTokenRequest(PSFrame *f,const PSCM *cm,PSBytes host,uint64_t job) {
     f->n=0;
-    return PSCMCanDownload(cm) && job && job!=UINT64_MAX && PSDepotHost(host) &&
-        cmHeader(f,151,cm->user,cm->session,job,"ContentServerDirectory.GetCDNAuthToken#1") &&
-        integer(f,1,PS_SCHOLAR_DEPOT) && bytes(f,2,host.p,host.n) && integer(f,3,PS_SCHOLAR_APP_ID);
+    if (!PSCMCanDownload(cm) || !job || job==UINT64_MAX || !PSDepotHost(host)) return 0;
+    WireOut w={f->data,0,sizeof f->data};
+    int ok=cmHeader(&w,151,cm->user,cm->session,job,"ContentServerDirectory.GetCDNAuthToken#1") &&
+        wire_u64(&w,1,PS_SCHOLAR_DEPOT) && wire_bytes(&w,2,host.p,host.n) && wire_u64(&w,3,PS_SCHOLAR_APP_ID);
+    if (ok) f->n=w.n;
+    return ok;
 }
 
 int PSCMContentReply(const PSCM *cm,PSBytes packet,unsigned action,uint64_t job,PSDepotAccess *out) {
     if (!PSCMCanDownload(cm) || !job || action>PS_CDN_TOKEN) return PS_FRAME_BAD;
-    if (!packet.p || packet.n<8) return PS_FRAME_IGNORE;
-    uint32_t rawType;
-    __builtin_memcpy(&rawType,packet.p,4);
-    if (rawType!=(0x80000000u|(action==PS_DEPOT_KEY ? 5439u : 147u))) return PS_FRAME_IGNORE;
     Envelope env;
-    if (!parseEnvelope(packet, &env, UINT32_MAX)) return PS_FRAME_BAD;
-    if (env.target!=job) return PS_FRAME_IGNORE;
+    int r=parseEnvelope(packet, &env, UINT32_MAX);
+    if (r<=0) return r<0 ? PS_FRAME_BAD : PS_FRAME_IGNORE;
+    if (env.type!=(action==PS_DEPOT_KEY ? 5439u : 147u) || env.target!=job) return PS_FRAME_IGNORE;
     if ((env.user && env.user!=cm->user) || (env.session && env.session!=cm->session) ||
         (action!=PS_DEPOT_KEY && (!(env.seen & 8u) || env.result!=1))) return PS_FRAME_BAD;
     Input body=env.body;
@@ -327,13 +303,9 @@ int PSCMSaved(PSBytes record,PSBytes *name,PSBytes *renewal) {
 // be this process's matched CM reply, never a file or a caller's import.
 uint32_t PSCMTicketExpiry(PSBytes ticket,uint64_t user) {
     if (!user || !ticket.p || ticket.n<50+128 || ticket.n>sizeof ((PSCM *)0)->ticket) return 0;
-    uint32_t length,app,issued,expires;
-    uint64_t owner;
-    __builtin_memcpy(&length,ticket.p,4);
-    __builtin_memcpy(&owner,ticket.p+8,8);
-    __builtin_memcpy(&app,ticket.p+16,4);
-    __builtin_memcpy(&issued,ticket.p+32,4);
-    __builtin_memcpy(&expires,ticket.p+36,4);
+    uint32_t length=ps_le32(ticket.p), app=ps_le32(ticket.p+16);
+    uint32_t issued=ps_le32(ticket.p+32), expires=ps_le32(ticket.p+36);
+    uint64_t owner=ps_le64(ticket.p+8);
     if (length!=ticket.n-128 || owner!=user || app!=PS_SCHOLAR_APP_ID ||
         !issued || expires<=issued) return 0;
     return expires;
@@ -355,21 +327,26 @@ int PSCMLogon(PSFrame *f,PSBytes name,PSBytes renewal,uint32_t instance,int reme
     if (!name.p || !name.n || name.n>64 || !renewal.p || !renewal.n || renewal.n>8192 || !instance) return 0;
     // A distinct login ID avoids sharing the desktop's instance. Do not send
     // a hardware identifier, a private IP, a password or a Steam Guard code.
-    uint8_t addr[]={13,0,0,0,0};
-    __builtin_memcpy(addr+1,&instance,4);
-    return cmHeader(f,5514,0x0110000100000000ULL,0,0,0) &&
-        integer(f,1,65581) && integer(f,2,instance) && integer(f,5,1771) &&
-        text(f,6,"english") && integer(f,7,(uint32_t)-600) && integer(f,8,!!remember) &&
-        bytes(f,11,addr,sizeof addr) && bytes(f,50,name.p,name.n) &&
-        text(f,96,"PeakSouls on iPhone") && integer(f,102,1) && bytes(f,108,renewal.p,renewal.n);
+    uint8_t addr[5]={13};
+    ps_put32(addr+1,instance);
+    WireOut w={f->data,0,sizeof f->data};
+    int ok=cmHeader(&w,5514,0x0110000100000000ULL,0,0,0) &&
+        wire_u64(&w,1,65581) && wire_u64(&w,2,instance) && wire_u64(&w,5,1771) &&
+        wire_str(&w,6,"english") && wire_u64(&w,7,(uint32_t)-600) && wire_u64(&w,8,!!remember) &&
+        wire_bytes(&w,11,addr,sizeof addr) && wire_bytes(&w,50,name.p,name.n) &&
+        wire_str(&w,96,"PeakSouls on iPhone") && wire_u64(&w,102,1) && wire_bytes(&w,108,renewal.p,renewal.n);
+    if (ok) f->n=w.n;
+    return ok;
 }
 
 int PSCMCommand(PSFrame *f,PSCM *cm,unsigned action,uint64_t job) {
     f->n=0;
     if (!cm->user || !cm->session) return 0;
+    WireOut w={f->data,0,sizeof f->data};
     if (action==PS_CM_LOOKUP) {
-        if (!job || job==UINT64_MAX || cm->query || !cmHeader(f,151,cm->user,cm->session,job,"Player.GetOwnedGames#1") ||
-            !integer(f,1,cm->user) || !integer(f,4,PS_SCHOLAR_APP_ID) || !integer(f,9,0)) return 0;
+        if (!job || job==UINT64_MAX || cm->query || !cmHeader(&w,151,cm->user,cm->session,job,"Player.GetOwnedGames#1") ||
+            !wire_u64(&w,1,cm->user) || !wire_u64(&w,4,PS_SCHOLAR_APP_ID) || !wire_u64(&w,9,0)) return 0;
+        f->n=w.n;
         cm->query=job;
         cm->library=PS_LIBRARY_PENDING;
         cm->libraryError=0;
@@ -378,14 +355,18 @@ int PSCMCommand(PSFrame *f,PSCM *cm,unsigned action,uint64_t job) {
     }
     if (action==PS_CM_OWNERSHIP) {
         if (!job || job==UINT64_MAX || cm->ticketJob || cm->query || cm->library!=PS_LIBRARY_LISTED ||
-            !cmHeader(f,857,cm->user,cm->session,job,0) || !integer(f,1,PS_SCHOLAR_APP_ID)) return 0;
+            !cmHeader(&w,857,cm->user,cm->session,job,0) || !wire_u64(&w,1,PS_SCHOLAR_APP_ID)) return 0;
+        f->n=w.n;
         cm->ticketJob=job;
         cm->ticketState=PS_TICKET_PENDING;
         cm->ticketResult=0;
         return 1;
     }
-    if (action==PS_CM_HEARTBEAT) return cmHeader(f,703,cm->user,cm->session,0,0) && integer(f,1,1);
-    return action==PS_CM_DISCONNECT && cmHeader(f,706,cm->user,cm->session,0,0);
+    int ok=0;
+    if (action==PS_CM_HEARTBEAT) ok=cmHeader(&w,703,cm->user,cm->session,0,0) && wire_u64(&w,1,1);
+    else if (action==PS_CM_DISCONNECT) ok=cmHeader(&w,706,cm->user,cm->session,0,0);
+    if (ok) f->n=w.n;
+    return ok;
 }
 
 int PSCMExpireQuery(PSCM *cm) {
@@ -476,14 +457,11 @@ static int ownershipReply(PSCM *cm,Input body) {
 
 int PSCMRead(PSCM *cm,PSBytes packet,unsigned *status) {
     *status=0;
-    if (!packet.p || packet.n<4 || packet.n>1048576) return PS_CM_BAD;
-    uint32_t rawType;
-    __builtin_memcpy(&rawType,packet.p,4);
-    if (!(rawType&0x80000000u)) return PS_CM_SKIP;
-    uint32_t type=rawType&0x7fffffffu;
-    if (type!=751 && type!=757 && type!=147 && type!=703 && type!=858) return PS_CM_SKIP;
     Envelope env;
-    if (!parseEnvelope(packet, &env, 1048576)) return PS_CM_BAD;
+    int r=parseEnvelope(packet, &env, 1048576);
+    if (r<=0) return r<0 ? PS_CM_BAD : PS_CM_SKIP;
+    uint32_t type=env.type;
+    if (type!=751 && type!=757 && type!=147 && type!=703 && type!=858) return PS_CM_SKIP;
     if (type==703 || type==147 || type==858) {
         if (!cm->user || !cm->session) return PS_CM_SKIP;
         if ((env.user && env.user!=cm->user) || (env.session && env.session!=cm->session)) return PS_CM_BAD;

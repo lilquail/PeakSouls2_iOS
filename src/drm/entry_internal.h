@@ -1,6 +1,7 @@
 #pragma once
 #include "entry.h"
 #include "winmodule.h"
+#include "steam_wire.h"
 
 typedef uint64_t U64;
 enum { AX=0, CX=1, DX=2, SP=4, CF=1, PF=4, AF=16, ZF=64, SF=128, OF=2048 };
@@ -22,7 +23,7 @@ typedef struct PeerRuntime {
     U64 clockEpoch;
     U64 client, method, objects[GAME_INTERFACES];
     uint8_t activeValues[5][96];
-    unsigned started;
+    unsigned started, exports, factory, localUser;
 } PeerRuntime;
 
 typedef struct {
@@ -30,9 +31,10 @@ typedef struct {
     const uint8_t *image;
     PSGuestState *cpu;
     PSEntryReport *out;
-    U64 base, wide, ansi, lookup, library, alloc, probe, protect, callocAddress;
+    U64 base, wide, ansi, lookup, library;
     U64 area;
-    unsigned heapNext, lastError, mxcsr, x87;
+    unsigned steps, reserved, locks, slots, blocks, envCopies, manifestRequests, steamMessages;
+    unsigned heapNext, lastError, mxcsr, x87, callocUsed;
     unsigned refs[PS_MODULE_COUNT], heapSize;
     const PSImageResult *imports;
     PSLaunchImage *game;
@@ -64,10 +66,10 @@ static inline U64 extend(U64 x,unsigned n) {
 }
 
 static inline U64 little(const uint8_t *p,unsigned n) {
-    if (n==4) { uint32_t v; __builtin_memcpy(&v,p,4); return v; }
-    if (n==8) { uint64_t v; __builtin_memcpy(&v,p,8); return v; }
+    if (n==4) return ps_le32(p);
+    if (n==8) return ps_le64(p);
     if (n==1) return p[0];
-    if (n==2) { uint16_t v; __builtin_memcpy(&v,p,2); return v; }
+    if (n==2) return ps_le16(p);
     U64 v=0;
     for (unsigned i=0;i<n;++i) v|=(U64)p[i]<<(8*i);
     return v;
@@ -92,7 +94,6 @@ enum { GUEST_PID=4, GAME_PID=8, GUEST_TID=1 };
 #define CMD_W 0x73011000ULL
 #define ENV_BASE 0x73020000ULL
 
-
 // Shared memory / interpreter / Win32-emulation hooks across x64_interp.c and steamstub.c.
 int ps_pages_allow(Machine *m, U64 at, unsigned n, unsigned access);
 unsigned ps_block_index(Machine *m, U64 at);
@@ -103,6 +104,16 @@ int ps_load(Machine *m, U64 at, unsigned n, U64 *value);
 int ps_store(Machine *m, U64 at, unsigned n, U64 value);
 int ps_x64_fast_run(Machine *m, unsigned maxSteps);
 int ps_x64_step(Machine *m);
+
+enum { CALL_NONE, CALL_MODULE, CALL_FACTORY, CALL_PIPE, CALL_CLIENT };
+
+static inline unsigned ps_call_kind(Machine *m, U64 target) {
+    if (m->peer->method && target == m->peer->method) return CALL_PIPE;
+    if (m->peer->exports && target == DIRECT_FACTORY) return CALL_FACTORY;
+    if (m->launch->pipeHandle && range(target, DIRECT_CLIENT_BASE, 0x10000, 1)) return CALL_CLIENT;
+    if (ps_module_range(m, target, 1) >= 0) return CALL_MODULE;
+    return CALL_NONE;
+}
 
 unsigned ps_library_id(const char *name);
 int ps_module_call(Machine *m, U64 target, U64 next, int tail);

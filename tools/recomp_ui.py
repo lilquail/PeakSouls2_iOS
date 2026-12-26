@@ -5,9 +5,8 @@ the translator and the unmodified PC install usable for comparison. Stop on
 translation drift instead of silently applying only part of the layout.
 """
 from pathlib import Path
-import re
 
-from tools.recomp_scholar import FUNCTIONS_PER_FILE
+from tools.recomp_stage import stage_units
 
 
 # Layer creation and deferred layer creation. Offsets refer to R_rsp at
@@ -48,22 +47,4 @@ def specialize(body: str, fn: str) -> str:
 
 
 def stage(gen: Path, dest: Path) -> dict[Path, Path]:
-    names = re.findall(r"^void F_([0-9a-f]+)\(", (gen / "funcs.h").read_text(), re.M)
-    units: dict[Path, list[str]] = {}
-    for fn in (*LAYERS, *TRANSFORMS):
-        chunk = names.index(fn) // FUNCTIONS_PER_FILE
-        units.setdefault(gen / f"code_{chunk:04d}.c", []).append(fn)
-    dest.mkdir(parents=True, exist_ok=True)
-    staged = {}
-    for source, functions in units.items():
-        text = source.read_text(encoding="utf-8")
-        for fn in functions:
-            start = text.index(f"void F_{fn}(CPU *c) {{")
-            end = text.index("\n}", start)
-            text = text[:start] + specialize(text[start:end], fn) + text[end:]
-        text = '#include "scholar_ui.h"\n' + text
-        target = dest / source.name
-        if not target.is_file() or target.read_text(encoding="utf-8") != text:
-            target.write_text(text, encoding="utf-8", newline="\n")
-        staged[source] = target
-    return staged
+    return stage_units(gen, dest, (*LAYERS, *TRANSFORMS), specialize, "scholar_ui.h")

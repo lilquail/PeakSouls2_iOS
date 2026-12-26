@@ -9,9 +9,6 @@
 @interface NSJSONSerialization : NSObject
 + (id)JSONObjectWithData:(NSData *)data options:(NSUInteger)options error:(NSError **)error;
 @end
-@interface NSURL (LoginURL)
-+ (instancetype)URLWithString:(NSString *)s;
-@end
 extern NSString *const NSURLErrorDomain,*const NSPOSIXErrorDomain;
 enum { EPIPE=32, ECONNABORTED=53, ECONNRESET=54, ENOTCONN=57, ETIMEDOUT=60 };
 enum { NSURLErrorCancelled=-999, NSURLErrorTimedOut=-1001, NSURLErrorCannotConnectToHost=-1004,

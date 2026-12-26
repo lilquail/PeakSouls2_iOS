@@ -91,10 +91,8 @@ enum {
     PS_D3D_BIND_IB  = 0x02u,
     PS_D3D_BIND_CB  = 0x04u,
     PS_D3D_BIND_SRV = 0x08u,
-    PS_D3D_BIND_SO  = 0x10u,
     PS_D3D_BIND_RTV = 0x20u,
-    PS_D3D_BIND_DSV = 0x40u,
-    PS_D3D_BIND_UAV = 0x80u
+    PS_D3D_BIND_DSV = 0x40u
 };
 
 // D3D11_CPU_ACCESS_FLAG
@@ -105,8 +103,7 @@ enum {
 
 // D3D11_RESOURCE_MISC_FLAG
 enum {
-    PS_D3D_MISC_GENMIPS = 0x01u,
-    PS_D3D_MISC_CUBE    = 0x04u
+    PS_D3D_MISC_CUBE = 0x04u
 };
 
 // D3D11_MAP

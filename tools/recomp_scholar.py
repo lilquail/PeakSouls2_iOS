@@ -23,22 +23,14 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tools import config, scholar_target
-
-DEFAULT_GAME_DIR = config.DEFAULT_GAME_DIR
-DEFAULT_OUTDIR = config.GEN_DIR
-
-FUNCTIONS_PER_FILE = 400
+from tools.recomp_stage import FUNCTIONS_PER_FILE
 
 _TR = None
 
 
-def _load_translator(image: str, rebase: int | None, add_rdata_mirror: bool, quiet: bool = False):
-    return scholar_target.load_translator(image, rebase, add_rdata_mirror=add_rdata_mirror, quiet=quiet)
-
-
 def _worker_init(image: str, rebase: int | None, add_rdata_mirror: bool) -> None:
     global _TR
-    _TR = _load_translator(image, rebase, add_rdata_mirror, quiet=True)
+    _TR = scholar_target.load_translator(image, rebase, add_rdata_mirror=add_rdata_mirror, quiet=True)
 
 
 def _write_if_changed(path: Path, text: str) -> bool:
@@ -147,8 +139,8 @@ def _write_exe_tables(outdir: Path, pe, funcs: list[int], import_names: list[str
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--image", type=Path, default=DEFAULT_GAME_DIR / "DarkSoulsII.exe")
-    parser.add_argument("--outdir", type=Path, default=DEFAULT_OUTDIR)
+    parser.add_argument("--image", type=Path, default=config.DEFAULT_GAME_DIR / "DarkSoulsII.exe")
+    parser.add_argument("--outdir", type=Path, default=config.GEN_DIR)
     parser.add_argument("--entry", type=lambda s: int(s, 16), default=scholar_target.DEFAULT_ENTRY, help="Override entry (default mainCRTStartup)")
     parser.add_argument("--native", type=Path, default=config.SRC_RECOMP / "native.txt", help="Native C function override list")
     parser.add_argument("--workers", type=int, default=min(12, max(1, os.cpu_count() or 4)))
@@ -167,7 +159,7 @@ def main() -> int:
         raise SystemExit(f"Image not found: {args.image}")
 
     t0 = time.perf_counter()
-    tr = _load_translator(str(args.image), None, add_rdata_mirror=True)
+    tr = scholar_target.load_translator(str(args.image), None, add_rdata_mirror=True)
     t1 = time.perf_counter()
 
     funcs = sorted(tr.funcs_set)

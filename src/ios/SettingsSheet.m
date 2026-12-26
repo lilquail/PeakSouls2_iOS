@@ -13,7 +13,9 @@
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (!self) return nil;
-    _presets = [[PSDS2SegmentedControl alloc] initWithItems:@[@"720p", @"50%", @"2/3", @"75%", @"Native", @"Custom"]];
+    id names[PS_SCALE_COUNT];
+    for (unsigned i = 0; i < PS_SCALE_COUNT; ++i) names[i] = PSRenderScaleName(i, 0);
+    _presets = [[PSDS2SegmentedControl alloc] initWithItems:[NSArray arrayWithObjects:names count:PS_SCALE_COUNT]];
     _presets.selectedSegmentIndex = PSPrefRenderScale();
     [_presets addTarget:self action:@selector(pickPreset) forControlEvents:UIControlEventValueChanged];
     [self addSubview:_presets];
@@ -78,22 +80,17 @@
 
 #ifdef PS_AOT
 @implementation PSGameDisplayMenu {
-    __weak PSMetalD3D11 *_renderer;
     PSRenderSize _native;
     UIControl *_shade;
     PSDS2Panel *_panel;
-    UILabel *_title, *_current, *_scaleLabel, *_preview, *_motionLabel, *_hint;
-    PSDS2Rule *_rule;
+    UILabel *_title, *_current, *_scaleLabel, *_preview;
     PSRenderScaleControl *_scale;
-    PSDS2SegmentedControl *_motion;
     PSDS2Button *_apply, *_cancel;
 }
-- (instancetype)initWithRenderer:(PSMetalD3D11 *)renderer native:(PSRenderSize)native
-                         current:(PSRenderSize)current motion:(PSMotionView)motion
-                          target:(id)target apply:(SEL)apply cancel:(SEL)cancel {
+- (instancetype)initWithNative:(PSRenderSize)native current:(PSRenderSize)current
+                        target:(id)target apply:(SEL)apply cancel:(SEL)cancel {
     self = [super initWithFrame:PSBox(0,0,0,0)];
     if (!self) return nil;
-    _renderer = renderer;
     _native = native;
     _shade = [UIControl new];
     _shade.backgroundColor = PSInkAlpha(0, 0.48);
@@ -114,15 +111,6 @@
     [_scale setNativeSize:native];
     [_scale addTarget:self action:@selector(previewScale) forControlEvents:UIControlEventValueChanged];
     [_panel addSubview:_scale];
-    _rule = [PSDS2Rule ruleWithColor:PS_COLOR_IRON alpha:0.6 diamond:1];
-    [_panel addSubview:_rule];
-    _motionLabel = PSDS2MakeLabel(_panel, PSFontBodyBold(17), PS_COLOR_BRIGHT);
-    _motionLabel.text = @"Motion vectors";
-    _motion = [[PSDS2SegmentedControl alloc] initWithItems:@[@"Off", @"Coverage", @"Vectors", @"MetalFX", @"Relative"]];
-    _motion.selectedSegmentIndex = motion;
-    [_panel addSubview:_motion];
-    _hint = PSDS2MakeLabel(_panel, PSFontBodyMedium(15), PS_COLOR_IRON_HI);
-    _hint.numberOfLines = 2;
     _cancel = [PSDS2Button buttonWithStyle:PSDS2ButtonSecondary title:@"Cancel" icon:PSDS2IconBack
                                     target:target action:cancel];
     _apply = [PSDS2Button buttonWithStyle:PSDS2ButtonPrimary title:@"Apply" icon:PSDS2IconCheck
@@ -135,16 +123,9 @@
 - (unsigned)preset { return _scale.preset; }
 - (unsigned)percent { return _scale.percent; }
 - (PSRenderSize)renderSize { return PSChooseRenderSize(_native, self.preset, self.percent); }
-- (PSMotionView)motionView { return _motion.hidden ? PSMotionOff : (PSMotionView)_motion.selectedSegmentIndex; }
 - (void)previewScale {
     PSRenderSize size = self.renderSize;
-    BOOL temporal = PSPrefTemporalUpscale();
-    _preview.text = PSRenderSizeLabel(size, temporal ? _native : size);
-    _motion.hidden = ![_renderer hasMotionViewsForWidth:size.width height:size.height];
-    _hint.hidden = !_motion.hidden;
-    _hint.text = !temporal ? @"Enable MetalFX Temporal in launcher options to inspect motion."
-        : size.width >= _native.width ? @"Choose a scale below native to inspect motion."
-        : @"Motion views are unavailable at this scale on this device.";
+    _preview.text = PSRenderSizeLabel(size, PSPrefTemporalUpscale() ? _native : size);
     [self setNeedsLayout];
 }
 - (void)layoutSubviews {
@@ -156,19 +137,16 @@
     double w = __builtin_fmin(492, areaW - 20);
     if (w < 200) return;
     double inner = w - 32, y = 78 + _scale.controlHeight;
-    double h = y + 136;
+    double h = y + 66;
     _panel.frame = PSBox(safe.left + (areaW - w) * 0.5, safe.top + (areaH - h) * 0.5, w, h);
     _title.frame = PSBox(16, 1, inner * 0.4, 40);
     _current.frame = PSBox(16 + inner * 0.4, 1, inner * 0.6, 40);
     _scaleLabel.frame = PSBox(16, 46, inner * 0.4, 30);
     _preview.frame = PSBox(16 + inner * 0.4, 46, inner * 0.6, 30);
     _scale.frame = PSBox(16, 78, inner, _scale.controlHeight);
-    _rule.frame = PSBox(16, y + 4, inner, 6);
-    _motionLabel.frame = PSBox(16, y + 10, inner, 26);
-    _motion.frame = _hint.frame = PSBox(16, y + 37, inner, 38);
     double buttonW = (inner - 12) * 0.5;
-    _cancel.frame = PSBox(16, y + 85, buttonW, 40);
-    _apply.frame = PSBox(28 + buttonW, y + 85, buttonW, 40);
+    _cancel.frame = PSBox(16, y + 14, buttonW, 40);
+    _apply.frame = PSBox(28 + buttonW, y + 14, buttonW, 40);
 }
 @end
 #endif
@@ -187,14 +165,9 @@
 }
 
 - (UILabel *)rowLabel:(NSString *)text inCard:(UIView *)card {
-    UILabel *l = [UILabel new];
+    UILabel *l = PSDS2MakeLabel(card, PSFontBodyMedium(16.0), PS_COLOR_BRIGHT);
     l.text = text;
-    l.font = PSFontBodyMedium(16.0);
-    l.textColor = PSInk(PS_COLOR_BRIGHT);
-    l.adjustsFontSizeToFitWidth = 1;
     l.minimumScaleFactor = 0.78;
-    PSApplyTextShadow(l, 0.85);
-    [card addSubview:l];
     return l;
 }
 
@@ -206,10 +179,9 @@
 
 - (PSDS2Button *)menuButton:(NSString *)title icon:(PSDS2IconKind)icon
                      accent:(unsigned)accent fg:(unsigned)fg action:(SEL)action {
-    PSDS2Button *b = [PSDS2Button buttonWithStyle:PSDS2ButtonSecondary title:title
-                                             icon:icon target:self action:action];
-    b.titleSize = 15.5;
-    [b setTitle:title icon:icon style:PSDS2ButtonSecondary accentRGB:accent titleRGB:fg];
+    PSDS2Button *b = [PSDS2Button buttonWithStyle:PSDS2ButtonSecondary title:title icon:icon
+                                        accentRGB:accent titleRGB:fg titleSize:15.5
+                                           target:self action:action];
     [_scroll addSubview:b];
     return b;
 }
@@ -394,49 +366,48 @@
     _scroll.contentSize = (CGSize){b.size.width, y + safe.bottom + 20.0};
 }
 
+- (void)notifyChanged {
+    id<PSSettingsSheetDelegate> d = delegate;
+    if (d) [d settingsDidChangePreferences];
+}
+
 - (void)orientChanged:(PSDS2SegmentedControl *)seg {
     PSPrefSetBool(@"PSPrefLandscapeGame", seg.selectedSegmentIndex == 0);
     [self refreshRenderSize];
-    id<PSSettingsSheetDelegate> d = delegate;
-    if (d) [d settingsDidChangePreferences];
+    [self notifyChanged];
 }
 
 - (void)aspectChanged:(PSDS2SegmentedControl *)seg {
     PSPrefSetBool(@"PSPrefUltrawide", seg.selectedSegmentIndex == PS_WIDE);
     PSPrefSetBool(@"PSPrefAspectFill", seg.selectedSegmentIndex == PS_FILL);
     [self refreshRenderSize];
-    id<PSSettingsSheetDelegate> d = delegate;
-    if (d) [d settingsDidChangePreferences];
+    [self notifyChanged];
 }
 
 - (void)scaleChanged {
     PSSaveRenderScale(_scale.preset, _scale.percent);
     [self refreshRenderSize];
     [self.view setNeedsLayout];
-    id<PSSettingsSheetDelegate> d = delegate;
-    if (d) [d settingsDidChangePreferences];
+    [self notifyChanged];
 }
 
 - (void)temporalChanged:(PSDS2Switch *)sw {
     PSPrefSetBool(@"PSPrefTemporalUpscale", sw.on);
     PSHapticImpact(PSImpactLight);
     [self refreshRenderSize];
-    id<PSSettingsSheetDelegate> d = delegate;
-    if (d) [d settingsDidChangePreferences];
+    [self notifyChanged];
 }
 
 - (void)autoHideChanged:(PSDS2Switch *)sw {
     PSPrefSetBool(@"PSPrefAutoHidePad", sw.on);
     PSHapticImpact(PSImpactLight);
-    id<PSSettingsSheetDelegate> d = delegate;
-    if (d) [d settingsDidChangePreferences];
+    [self notifyChanged];
 }
 
 - (void)hapticsChanged:(PSDS2Switch *)sw {
     PSPrefSetBool(@"PSPrefHaptics", sw.on);
     if (sw.on) PSHapticImpact(PSImpactLight);
-    id<PSSettingsSheetDelegate> d = delegate;
-    if (d) [d settingsDidChangePreferences];
+    [self notifyChanged];
 }
 
 - (void)closeSheet {

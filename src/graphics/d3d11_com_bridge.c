@@ -1,8 +1,9 @@
 #include "d3d11_com_bridge.h"
 #include "ps_mem.h"
 
-#define cb_zero ps_zero
-#define cb_copy ps_copy
+_Static_assert(sizeof(PSDxgiSwapChainDesc) == 72, "Win64 DXGI_SWAP_CHAIN_DESC ABI size");
+_Static_assert(offsetof(PSDxgiSwapChainDesc, OutputWindow) == 48, "Win64 DXGI_SWAP_CHAIN_DESC OutputWindow offset");
+_Static_assert(offsetof(PSDxgiSwapChainDesc, Flags) == 64, "Win64 DXGI_SWAP_CHAIN_DESC Flags offset");
 
 // Interface IDs encoded in vtable/thunk addresses
 enum {
@@ -73,37 +74,30 @@ static uint32_t kind_to_iface(PSObjKind k) {
 }
 
 void PSD3D11ComInit(PSD3D11ComBridge *b, PSD3D11Runtime *rt, const PSGuestMemOps *mem) {
-    cb_zero(b, sizeof(*b));
+    ps_zero(b, sizeof(*b));
     b->rt = rt;
     b->obj_base = PS_D3D11_OBJ_BASE;
     b->vtbl_base = PS_D3D11_VTBL_BASE;
     if (mem) b->mem = *mem;
 }
 
-static inline uint64_t cb_obj_base(const PSD3D11ComBridge *b) {
-    return (b && b->obj_base) ? b->obj_base : PS_D3D11_OBJ_BASE;
-}
-
-static inline uint64_t cb_vtbl_base(const PSD3D11ComBridge *b) {
-    return (b && b->vtbl_base) ? b->vtbl_base : PS_D3D11_VTBL_BASE;
-}
-
 uint64_t PSD3D11ComHandleToGuestEx(const PSD3D11ComBridge *b, PSHandleId id) {
-    if (!id || id >= PS_D3D11_MAX_OBJECTS) return 0;
-    uint64_t va = cb_obj_base(b) + (uint64_t)id * 16ULL;
+    if (!b || !id || id >= PS_D3D11_MAX_OBJECTS) return 0;
+    uint64_t va = b->obj_base + (uint64_t)id * 16ULL;
     // Materialize the vtable only when publishing a native pointer to the guest.
     // Reused IDs can refer to a different interface than the previous object.
-    if (b && b->direct_host_mem && b->obj_base && b->obj_base != PS_D3D11_OBJ_BASE) {
+    if (b->direct_host_mem && b->obj_base != PS_D3D11_OBJ_BASE) {
         const PSD3D11Object *obj = PSD3D11GetObject(b->rt, id);
         if (!obj) return 0;
-        uint64_t table = cb_vtbl_base(b) + (uint64_t)kind_to_iface(obj->kind) * 0x1000ULL;
-        cb_copy((void *)(uintptr_t)va, &table, sizeof table);
+        uint64_t table = b->vtbl_base + (uint64_t)kind_to_iface(obj->kind) * 0x1000ULL;
+        ps_copy((void *)(uintptr_t)va, &table, sizeof table);
     }
     return va;
 }
 
 PSHandleId PSD3D11ComGuestToHandleEx(const PSD3D11ComBridge *b, uint64_t va) {
-    uint64_t off = va - cb_obj_base(b);
+    if (!b) return 0;
+    uint64_t off = va - b->obj_base;
     if (__builtin_expect(off >= (uint64_t)PS_D3D11_MAX_OBJECTS * 16ULL || (off & 15ULL) != 0, 0)) return 0;
     return (PSHandleId)(off >> 4);
 }
@@ -115,9 +109,9 @@ int PSD3D11ComIsThunk(uint64_t ip) {
 int PSD3D11ComTryRead(PSD3D11ComBridge *b, uint64_t va, void *dst, size_t size) {
     if (!b || !b->rt || !dst || size == 0) return 0;
 
-    uint64_t obj_base = cb_obj_base(b);
+    uint64_t obj_base = b->obj_base;
     uint64_t obj_end = obj_base + (uint64_t)PS_D3D11_MAX_OBJECTS * 16ULL;
-    uint64_t vtbl_base = cb_vtbl_base(b);
+    uint64_t vtbl_base = b->vtbl_base;
     uint64_t vtbl_end = vtbl_base + 0x20000ULL;
 
     // Synthetic COM object read: offset 0..7 holds the 64-bit vtable guest VA
@@ -128,7 +122,7 @@ int PSD3D11ComTryRead(PSD3D11ComBridge *b, uint64_t va, void *dst, size_t size) 
         const PSD3D11Object *o = PSD3D11GetObject(b->rt, id);
         if (!o || field + size > 16u) return 0;
         uint64_t obj_words[2] = { vtbl_base + (uint64_t)kind_to_iface(o->kind) * 0x1000ULL, 0ULL };
-        cb_copy(dst, ((const uint8_t *)obj_words) + field, size);
+        ps_copy(dst, ((const uint8_t *)obj_words) + field, size);
         return 1;
     }
 
@@ -141,7 +135,7 @@ int PSD3D11ComTryRead(PSD3D11ComBridge *b, uint64_t va, void *dst, size_t size) 
         uint32_t byte_off = off & 7u;
         if (slot >= 128u || byte_off + size > 8u) return 0;
         uint64_t thunk = PS_D3D11_THUNK_BASE + ((uint64_t)iface << 12) + (uint64_t)slot * 8ULL;
-        cb_copy(dst, ((const uint8_t *)&thunk) + byte_off, size);
+        ps_copy(dst, ((const uint8_t *)&thunk) + byte_off, size);
         return 1;
     }
 
@@ -152,7 +146,7 @@ int PSD3D11ComTryRead(PSD3D11ComBridge *b, uint64_t va, void *dst, size_t size) 
         uint64_t off = rel & 0xffffffULL;
         PSD3D11MappedEntry *e = map_find(b, id);
         if (!e || !e->host_ptr || off + size > e->size) return 0;
-        cb_copy(dst, (const uint8_t *)e->host_ptr + off, size);
+        ps_copy(dst, (const uint8_t *)e->host_ptr + off, size);
         return 1;
     }
 
@@ -167,7 +161,7 @@ int PSD3D11ComTryWrite(PSD3D11ComBridge *b, uint64_t va, const void *src, size_t
         uint64_t off = rel & 0xffffffULL;
         PSD3D11MappedEntry *e = map_find(b, id);
         if (!e || !e->host_ptr || off + size > e->size) return 0;
-        cb_copy((uint8_t *)e->host_ptr + off, src, size);
+        ps_copy((uint8_t *)e->host_ptr + off, src, size);
         return 1;
     }
     return 0;
@@ -177,7 +171,7 @@ int PSD3D11ComTryWrite(PSD3D11ComBridge *b, uint64_t va, const void *src, size_t
 static inline int rd_mem(PSD3D11ComBridge *b, uint64_t va, void *dst, size_t sz) {
     if (!va) return 0;
     if (__builtin_expect(b->direct_host_mem, 1)) {
-        cb_copy(dst, (const void *)(uintptr_t)va, sz);
+        ps_copy(dst, (const void *)(uintptr_t)va, sz);
         return 1;
     }
     if (!b->mem.read_mem) return 0;
@@ -187,7 +181,7 @@ static inline int rd_mem(PSD3D11ComBridge *b, uint64_t va, void *dst, size_t sz)
 static inline int wr_mem(PSD3D11ComBridge *b, uint64_t va, const void *src, size_t sz) {
     if (!va) return 0;
     if (__builtin_expect(b->direct_host_mem, 1)) {
-        cb_copy((void *)(uintptr_t)va, src, sz);
+        ps_copy((void *)(uintptr_t)va, src, sz);
         return 1;
     }
     if (!b->mem.write_mem) return 0;
@@ -222,7 +216,7 @@ static int rd_handle_array(PSD3D11ComBridge *b, uint64_t va, uint32_t count, PSH
         const uint8_t *src = (const uint8_t *)(uintptr_t)va;
         for (uint32_t i = 0; i < count; ++i) {
             uint64_t p;
-            cb_copy(&p, src + (size_t)i * 8u, 8u);
+            ps_copy(&p, src + (size_t)i * 8u, 8u);
             out[i] = PSD3D11ComGuestToHandleEx(b, p);
         }
         return 1;
@@ -285,17 +279,6 @@ typedef struct Win64InputElem {
     uint32_t InputSlotClass;
     uint32_t InstanceDataStepRate;
 } Win64InputElem;
-
-// Win64 ABI DXGI_SWAP_CHAIN_DESC (72 bytes)
-typedef struct Win64SwapChainDesc {
-    uint32_t Width, Height, RefreshNum, RefreshDen, Format, ScanlineOrdering, Scaling;
-    uint32_t SampleCount, SampleQuality;
-    uint32_t BufferUsage, BufferCount;
-    uint32_t _pad0;
-    uint64_t OutputWindow;
-    uint32_t Windowed, SwapEffect, Flags;
-    uint32_t _pad1;
-} Win64SwapChainDesc;
 
 // ---- Direct Imports ----
 int PSD3D11ComCreateDXGIFactory(PSD3D11ComBridge *b, uint64_t regs[16]) {
@@ -386,7 +369,7 @@ static int unpack_win64_view_desc(PSD3D11ComBridge *b, uint32_t slot, uint64_t v
     uint32_t raw[6] = {0};
     size_t bytes = (slot == 9) ? 20u : 24u; // RTV has 5 DWORDs; SRV & DSV have 6 DWORDs
     if (!rd_mem(b, va, raw, bytes)) return 0;
-    cb_zero(out, sizeof(*out));
+    ps_zero(out, sizeof(*out));
     out->Format = raw[0];
     if (slot == 7) { // SRV
         out->ViewDimension = raw[1];
@@ -417,7 +400,7 @@ static int unpack_win64_view_desc(PSD3D11ComBridge *b, uint32_t slot, uint64_t v
 }
 
 static void pack_win64_view_desc(PSObjKind kind, const PSD3D11ViewDesc *v, uint32_t raw[6], size_t *bytes_out) {
-    cb_zero(raw, 24u);
+    ps_zero(raw, 24u);
     raw[0] = v->Format;
     if (kind == PS_OBJ_SRV) {
         raw[1] = v->ViewDimension;
@@ -493,16 +476,11 @@ static int dispatch_dxgi(PSD3D11ComBridge *b, uint32_t iface, uint32_t slot, PSH
             return 1;
         }
         if (slot == 10) { // CreateSwapChain(pDevice, pDesc, ppSwapChain)
-            Win64SwapChainDesc wd;
-            if (!rd_mem(b, regs[PS_X64_R8], &wd, sizeof(wd)) || !regs[PS_X64_R9]) {
+            PSDxgiSwapChainDesc d;
+            if (!rd_mem(b, regs[PS_X64_R8], &d, sizeof(d)) || !regs[PS_X64_R9]) {
                 regs[PS_X64_RAX] = PS_E_INVALIDARG;
                 return 1;
             }
-            PSDxgiSwapChainDesc d = {
-                wd.Width, wd.Height, wd.RefreshNum, wd.RefreshDen, wd.Format, wd.ScanlineOrdering, wd.Scaling,
-                wd.SampleCount, wd.SampleQuality, wd.BufferUsage, wd.BufferCount,
-                wd.OutputWindow, wd.Windowed, wd.SwapEffect, wd.Flags
-            };
             PSHandleId dev = PSD3D11ComGuestToHandleEx(b, regs[PS_X64_RDX]);
             PSHandleId sc = 0;
             uint32_t hr = PSDxgiCreateSwapChain(b->rt, self, dev, &d, &sc);
@@ -521,13 +499,13 @@ static int dispatch_dxgi(PSD3D11ComBridge *b, uint32_t iface, uint32_t slot, PSH
         }
         if (slot == 8) { // GetDesc(DXGI_ADAPTER_DESC*: 304 bytes on x64)
             uint8_t desc[304];
-            cb_zero(desc, sizeof(desc));
+            ps_zero(desc, sizeof(desc));
             // Write L"Apple Metal GPU" as UTF-16LE description
             static const char name[] = "Apple Metal GPU";
             for (size_t i = 0; i < sizeof(name); ++i) desc[i * 2] = (uint8_t)name[i];
             // DedicatedVideoMemory at offset 272 (2 GiB)
             uint64_t vram = 2ULL * 1024ULL * 1024ULL * 1024ULL;
-            cb_copy(desc + 272, &vram, 8);
+            ps_copy(desc + 272, &vram, 8);
             regs[PS_X64_RAX] = wr_mem(b, regs[PS_X64_RDX], desc, sizeof(desc)) ? PS_S_OK : PS_E_INVALIDARG;
             return 1;
         }
@@ -537,13 +515,13 @@ static int dispatch_dxgi(PSD3D11ComBridge *b, uint32_t iface, uint32_t slot, PSH
     if (iface == IFACE_OUTPUT) {
         if (slot == 7) { // GetDesc(DXGI_OUTPUT_DESC*: 96 bytes on x64)
             uint8_t desc[96];
-            cb_zero(desc, sizeof(desc));
+            ps_zero(desc, sizeof(desc));
             static const char name[] = "\\\\.\\DISPLAY1";
             for (size_t i = 0; i < sizeof(name); ++i) desc[i * 2] = (uint8_t)name[i];
             uint32_t rect[4] = { 0, 0, b->rt->display_width, b->rt->display_height };
-            cb_copy(desc + 64, rect, 16);
+            ps_copy(desc + 64, rect, 16);
             uint32_t attached = 1;
-            cb_copy(desc + 80, &attached, 4);
+            ps_copy(desc + 80, &attached, 4);
             regs[PS_X64_RAX] = wr_mem(b, regs[PS_X64_RDX], desc, sizeof(desc)) ? PS_S_OK : PS_E_INVALIDARG;
             return 1;
         }
@@ -628,13 +606,7 @@ static int dispatch_dxgi(PSD3D11ComBridge *b, uint32_t iface, uint32_t slot, PSH
         if (slot == 12) { // GetDesc
             const PSDxgiSwapChainDesc *d = PSD3D11GetSwapChainDesc(b->rt, self);
             if (!d) { regs[PS_X64_RAX] = PS_E_INVALIDARG; return 1; }
-            Win64SwapChainDesc wd;
-            cb_zero(&wd, sizeof(wd));
-            wd.Width = d->Width; wd.Height = d->Height; wd.RefreshNum = d->RefreshNum; wd.RefreshDen = d->RefreshDen;
-            wd.Format = d->Format; wd.SampleCount = d->SampleCount; wd.SampleQuality = d->SampleQuality;
-            wd.BufferUsage = d->BufferUsage; wd.BufferCount = d->BufferCount;
-            wd.OutputWindow = d->OutputWindow; wd.Windowed = d->Windowed; wd.SwapEffect = d->SwapEffect; wd.Flags = d->Flags;
-            regs[PS_X64_RAX] = wr_mem(b, regs[PS_X64_RDX], &wd, sizeof(wd)) ? PS_S_OK : PS_E_INVALIDARG;
+            regs[PS_X64_RAX] = wr_mem(b, regs[PS_X64_RDX], d, sizeof(*d)) ? PS_S_OK : PS_E_INVALIDARG;
             return 1;
         }
         if (slot == 13) { // ResizeBuffers(BufferCount, Width, Height, NewFormat, SwapChainFlags)
@@ -780,54 +752,38 @@ static int dispatch_device(PSD3D11ComBridge *b, uint32_t slot, PSHandleId self, 
                 regs[PS_X64_RAX] = publish_handle(b, regs[PS_X64_R9], hr, id);
                 return 1;
             }
-            case 4: { // CreateTexture1D
-                PSD3D11Tex1DDesc d;
-                if (!rd_mem(b, regs[PS_X64_RDX], &d, sizeof(d)) || !regs[PS_X64_R9]) {
-                    regs[PS_X64_RAX] = PS_E_INVALIDARG; return 1;
-                }
-                if (!d.MipLevels) d.MipLevels=full_mips(d.Width,1,1);
-                PSD3D11SubresourceData local[96];
-                const PSD3D11SubresourceData *data=NULL;
-                if (regs[PS_X64_R8]) {
-                    data=texture_data(b,regs[PS_X64_R8],d.Width,1,1,d.Format,d.MipLevels,d.ArraySize,local,96);
-                    if (!data) { regs[PS_X64_RAX]=PS_E_INVALIDARG; return 1; }
-                }
-                PSHandleId id=0;
-                uint32_t hr=PSD3D11CreateTexture1D(b->rt,self,&d,data,&id);
-                regs[PS_X64_RAX] = publish_handle(b, regs[PS_X64_R9], hr, id);
-                return 1;
-            }
-            case 5: { // CreateTexture2D
-                PSD3D11Tex2DDesc d;
-                if (!rd_mem(b, regs[PS_X64_RDX], &d, sizeof(d)) || !regs[PS_X64_R9]) {
-                    regs[PS_X64_RAX] = PS_E_INVALIDARG; return 1;
-                }
-                if (!d.MipLevels) d.MipLevels=full_mips(d.Width,d.Height,1);
-                PSD3D11SubresourceData local[96];
-                const PSD3D11SubresourceData *data=NULL;
-                if (regs[PS_X64_R8]) {
-                    data=texture_data(b,regs[PS_X64_R8],d.Width,d.Height,1,d.Format,d.MipLevels,d.ArraySize,local,96);
-                    if (!data) { regs[PS_X64_RAX]=PS_E_INVALIDARG; return 1; }
-                }
-                PSHandleId id=0;
-                uint32_t hr=PSD3D11CreateTexture2D(b->rt,self,&d,data,&id);
-                regs[PS_X64_RAX] = publish_handle(b, regs[PS_X64_R9], hr, id);
-                return 1;
-            }
+            case 4: // CreateTexture1D
+            case 5: // CreateTexture2D
             case 6: { // CreateTexture3D
-                PSD3D11Tex3DDesc d;
-                if (!rd_mem(b, regs[PS_X64_RDX], &d, sizeof(d)) || !regs[PS_X64_R9]) {
+                union {
+                    PSD3D11Tex1DDesc d1;
+                    PSD3D11Tex2DDesc d2;
+                    PSD3D11Tex3DDesc d3;
+                } u;
+                size_t dsz = (slot == 4) ? sizeof(u.d1) : (slot == 5) ? sizeof(u.d2) : sizeof(u.d3);
+                if (!rd_mem(b, regs[PS_X64_RDX], &u, dsz) || !regs[PS_X64_R9]) {
                     regs[PS_X64_RAX] = PS_E_INVALIDARG; return 1;
                 }
-                if (!d.MipLevels) d.MipLevels=full_mips(d.Width,d.Height,d.Depth);
-                PSD3D11SubresourceData local[96];
-                const PSD3D11SubresourceData *data=NULL;
-                if (regs[PS_X64_R8]) {
-                    data=texture_data(b,regs[PS_X64_R8],d.Width,d.Height,d.Depth,d.Format,d.MipLevels,1,local,96);
-                    if (!data) { regs[PS_X64_RAX]=PS_E_INVALIDARG; return 1; }
+                unsigned w, h, dep, fmt, slices;
+                uint32_t *mips;
+                if (slot == 4) {
+                    w = u.d1.Width; h = 1; dep = 1; fmt = u.d1.Format; mips = &u.d1.MipLevels; slices = u.d1.ArraySize;
+                } else if (slot == 5) {
+                    w = u.d2.Width; h = u.d2.Height; dep = 1; fmt = u.d2.Format; mips = &u.d2.MipLevels; slices = u.d2.ArraySize;
+                } else {
+                    w = u.d3.Width; h = u.d3.Height; dep = u.d3.Depth; fmt = u.d3.Format; mips = &u.d3.MipLevels; slices = 1;
                 }
-                PSHandleId id=0;
-                uint32_t hr=PSD3D11CreateTexture3D(b->rt,self,&d,data,&id);
+                if (!*mips) *mips = full_mips(w, h, dep);
+                PSD3D11SubresourceData local[96];
+                const PSD3D11SubresourceData *data = NULL;
+                if (regs[PS_X64_R8]) {
+                    data = texture_data(b, regs[PS_X64_R8], w, h, dep, fmt, *mips, slices, local, 96);
+                    if (!data) { regs[PS_X64_RAX] = PS_E_INVALIDARG; return 1; }
+                }
+                PSHandleId id = 0;
+                uint32_t hr = (slot == 4) ? PSD3D11CreateTexture1D(b->rt, self, &u.d1, data, &id) :
+                              (slot == 5) ? PSD3D11CreateTexture2D(b->rt, self, &u.d2, data, &id) :
+                                            PSD3D11CreateTexture3D(b->rt, self, &u.d3, data, &id);
                 regs[PS_X64_RAX] = publish_handle(b, regs[PS_X64_R9], hr, id);
                 return 1;
             }
@@ -855,7 +811,7 @@ static int dispatch_device(PSD3D11ComBridge *b, uint32_t slot, PSHandleId self, 
                 uint32_t cnt = (uint32_t)regs[PS_X64_R8];
                 if (!stack_arg(b, regs, 6, &pp_out) || cnt > 16) { regs[PS_X64_RAX] = PS_E_INVALIDARG; return 1; }
                 PSD3D11InputLayoutDesc ild;
-                cb_zero(&ild, sizeof(ild));
+                ps_zero(&ild, sizeof(ild));
                 ild.Count = cnt;
                 for (uint32_t i = 0; i < cnt; ++i) {
                     Win64InputElem we;
@@ -903,35 +859,26 @@ static int dispatch_device(PSD3D11ComBridge *b, uint32_t slot, PSHandleId self, 
                 regs[PS_X64_RAX] = publish_handle(b, pp_sh, hr, id);
                 return 1;
             }
-            case 20: { // CreateBlendState
-                PSD3D11BlendDesc d;
-                if (!rd_mem(b, regs[PS_X64_RDX], &d, sizeof(d)) || !regs[PS_X64_R8]) { regs[PS_X64_RAX] = PS_E_INVALIDARG; return 1; }
-                PSHandleId id = 0;
-                uint32_t hr = PSD3D11CreateBlendState(b->rt, self, &d, &id);
-                regs[PS_X64_RAX] = publish_handle(b, regs[PS_X64_R8], hr, id);
-                return 1;
-            }
-            case 21: { // CreateDepthStencilState
-                PSD3D11DepthStencilDesc d;
-                if (!rd_mem(b, regs[PS_X64_RDX], &d, sizeof(d)) || !regs[PS_X64_R8]) { regs[PS_X64_RAX] = PS_E_INVALIDARG; return 1; }
-                PSHandleId id = 0;
-                uint32_t hr = PSD3D11CreateDepthStencilState(b->rt, self, &d, &id);
-                regs[PS_X64_RAX] = publish_handle(b, regs[PS_X64_R8], hr, id);
-                return 1;
-            }
-            case 22: { // CreateRasterizerState
-                PSD3D11RasterizerDesc d;
-                if (!rd_mem(b, regs[PS_X64_RDX], &d, sizeof(d)) || !regs[PS_X64_R8]) { regs[PS_X64_RAX] = PS_E_INVALIDARG; return 1; }
-                PSHandleId id = 0;
-                uint32_t hr = PSD3D11CreateRasterizerState(b->rt, self, &d, &id);
-                regs[PS_X64_RAX] = publish_handle(b, regs[PS_X64_R8], hr, id);
-                return 1;
-            }
+            case 20: // CreateBlendState
+            case 21: // CreateDepthStencilState
+            case 22: // CreateRasterizerState
             case 23: { // CreateSamplerState
-                PSD3D11SamplerDesc d;
-                if (!rd_mem(b, regs[PS_X64_RDX], &d, sizeof(d)) || !regs[PS_X64_R8]) { regs[PS_X64_RAX] = PS_E_INVALIDARG; return 1; }
+                union {
+                    PSD3D11BlendDesc        blend;
+                    PSD3D11DepthStencilDesc ds;
+                    PSD3D11RasterizerDesc   rs;
+                    PSD3D11SamplerDesc      samp;
+                } d;
+                size_t sz = (slot == 20) ? sizeof(d.blend) : (slot == 21) ? sizeof(d.ds) :
+                            (slot == 22) ? sizeof(d.rs)    : sizeof(d.samp);
+                if (!rd_mem(b, regs[PS_X64_RDX], &d, sz) || !regs[PS_X64_R8]) {
+                    regs[PS_X64_RAX] = PS_E_INVALIDARG; return 1;
+                }
                 PSHandleId id = 0;
-                uint32_t hr = PSD3D11CreateSamplerState(b->rt, self, &d, &id);
+                uint32_t hr = (slot == 20) ? PSD3D11CreateBlendState(b->rt, self, &d.blend, &id) :
+                              (slot == 21) ? PSD3D11CreateDepthStencilState(b->rt, self, &d.ds, &id) :
+                              (slot == 22) ? PSD3D11CreateRasterizerState(b->rt, self, &d.rs, &id) :
+                                             PSD3D11CreateSamplerState(b->rt, self, &d.samp, &id);
                 regs[PS_X64_RAX] = publish_handle(b, regs[PS_X64_R8], hr, id);
                 return 1;
             }
@@ -962,9 +909,9 @@ static int dispatch_device(PSD3D11ComBridge *b, uint32_t slot, PSHandleId self, 
             case 33: { // CheckFeatureSupport
                 uint32_t sz = (uint32_t)regs[PS_X64_R9];
                 if (b->direct_host_mem) {
-                    if (regs[PS_X64_R8] && sz) cb_zero((void *)(uintptr_t)regs[PS_X64_R8], sz);
+                    if (regs[PS_X64_R8] && sz) ps_zero((void *)(uintptr_t)regs[PS_X64_R8], sz);
                 } else if (sz <= sizeof(b->scratch)) {
-                    cb_zero(b->scratch, sz);
+                    ps_zero(b->scratch, sz);
                     wr_mem(b, regs[PS_X64_R8], b->scratch, sz);
                 }
                 regs[PS_X64_RAX] = PS_S_OK;
@@ -1147,34 +1094,25 @@ static int dispatch_context(PSD3D11ComBridge *b, uint32_t slot, PSHandleId self,
             case 43: // RSSetState
                 PSD3D11CtxRSSetState(b->rt, self, PSD3D11ComGuestToHandleEx(b, regs[PS_X64_RDX]));
                 regs[PS_X64_RAX] = 0; return 1;
-            case 44: { // RSSetViewports(NumViewports, pViewports)
-                uint32_t n = (uint32_t)regs[PS_X64_RDX];
-                if (n > 8) n = 8;
-                uint64_t va = regs[PS_X64_R8];
-                if (!n) {
-                    PSD3D11CtxRSSetViewports(b->rt, self, 0, NULL);
-                } else if (__builtin_expect(b->direct_host_mem && va && (va & 3ULL) == 0, 1)) {
-                    PSD3D11CtxRSSetViewports(b->rt, self, n, (const PSD3D11Viewport *)(uintptr_t)va);
-                } else {
-                    PSD3D11Viewport vps[8];
-                    if (va && rd_mem(b, va, vps, (size_t)n * sizeof(PSD3D11Viewport)))
-                        PSD3D11CtxRSSetViewports(b->rt, self, n, vps);
-                }
-                regs[PS_X64_RAX] = 0; return 1;
-            }
+            case 44: // RSSetViewports(NumViewports, pViewports)
             case 45: { // RSSetScissorRects(NumRects, pRects)
                 uint32_t n = (uint32_t)regs[PS_X64_RDX];
                 if (n > 8) n = 8;
                 uint64_t va = regs[PS_X64_R8];
-                if (!n) {
-                    PSD3D11CtxRSSetScissorRects(b->rt, self, 0, NULL);
-                } else if (__builtin_expect(b->direct_host_mem && va && (va & 3ULL) == 0, 1)) {
-                    PSD3D11CtxRSSetScissorRects(b->rt, self, n, (const PSD3D11Rect *)(uintptr_t)va);
-                } else {
-                    PSD3D11Rect rs[8];
-                    if (va && rd_mem(b, va, rs, (size_t)n * sizeof(PSD3D11Rect)))
-                        PSD3D11CtxRSSetScissorRects(b->rt, self, n, rs);
+                size_t elem_sz = (slot == 44) ? sizeof(PSD3D11Viewport) : sizeof(PSD3D11Rect);
+                union { PSD3D11Viewport vps[8]; PSD3D11Rect rs[8]; } tmp;
+                const void *ptr = NULL;
+                if (n) {
+                    if (__builtin_expect(b->direct_host_mem && va && (va & 3ULL) == 0, 1)) {
+                        ptr = (const void *)(uintptr_t)va;
+                    } else if (va && rd_mem(b, va, &tmp, (size_t)n * elem_sz)) {
+                        ptr = &tmp;
+                    } else {
+                        regs[PS_X64_RAX] = 0; return 1;
+                    }
                 }
+                if (slot == 44) PSD3D11CtxRSSetViewports(b->rt, self, n, (const PSD3D11Viewport *)ptr);
+                else            PSD3D11CtxRSSetScissorRects(b->rt, self, n, (const PSD3D11Rect *)ptr);
                 regs[PS_X64_RAX] = 0; return 1;
             }
             case 47: // CopyResource(pDst, pSrc)
@@ -1244,7 +1182,7 @@ static int dispatch_context(PSD3D11ComBridge *b, uint32_t slot, PSHandleId self,
             }
             case 53: { // ClearDepthStencilView(pDSV, ClearFlags, Depth (XMM3), Stencil)
                 float depth = 1.0f;
-                cb_copy(&depth, &xmm3_f32_bits, 4);
+                ps_copy(&depth, &xmm3_f32_bits, 4);
                 uint64_t stencil = 0;
                 stack_arg(b, regs, 5, &stencil);
                 PSD3D11CtxClearDSV(b->rt, self, PSD3D11ComGuestToHandleEx(b, regs[PS_X64_RDX]),

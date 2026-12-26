@@ -5,19 +5,6 @@
 #include "recomp_ios.h"
 #endif
 
-#if !__has_include(<UIKit/UIKit.h>)
-@interface NSArray (PSGamepad)
-@property(readonly) NSUInteger count;
-- (id)objectAtIndex:(NSUInteger)index;
-@end
-
-@interface NSSet : NSObject
-- (id)anyObject;
-- (BOOL)containsObject:(id)anObject;
-- (NSArray *)allObjects;
-@end
-#endif
-
 #if __has_include(<GameController/GameController.h>)
 #import <GameController/GameController.h>
 #else
@@ -78,7 +65,14 @@ enum {
     PS_PAD_Y      = 0x8000,
 };
 
-enum { PS_BTN_COUNT = 16, PS_MAX_TOUCHES = 10 };
+enum {
+    PS_BTN_UP = 0, PS_BTN_DOWN, PS_BTN_LEFT, PS_BTN_RIGHT,
+    PS_BTN_A, PS_BTN_B, PS_BTN_X, PS_BTN_Y,
+    PS_BTN_LB, PS_BTN_RB, PS_BTN_LT, PS_BTN_RT,
+    PS_BTN_BACK, PS_BTN_START, PS_BTN_L3, PS_BTN_R3,
+    PS_BTN_COUNT,
+    PS_MAX_TOUCHES = 10,
+};
 
 static const struct {
     const char *label;
@@ -104,9 +98,8 @@ static const struct {
     { "R3",    0,               PS_PAD_R3,    0 },
 };
 
-static BOOL pointInRectPad(CGPoint p, CGRect r, double pad) {
-    return p.x >= r.origin.x - pad && p.x <= r.origin.x + r.size.width + pad &&
-           p.y >= r.origin.y - pad && p.y <= r.origin.y + r.size.height + pad;
+static CGRect psExpandRect(CGRect r, double pad) {
+    return pad ? PSBox(r.origin.x - pad, r.origin.y - pad, r.size.width + 2.0 * pad, r.size.height + 2.0 * pad) : r;
 }
 
 #ifdef PS_AOT
@@ -339,7 +332,7 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
     NSArray *controllers = [GCController controllers];
     GCController *first = nil;
     for (NSUInteger i = 0; i < controllers.count; ++i) {
-        GCController *controller = [controllers objectAtIndex:i];
+        GCController *controller = controllers[i];
         if (!controller.extendedGamepad) continue;
         if (controller == _boundController) return controller;
         if (!first) first = controller;
@@ -401,37 +394,33 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
-- (int)buttonIndexAtPoint:(CGPoint)pt current:(int)curIdx {
-    if (_touchLayer.hidden) return -1;
-    // 1) Check exact button rects first (closest center wins if touching a seam).
+- (int)closestButtonToPoint:(CGPoint)pt pad:(double)pad {
     int best = -1;
     double bestDist2 = 1e18;
     for (int i = 0; i < PS_BTN_COUNT; i++) {
         CGRect f = _btns[i].frame;
-        if (!pointInRectPad(pt, f, 0.0)) continue;
-        double cx = f.origin.x + f.size.width * 0.5;
-        double cy = f.origin.y + f.size.height * 0.5;
-        double d2 = (pt.x - cx) * (pt.x - cx) + (pt.y - cy) * (pt.y - cy);
+        if (!PSPointInRect(pt, psExpandRect(f, pad))) continue;
+        double dx = pt.x - (f.origin.x + f.size.width * 0.5);
+        double dy = pt.y - (f.origin.y + f.size.height * 0.5);
+        double d2 = dx * dx + dy * dy;
         if (d2 < bestDist2) { bestDist2 = d2; best = i; }
     }
+    return best;
+}
+
+- (int)buttonIndexAtPoint:(CGPoint)pt current:(int)curIdx {
+    if (_touchLayer.hidden) return -1;
+    // 1) Check exact button rects first (closest center wins if touching a seam).
+    int best = [self closestButtonToPoint:pt pad:0.0];
     if (best >= 0) return best;
 
     // 2) Small hysteresis margin for the currently held button so thumb wobble during
     //    a sprint/block hold doesn't drop the press unless the thumb genuinely leaves.
-    if (curIdx >= 0 && curIdx < PS_BTN_COUNT && pointInRectPad(pt, _btns[curIdx].frame, 10.0)) {
+    if (curIdx >= 0 && curIdx < PS_BTN_COUNT && PSPointInRect(pt, psExpandRect(_btns[curIdx].frame, 10.0)))
         return curIdx;
-    }
 
     // 3) Modest outer touch slop for initial/rolled presses near a button edge.
-    for (int i = 0; i < PS_BTN_COUNT; i++) {
-        CGRect f = _btns[i].frame;
-        if (!pointInRectPad(pt, f, 6.0)) continue;
-        double cx = f.origin.x + f.size.width * 0.5;
-        double cy = f.origin.y + f.size.height * 0.5;
-        double d2 = (pt.x - cx) * (pt.x - cx) + (pt.y - cy) * (pt.y - cy);
-        if (d2 < bestDist2) { bestDist2 = d2; best = i; }
-    }
-    return best;
+    return [self closestButtonToPoint:pt pad:6.0];
 }
 
 // Pass touches on empty regions through to any underlying views instead of swallowing them.
@@ -466,59 +455,53 @@ static void pickStick(float tx, float ty, float hx, float hy, float *ox, float *
     }
 }
 
+- (void)forEachTouch:(NSSet *)touches perform:(void (^)(UITouch *t))body {
+    NSArray *list = [touches allObjects];
+    for (NSUInteger k = 0; k < list.count; k++) body(list[k]);
+    [self syncTouchButtons];
+}
+
 - (void)touchesBegan:(NSSet *)touches withEvent:(id)event {
     (void)event;
-    NSArray *list = [touches allObjects];
-    NSUInteger count = list.count;
-    for (NSUInteger k = 0; k < count; k++) {
-        UITouch *t = [list objectAtIndex:k];
-        int idx = [self buttonIndexAtPoint:[t locationInView:_touchLayer] current:-1];
-        if (idx < 0) continue;
+    [self forEachTouch:touches perform:^(UITouch *t) {
+        int idx = [self buttonIndexAtPoint:[t locationInView:self->_touchLayer] current:-1];
+        if (idx < 0) return;
         for (unsigned s = 0; s < PS_MAX_TOUCHES; s++) {
-            if (!_touchIds[s]) {
-                _touchIds[s] = t;
-                _touchBtn[s] = (int8_t)idx;
-                PSHapticImpact(idx >= 8 ? PSImpactMedium : PSImpactLight);
+            if (!self->_touchIds[s]) {
+                self->_touchIds[s] = t;
+                self->_touchBtn[s] = (int8_t)idx;
+                PSHapticImpact(idx >= PS_BTN_LB ? PSImpactMedium : PSImpactLight);
                 break;
             }
         }
-    }
-    [self syncTouchButtons];
+    }];
 }
 
 - (void)touchesMoved:(NSSet *)touches withEvent:(id)event {
     (void)event;
-    NSArray *list = [touches allObjects];
-    NSUInteger count = list.count;
-    for (NSUInteger k = 0; k < count; k++) {
-        UITouch *t = [list objectAtIndex:k];
+    [self forEachTouch:touches perform:^(UITouch *t) {
         for (unsigned s = 0; s < PS_MAX_TOUCHES; s++) {
-            if (_touchIds[s] != t) continue;
-            int prev = _touchBtn[s];
-            int next = [self buttonIndexAtPoint:[t locationInView:_touchLayer] current:prev];
+            if (self->_touchIds[s] != t) continue;
+            int prev = self->_touchBtn[s];
+            int next = [self buttonIndexAtPoint:[t locationInView:self->_touchLayer] current:prev];
             if (next != prev) {
-                _touchBtn[s] = (int8_t)next;
-                if (next >= 0) PSHapticImpact(next >= 8 ? PSImpactMedium : PSImpactLight);
+                self->_touchBtn[s] = (int8_t)next;
+                if (next >= 0) PSHapticImpact(next >= PS_BTN_LB ? PSImpactMedium : PSImpactLight);
             }
             break;
         }
-    }
-    [self syncTouchButtons];
+    }];
 }
 
 - (void)finishTouches:(NSSet *)touches {
-    NSArray *list = [touches allObjects];
-    NSUInteger count = list.count;
-    for (NSUInteger k = 0; k < count; k++) {
-        UITouch *t = [list objectAtIndex:k];
+    [self forEachTouch:touches perform:^(UITouch *t) {
         for (unsigned s = 0; s < PS_MAX_TOUCHES; s++) {
-            if (_touchIds[s] == t) {
-                _touchIds[s] = nil;
-                _touchBtn[s] = -1;
+            if (self->_touchIds[s] == t) {
+                self->_touchIds[s] = nil;
+                self->_touchBtn[s] = -1;
             }
         }
-    }
-    [self syncTouchButtons];
+    }];
 }
 
 - (void)touchesEnded:(NSSet *)touches withEvent:(id)event {
@@ -638,36 +621,36 @@ static void layoutDiamond(UIButton *top, UIButton *bot, UIButton *left, UIButton
         // Row 0: LB, LT | BACK, START | RT, RB
         double shW = w < 380 ? 50.0 : 56.0;
         double midW = w < 380 ? 58.0 : 64.0;
-        _btns[8].frame  = (CGRect){{left, row0Top}, {shW, shH}};                                  // LB
-        _btns[10].frame = (CGRect){{left + shW + gap, row0Top}, {shW, shH}};                      // LT
-        _btns[12].frame = (CGRect){{w * 0.5 - midW - 4.0, row0Top}, {midW, shH}};                 // BACK
-        _btns[13].frame = (CGRect){{w * 0.5 + 4.0, row0Top}, {midW, shH}};                        // START
-        _btns[11].frame = (CGRect){{right - 2.0 * shW - gap, row0Top}, {shW, shH}};               // RT
-        _btns[9].frame  = (CGRect){{right - shW, row0Top}, {shW, shH}};                           // RB
+        _btns[PS_BTN_LB].frame    = PSBox(left, row0Top, shW, shH);
+        _btns[PS_BTN_LT].frame    = PSBox(left + shW + gap, row0Top, shW, shH);
+        _btns[PS_BTN_BACK].frame  = PSBox(w * 0.5 - midW - 4.0, row0Top, midW, shH);
+        _btns[PS_BTN_START].frame = PSBox(w * 0.5 + 4.0, row0Top, midW, shH);
+        _btns[PS_BTN_RT].frame    = PSBox(right - 2.0 * shW - gap, row0Top, shW, shH);
+        _btns[PS_BTN_RB].frame    = PSBox(right - shW, row0Top, shW, shH);
 
         // Row 1: Left Analog Stick (movement) on left, Face Buttons (A/B/X/Y) on right
         double lStickY = row1Top + (row1H - stick) * 0.5;
-        [_leftStick layoutStick:(CGRect){{left + 4.0, lStickY}, {stick, stick}}];
+        [_leftStick layoutStick:PSBox(left + 4.0, lStickY, stick, stick)];
 
         double step = fs * 0.90;
         double fcx = right - step - fs * 0.5 - 4.0;
         double fcy = row1Top + row1H * 0.5;
-        layoutDiamond(_btns[7], _btns[4], _btns[6], _btns[5], fcx, fcy, step, fs);
+        layoutDiamond(_btns[PS_BTN_Y], _btns[PS_BTN_A], _btns[PS_BTN_X], _btns[PS_BTN_B], fcx, fcy, step, fs);
 
         // Row 2: D-pad on left, L3/R3 center, Right Analog Stick (camera) on right
         double dstep = ds * 0.96;
         double dcx = left + dstep + ds * 0.5 + 2.0;
         double dcy = row2Top + row2H * 0.5;
-        layoutDiamond(_btns[0], _btns[1], _btns[2], _btns[3], dcx, dcy, dstep, ds);
+        layoutDiamond(_btns[PS_BTN_UP], _btns[PS_BTN_DOWN], _btns[PS_BTN_LEFT], _btns[PS_BTN_RIGHT], dcx, dcy, dstep, ds);
 
         double rStickY = row2Top + (row2H - stick) * 0.5;
-        [_rightStick layoutStick:(CGRect){{right - stick - 4.0, rStickY}, {stick, stick}}];
+        [_rightStick layoutStick:PSBox(right - stick - 4.0, rStickY, stick, stick)];
 
         double lrW = 50.0, lrH = 34.0;
         double midX = (dcx + dstep + ds * 0.5 + right - stick - 4.0) * 0.5;
         double midY = row2Top + row2H * 0.5;
-        _btns[14].frame = (CGRect){{midX - lrW * 0.5, midY - lrH - 6.0}, {lrW, lrH}};             // L3
-        _btns[15].frame = (CGRect){{midX - lrW * 0.5, midY + 6.0}, {lrW, lrH}};                   // R3
+        _btns[PS_BTN_L3].frame = PSBox(midX - lrW * 0.5, midY - lrH - 6.0, lrW, lrH);
+        _btns[PS_BTN_R3].frame = PSBox(midX - lrW * 0.5, midY + 6.0, lrW, lrH);
     } else {
         // Landscape layout: zero-overlap thumb zones on both flanks, unobstructed 16:9 center.
         BOOL compactH = h < 390.0;
@@ -679,35 +662,35 @@ static void layoutDiamond(UIButton *top, UIButton *bot, UIButton *left, UIButton
         double shY    = safe.top + 12.0;
 
         // Top shoulders & triggers
-        _btns[8].frame  = (CGRect){{left, shY}, {shW, shH}};                                      // LB
-        _btns[10].frame = (CGRect){{left + shW + gap, shY}, {shW, shH}};                          // LT
-        _btns[9].frame  = (CGRect){{right - shW, shY}, {shW, shH}};                               // RB
-        _btns[11].frame = (CGRect){{right - 2.0 * shW - gap, shY}, {shW, shH}};                   // RT
+        _btns[PS_BTN_LB].frame = PSBox(left, shY, shW, shH);
+        _btns[PS_BTN_LT].frame = PSBox(left + shW + gap, shY, shW, shH);
+        _btns[PS_BTN_RB].frame = PSBox(right - shW, shY, shW, shH);
+        _btns[PS_BTN_RT].frame = PSBox(right - 2.0 * shW - gap, shY, shW, shH);
 
         // Left flank: D-pad upper-left, Left Analog Stick (movement) lower-left
         double dstep = ds * 0.94;
         double dcx = left + dstep + ds * 0.5 + 2.0;
         double dcy = shY + shH + 12.0 + dstep + ds * 0.5;
-        layoutDiamond(_btns[0], _btns[1], _btns[2], _btns[3], dcx, dcy, dstep, ds);
+        layoutDiamond(_btns[PS_BTN_UP], _btns[PS_BTN_DOWN], _btns[PS_BTN_LEFT], _btns[PS_BTN_RIGHT], dcx, dcy, dstep, ds);
 
-        [_leftStick layoutStick:(CGRect){{left + 4.0, bottom - stick - 8.0}, {stick, stick}}];
+        [_leftStick layoutStick:PSBox(left + 4.0, bottom - stick - 8.0, stick, stick)];
 
         // Right flank: Face Diamond (A/B/X/Y) upper-right, Right Analog Stick (camera) lower-right
         double fstep = fs * 0.86;
         double fcx = right - fstep - fs * 0.5 - 4.0;
         double fcy = shY + shH + 10.0 + fstep + fs * 0.5;
-        layoutDiamond(_btns[7], _btns[4], _btns[6], _btns[5], fcx, fcy, fstep, fs);
+        layoutDiamond(_btns[PS_BTN_Y], _btns[PS_BTN_A], _btns[PS_BTN_X], _btns[PS_BTN_B], fcx, fcy, fstep, fs);
 
-        [_rightStick layoutStick:(CGRect){{right - rstick - 6.0, bottom - rstick - 6.0}, {rstick, rstick}}];
+        [_rightStick layoutStick:PSBox(right - rstick - 6.0, bottom - rstick - 6.0, rstick, rstick)];
 
         // Bottom center pill row: L3, BACK, START, R3
         double midW = 54.0, midH = 30.0, midY = bottom - midH;
         double span = 4.0 * midW + 3.0 * 8.0;
         double mx = (w - span) * 0.5;
-        _btns[14].frame = (CGRect){{mx, midY}, {midW, midH}};                                     // L3
-        _btns[12].frame = (CGRect){{mx + midW + 8.0, midY}, {midW, midH}};                        // BACK
-        _btns[13].frame = (CGRect){{mx + 2.0 * (midW + 8.0), midY}, {midW, midH}};                // START
-        _btns[15].frame = (CGRect){{mx + 3.0 * (midW + 8.0), midY}, {midW, midH}};                // R3
+        _btns[PS_BTN_L3].frame    = PSBox(mx, midY, midW, midH);
+        _btns[PS_BTN_BACK].frame  = PSBox(mx + midW + 8.0, midY, midW, midH);
+        _btns[PS_BTN_START].frame = PSBox(mx + 2.0 * (midW + 8.0), midY, midW, midH);
+        _btns[PS_BTN_R3].frame    = PSBox(mx + 3.0 * (midW + 8.0), midY, midW, midH);
     }
 }
 
