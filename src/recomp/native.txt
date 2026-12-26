@@ -1,5 +1,25 @@
-# Native C replacements for Arxan-obfuscated MSVC CRT primitives in DarkSoulsII.exe.
+# Native C replacements for MSVC CRT, libm, and engine primitives in DarkSoulsII.exe.
 # Format: <hex_addr> <native_c_function>
 140c2c9e0 ps_native_security_check_cookie
 140c2d1d0 ps_native_memmove
 140c2df70 ps_native_memset
+140c2d080 ps_native_sqrtf
+140c2ca00 ps_native_cosf
+140c2cd00 ps_native_sinf
+140c30068 ps_native_floorf
+140c30138 ps_native_fmodf
+140c31248 ps_native_atan2f
+140c31df8 ps_native_tanf
+140c2f7e4 ps_native_acosf
+140c399b0 ps_native_floor
+140c2e230 ps_native_powf
+140c369f0 ps_native_pow
+140c316d0 ps_native_asinf
+140c30900 ps_native_ceil
+140c32530 ps_native_sqrt
+140c35498 ps_native_atanf
+140c2fe80 ps_native_expf
+140c356d8 ps_native_ceilf
+140c31930 ps_native_logf
+140c32270 ps_native_log
+140889960 ps_native_win32_event_wait

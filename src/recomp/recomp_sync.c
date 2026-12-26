@@ -288,7 +288,7 @@ void ps_stub_CreateEventExW(CPU *c) {
     ps_mutex_lock(&g_sync_lock);
     uint64_t h = ps_alloc_handle_locked(H_EVENT);
     GuestHandle *gh = ps_get_handle_locked(h);
-    if (gh) { gh->manual_reset = (flags & 1) != 0; gh->signaled = (flags & 2) != 0; }
+    if (gh) ps_event_init_locked(gh, (flags & 1) != 0, (flags & 2) != 0);
     ps_mutex_unlock(&g_sync_lock);
     c->rax = h;
 }
@@ -310,6 +310,9 @@ static inline void ps_coop_yield(PSRecompThreadState *ts) {
         sched_yield();
         return;
     }
+#ifdef __APPLE__
+    ++ts->cpu_usage.yields;
+#endif
     uint16_t s = ++ts->yield_streak;
     if (s < 4u) {
         sched_yield();
@@ -339,6 +342,9 @@ void I_kernel32_dll_Sleep(CPU *c) {
         return;
     }
     if (ts) ts->yield_streak = 0;
+#ifdef __APPLE__
+    if (ts) ++ts->cpu_usage.sleeps;
+#endif
     uint32_t tid = cur_tid(c);
     int is_focus = (tid == atomic_load_explicit(&g_perf_focus_tid, memory_order_relaxed));
     uint64_t t0 = 0;
@@ -500,9 +506,10 @@ void I_kernel32_dll_TlsFree(CPU *c) {
 // ---------------- Events, Mutexes, Semaphores, Waits ----------------
 
 static int handle_is_ready_locked(GuestHandle *gh, uint32_t tid) {
-    if (!gh) return 1;
+    if (!gh) return 0;
     switch (gh->kind) {
     case H_EVENT:
+        return ps_event_is_signaled(gh);
     case H_THREAD:
         return gh->signaled != 0;
     case H_SEMA:
@@ -518,7 +525,7 @@ static void handle_acquire_locked(GuestHandle *gh, uint32_t tid) {
     if (!gh) return;
     switch (gh->kind) {
     case H_EVENT:
-        if (!gh->manual_reset) gh->signaled = 0;
+        if (!gh->manual_reset) ps_event_reset_locked(gh);
         break;
     case H_SEMA:
         if (gh->sema_count > 0) gh->sema_count--;
@@ -544,16 +551,24 @@ typedef struct PendingWait {
 } PendingWait;
 static PendingWait *pending_waits;
 static PendingWait **wait_tail = &pending_waits;
+static _Atomic uint32_t g_wait_all_count;
 
 static int try_wait_locked(PendingWait *w) {
     for (uint32_t i = 0; i < w->count; ++i) {
         GuestHandle *gh = ps_get_handle_locked(w->handles[i]);
-        if (!handle_is_ready_locked(gh, w->tid)) {
-            if (w->all) return 0;
-        } else if (!w->all) {
-            handle_acquire_locked(gh, w->tid);
-            w->result = i;
-            return 1;
+        if (!w->all) {
+            if (gh && gh->kind == H_EVENT) {
+                if (ps_event_try_acquire(gh)) {
+                    w->result = i;
+                    return 1;
+                }
+            } else if (handle_is_ready_locked(gh, w->tid)) {
+                handle_acquire_locked(gh, w->tid);
+                w->result = i;
+                return 1;
+            }
+        } else if (!handle_is_ready_locked(gh, w->tid)) {
+            return 0;
         }
     }
     if (!w->all) return 0;
@@ -583,13 +598,62 @@ unsigned ps_notify_handle_collect_locked(uint64_t handle, PSCond *out[PS_WAKE_BA
 }
 
 static uint32_t wait_handles_impl(uint32_t count, const uint64_t *hs, int wait_all, uint32_t timeout_ms,
-                                  PSRecompThreadState *ts, uint32_t tid, uint64_t fn) {
+                                  PSRecompThreadState *ts, uint32_t tid, uint64_t fn, uint64_t ret_pc) {
     if (count == 0 || count > 64) return 0xffffffffu;
+#ifdef __APPLE__
+    if (ts) {
+        if (timeout_ms) ++ts->cpu_usage.waits;
+        else ++ts->cpu_usage.polls;
+    }
+#endif
+    // Lock-free fast path for signaled single-event waits (covers both manual-reset
+    // and uncontended auto-reset events without touching the global g_sync_lock).
+    if (count == 1 && !atomic_load_explicit(&g_wait_all_count, memory_order_acquire) &&
+        hs[0] >= HANDLE_BASE && !((hs[0] - HANDLE_BASE) & 3ULL)) {
+        uint64_t idx = (hs[0] - HANDLE_BASE) >> 2;
+        if (idx > 0 && idx < MAX_HANDLES && ps_event_try_acquire(&g_handles[idx])) {
+#ifdef __APPLE__
+            if (ts && timeout_ms) {
+                ++ts->cpu_usage.imm_waits;
+                ts->cpu_usage.wait_fn = fn;
+                ts->cpu_usage.wait_ret = ret_pc;
+                ts->cpu_usage.wait_h = (uint32_t)hs[0];
+                ts->cpu_usage.wait_kind = (uint32_t)H_EVENT;
+            }
+#else
+            (void)ret_pc;
+#endif
+            return 0u;
+        }
+    }
     PendingWait w = {.handles=hs, .count=count, .tid=tid, .result=0x102u, .all=wait_all};
     uint64_t wait_t0 = 0;
     uint64_t last_now = 0;
+    if (wait_all) atomic_fetch_add_explicit(&g_wait_all_count, 1u, memory_order_acq_rel);
     ps_mutex_lock(&g_sync_lock);
-    if (!try_wait_locked(&w) && timeout_ms) {
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!ps_get_handle_locked(hs[i])) {
+            ps_mutex_unlock(&g_sync_lock);
+            if (wait_all) atomic_fetch_sub_explicit(&g_wait_all_count, 1u, memory_order_release);
+            if (ts) ts->last_error = 6u; // ERROR_INVALID_HANDLE
+            return 0xffffffffu;
+        }
+    }
+    int ready_now = try_wait_locked(&w);
+#ifdef __APPLE__
+    if (ready_now && ts && timeout_ms) {
+        ++ts->cpu_usage.imm_waits;
+        ts->cpu_usage.wait_fn = fn;
+        ts->cpu_usage.wait_ret = ret_pc;
+        uint64_t wh = hs[w.result < count ? w.result : 0];
+        ts->cpu_usage.wait_h = (uint32_t)wh;
+        GuestHandle *wgh = ps_get_handle_locked(wh);
+        ts->cpu_usage.wait_kind = wgh ? (uint32_t)wgh->kind : 0xffffffffu;
+    }
+#else
+    (void)ret_pc;
+#endif
+    if (!ready_now && timeout_ms) {
         ps_sync_thread_qos(ts);
         if (ts) ts->yield_streak = 0;
         int timed = (timeout_ms != 0xffffffffu);
@@ -637,6 +701,7 @@ static uint32_t wait_handles_impl(uint32_t count, const uint64_t *hs, int wait_a
         if (own_cv) ps_cond_destroy(&stack_cv);
     }
     ps_mutex_unlock(&g_sync_lock);
+    if (wait_all) atomic_fetch_sub_explicit(&g_wait_all_count, 1u, memory_order_release);
     if (wait_t0) {
         ps_focus_resumed(wait_t0);
         uint64_t end = host_monotonic_ns();
@@ -650,7 +715,7 @@ void I_kernel32_dll_CreateEventW(CPU *c) {
     ps_mutex_lock(&g_sync_lock);
     uint64_t h = ps_alloc_handle_locked(H_EVENT);
     GuestHandle *gh = ps_get_handle_locked(h);
-    if (gh) { gh->manual_reset = c->rdx != 0; gh->signaled = c->r8 != 0; }
+    if (gh) ps_event_init_locked(gh, c->rdx != 0, c->r8 != 0);
     ps_mutex_unlock(&g_sync_lock);
     c->rax = h;
 }
@@ -661,7 +726,7 @@ void I_kernel32_dll_SetEvent(CPU *c) {
     ps_mutex_lock(&g_sync_lock);
     GuestHandle *gh = ps_get_handle_locked(c->rcx);
     if (gh && gh->kind == H_EVENT) {
-        gh->signaled = 1;
+        ps_event_set_locked(gh);
         nwoken = ps_notify_handle_collect_locked(c->rcx, woken);
         c->rax = 1;
     } else c->rax = 0;
@@ -672,7 +737,7 @@ void I_kernel32_dll_SetEvent(CPU *c) {
 void I_kernel32_dll_ResetEvent(CPU *c) {
     ps_mutex_lock(&g_sync_lock);
     GuestHandle *gh = ps_get_handle_locked(c->rcx);
-    if (gh && gh->kind == H_EVENT) { gh->signaled = 0; c->rax = 1; }
+    if (gh && gh->kind == H_EVENT) { ps_event_reset_locked(gh); c->rax = 1; }
     else c->rax = 0;
     ps_mutex_unlock(&g_sync_lock);
 }
@@ -683,9 +748,9 @@ void I_kernel32_dll_PulseEvent(CPU *c) {
     ps_mutex_lock(&g_sync_lock);
     GuestHandle *gh = ps_get_handle_locked(c->rcx);
     if (gh && gh->kind == H_EVENT) {
-        gh->signaled = 1;
+        ps_event_set_locked(gh);
         nwoken = ps_notify_handle_collect_locked(c->rcx, woken);
-        gh->signaled = 0;
+        ps_event_reset_locked(gh);
         c->rax = 1;
     } else c->rax = 0;
     ps_mutex_unlock(&g_sync_lock);
@@ -749,8 +814,34 @@ void I_kernel32_dll_ReleaseSemaphore(CPU *c) {
 void I_kernel32_dll_WaitForSingleObject(CPU *c) {
     ps_exit_if_cancelled(c);
     uint64_t h = c->rcx;
-    c->rax = wait_handles_impl(1, &h, 0, (uint32_t)c->rdx, PSRecompThread(c), cur_tid(c), c->fn);
+    uint64_t ret_pc = c->rsp ? rds64(c->rsp) : 0;
+    c->rax = wait_handles_impl(1, &h, 0, (uint32_t)c->rdx, PSRecompThread(c), cur_tid(c), c->fn, ret_pc);
     ps_exit_if_cancelled(c);
+}
+
+// Native override for DS2 Win32Event::Wait (0x140889960).
+// Fixes an offline spin bug in RPCSystemImpl::run (0x1406c4cb5..0x1406c4cdb):
+// when both server connections are null, it waits on the manual-reset fallback
+// event here and then skips ResetEvent at 0x1406c4cc6 because transport2
+// (rbx+0x18) is non-null, pegging RPCSystemThread at ~45k waits/s forever.
+void ps_native_win32_event_wait(CPU *c) {
+    uint64_t ev_obj = c->rcx;
+    uint32_t us = (uint32_t)c->rdx;
+    uint64_t ret_pc = rd64(c->rsp);
+    uint64_t h = ev_obj ? rd64(ev_obj + 8ull) : 0ull;
+    if (!h) { c->rax = 0xfffffffcu; return; }
+    uint32_t ms = (us == 0xffffffffu) ? 0xffffffffu : (uint32_t)((int32_t)us / 1000);
+    c->rcx = h;
+    c->rdx = ms;
+    I_kernel32_dll_WaitForSingleObject(c);
+    uint32_t wr = (uint32_t)c->rax;
+    if (wr == 0u && ret_pc == 0x1406c4cc6ull) {
+        c->rcx = h;
+        I_kernel32_dll_ResetEvent(c);
+    }
+    if (wr == 0u) c->rax = 0u;
+    else if (wr == 0x102u) c->rax = 0xfffffffdu;
+    else c->rax = 0xfffffffcu;
 }
 
 void I_kernel32_dll_WaitForMultipleObjects(CPU *c) {
@@ -762,7 +853,8 @@ void I_kernel32_dll_WaitForMultipleObjects(CPU *c) {
     if (count == 0 || count > 64 || !arr) { c->rax = 0xffffffffULL; return; }
     uint64_t hs[64];
     for (uint32_t i = 0; i < count; i++) hs[i] = rd64(arr + (uint64_t)i * 8ULL);
-    c->rax = wait_handles_impl(count, hs, wait_all, timeout, PSRecompThread(c), cur_tid(c), c->fn);
+    uint64_t ret_pc = c->rsp ? rds64(c->rsp) : 0;
+    c->rax = wait_handles_impl(count, hs, wait_all, timeout, PSRecompThread(c), cur_tid(c), c->fn, ret_pc);
     ps_exit_if_cancelled(c);
 }
 
@@ -788,6 +880,7 @@ void I_kernel32_dll_CloseHandle(CPU *c) {
         c->rax = 1;
         return;
     }
+    ps_event_close_locked(gh);
     gh->kind = H_FREE;
     ps_mutex_unlock(&g_sync_lock);
     ps_destroy_file_resources(res);
@@ -827,6 +920,9 @@ static void run_guest_worker(uint64_t handle) {
     ps_apply_win32_priority(prio);
     ts->has_exit_jb = 1;
     uint32_t exit_code = 0;
+#ifdef __APPLE__
+    ts->cpu_usage.start_fn = start;
+    uint64_t startCPU = PSCPUTimeNS(CLOCK_THREAD_CPUTIME_ID);
     if (!PSAOTCancelled()) {
         if (PS_SETJMP(ts->exit_jb) == 0) {
             exit_code = (uint32_t)PSRecompGuestCall(cpu, start, 1, &param);
@@ -834,6 +930,16 @@ static void run_guest_worker(uint64_t handle) {
             exit_code = ts->exit_code;
         }
     }
+    PSAOTFinishThread(ts, startCPU);
+#else
+    if (!PSAOTCancelled()) {
+        if (PS_SETJMP(ts->exit_jb) == 0) {
+            exit_code = (uint32_t)PSRecompGuestCall(cpu, start, 1, &param);
+        } else {
+            exit_code = ts->exit_code;
+        }
+    }
+#endif
     ts->has_exit_jb = 0;
     PSRecompClearCurrentCPU();
     PSRecompReleaseHeldCS(ts);
@@ -1031,6 +1137,39 @@ void I_kernel32_dll_ExitThread(CPU *c) {
         ts->exit_code = (uint32_t)c->rcx;
         PS_LONGJMP(ts->exit_jb, 1);
     }
+}
+
+void ps_set_guest_thread_name(CPU *c, uint32_t target_tid, const char *name) {
+#ifdef __APPLE__
+    if (!name) return;
+    PSRecompThreadState *ts = PSRecompThread(c);
+    if (target_tid == 0xffffffffu || (ts && ts->tid == target_tid)) {
+        if (ts) {
+            size_t i = 0;
+            for (; i + 1 < sizeof(ts->cpu_usage.name) && name[i]; ++i)
+                ts->cpu_usage.name[i] = name[i];
+            ts->cpu_usage.name[i] = '\0';
+        }
+        return;
+    }
+    ps_mutex_lock(&g_sync_lock);
+    for (uint32_t k = 1; k < MAX_HANDLES; ++k) {
+        if (g_handles[k].kind == H_THREAD && g_handles[k].thread_tid == target_tid &&
+            g_handles[k].thread_cpu) {
+            PSRecompThreadState *tts = PSRecompThread(g_handles[k].thread_cpu);
+            if (tts) {
+                size_t i = 0;
+                for (; i + 1 < sizeof(tts->cpu_usage.name) && name[i]; ++i)
+                    tts->cpu_usage.name[i] = name[i];
+                tts->cpu_usage.name[i] = '\0';
+            }
+            break;
+        }
+    }
+    ps_mutex_unlock(&g_sync_lock);
+#else
+    (void)c; (void)target_tid; (void)name;
+#endif
 }
 
 int PSRecompActiveWorkers(void) {

@@ -13,6 +13,31 @@ static inline void ps_copy(void *dst, const void *src, size_t n) {
     if (n) __builtin_memcpy(dst, src, n);
 }
 
+// Single-pass compare-and-copy for hot constant buffer updates: scans 8 bytes
+// at a time and copies only from the first differing word, avoiding a second
+// read pass over the matching prefix. Returns 1 if dst changed, 0 if identical.
+static inline int ps_update_bytes(void *dst, const void *src, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    size_t i = 0;
+    for (; i + 8u <= n; i += 8u) {
+        uint64_t a, b;
+        __builtin_memcpy(&a, d + i, 8u);
+        __builtin_memcpy(&b, s + i, 8u);
+        if (a != b) {
+            __builtin_memcpy(d + i, s + i, n - i);
+            return 1;
+        }
+    }
+    for (; i < n; ++i) {
+        if (d[i] != s[i]) {
+            __builtin_memcpy(d + i, s + i, n - i);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // True for DXGI BC1/BC2/BC3 (typeless, unorm, unorm_srgb): formats 70..78.
 static inline int ps_is_bc_format(uint32_t dxgi_fmt) {
     return dxgi_fmt >= 70u && dxgi_fmt <= 78u;

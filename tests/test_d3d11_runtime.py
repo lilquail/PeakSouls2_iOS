@@ -394,9 +394,9 @@ static void check_wide_ui(void) {
 static void check_inline_constants(void) {
     PSD3D11BufferDesc cb = {.ByteWidth=64, .BindFlags=PS_D3D_BIND_CB};
     assert(PSInlineConstants(&cb));
-    cb.Usage=PS_D3D_USAGE_DYNAMIC; cb.ByteWidth=4096;
+    cb.Usage=PS_D3D_USAGE_DYNAMIC; cb.ByteWidth=65536;
     assert(PSInlineConstants(&cb));
-    cb.ByteWidth=4112;
+    cb.ByteWidth=65552;
     assert(!PSInlineConstants(&cb));
     cb.ByteWidth=128; cb.BindFlags|=PS_D3D_BIND_VB;
     assert(!PSInlineConstants(&cb));

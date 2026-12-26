@@ -295,12 +295,12 @@ void I_kernel32_dll_GlobalMemoryStatus(CPU *c) {
 }
 
 void I_kernel32_dll_QueryPerformanceFrequency(CPU *c) {
-    if (c->rcx) wr64(c->rcx, 10000000ULL);
+    if (c->rcx) wr64(c->rcx, PSRecompQpcFreq());
     c->rax = 1;
 }
 
 void I_kernel32_dll_QueryPerformanceCounter(CPU *c) {
-    if (c->rcx) wr64(c->rcx, host_monotonic_ns() / 100ULL);
+    if (c->rcx) wr64(c->rcx, PSRecompQpcNow());
     c->rax = 1;
 }
 
@@ -797,7 +797,15 @@ void I_kernel32_dll_OutputDebugStringW(CPU *c) {
 }
 void I_kernel32_dll_RaiseException(CPU *c) {
     uint32_t code = (uint32_t)c->rcx;
-    if (code == 0x406d1388u) return; // MSVC SetThreadName debugger hint
+    if (code == 0x406d1388u) {
+        // MSVC SetThreadName: THREADNAME_INFO { uint32_t dwType; pad; LPCSTR szName; uint32_t dwThreadID; }
+        if (c->r8 >= 3 && c->r9) {
+            uint64_t name_va = rd64(c->r9 + 8);
+            uint32_t target_tid = rd32(c->r9 + 16);
+            if (name_va) ps_set_guest_thread_name(c, target_tid, (const char *)(uintptr_t)name_va);
+        }
+        return;
+    }
     PSRecompLog("[recomp] RaiseException(code=0x%x, flags=0x%x) from fn=0x%llx\n",
                 code, (unsigned)c->rdx, (unsigned long long)c->fn);
 }

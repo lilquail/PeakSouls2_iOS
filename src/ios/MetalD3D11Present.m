@@ -426,7 +426,7 @@ static int bkPresent(void *u, PSHandleId sc_id, PSHandleId backbuf_id, uint32_t 
         NSInteger thermal = -1;
         if (presenting && (self->_scheduled == 1 || !(self->_scheduled & 127u))) {
             thermal = [NSProcessInfo processInfo].thermalState;
-            NSInteger want = (thermal >= NSProcessInfoThermalStateFair) ? 2 : self->_compilerMaxOps;
+            NSInteger want = (thermal >= NSProcessInfoThermalStateFair) ? 1 : self->_compilerMaxOps;
             if (self->_compiler.maxConcurrentOperationCount != want)
                 self->_compiler.maxConcurrentOperationCount = want;
         }

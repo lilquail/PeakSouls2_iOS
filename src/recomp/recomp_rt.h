@@ -9,6 +9,9 @@
 #include "cpu.h"
 #include "tables.h"
 #include "recomp_perf.h"
+#ifdef __APPLE__
+#include "../graphics/cpu_timing.h"
+#endif
 #include "../drm/steam_session.h"
 
 #ifdef __cplusplus
@@ -52,6 +55,9 @@ typedef struct PSRecompThreadState {
     int32_t    applied_prio;
     uint16_t   yield_streak;
     uint8_t    qos_promoted;
+#ifdef __APPLE__
+    PSGuestCPU cpu_usage;
+#endif
 } PSRecompThreadState;
 
 static inline PSRecompThreadState *PSRecompThread(const CPU *c) {
@@ -92,6 +98,8 @@ void PSRecompLog(const char *fmt, ...);
 
 uint32_t PSRecompHostCpuCount(void);
 uint64_t PSRecompMonotonicNs(void);
+uint64_t PSRecompQpcFreq(void);
+uint64_t PSRecompQpcNow(void);
 
 void PSRecompGetPerfStats(PSRecompPerfStats *out);
 void PSRecompWin32PerfStats(PSRecompPerfStats *out);

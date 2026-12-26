@@ -203,8 +203,8 @@ typedef struct {
     NSURL *_archiveURL;
     NSURL *_archiveTmpURL;
     NSURL *_shaderCacheURL;
-    NSMutableData *_shaderDiskBuf;
-    BOOL _shaderDiskDirty;
+    NSMutableData *_shaderDiskDelta;
+    BOOL _shaderDiskHasHeader;
     id<MTLBinaryArchive> _binaryArchive;
     NSArray *_binaryArchiveArray;
     NSOperationQueue *_archiveQueue;
@@ -268,8 +268,6 @@ typedef struct {
     PSBlendCache        _canonBlends;
     PSPsoCache          _pipelines;
     id<MTLRenderPipelineState> _psoCache[PS_PSO_CACHE_MAX + 1];
-    PSPsoKey            _lastPsoKey;
-    id<MTLRenderPipelineState> _lastPso;
 }
 @end
 
@@ -346,6 +344,7 @@ static inline void markTextureRead(__unsafe_unretained PSMetalD3D11 *self, __uns
 }
 
 // ---- Core (MetalD3D11.m) Internal Helpers ----
+extern size_t malloc_zone_pressure_relief(void *zone, size_t goal);
 void ps_metal_set_failure(PSMetalD3D11 *self, NSString *msg);
 id<MTLBuffer> ps_metal_acquire_buffer(PSMetalD3D11 *self, uint32_t byteWidth);
 void ps_metal_retire_buffer(PSMetalD3D11 *self, id<MTLBuffer> buf, unsigned size);

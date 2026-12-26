@@ -266,13 +266,14 @@ def rewrite_arxan_push_ret(fn_body: str) -> str:
     fn_body = TAIL_MISSING_RE.sub(r"{ \1\2; return; }", fn_body)
 
     # 2. Rewrite `ret` in Arxan / non-.pdata functions to `musttail rt_arxan_ret_tail`.
+    #    Normal .pdata functions routinely save callee-saved regs into Win64 shadow space
+    #    at [rsp+0x10] and must NOT be treated as Arxan push-ret trampolines.
     m = FUNC_DEF_RE.match(fn_body)
     addr = int(m.group(1), 16) if m else 0
     is_arxan = (
         addr >= scholar_target.TEXT2_START
         or XCHG_RSP_MARKER in fn_body
         or "cf = C.carried_cf;" in fn_body
-        or "wrs64((uint64_t)(R_rsp + 0x10ull)" in fn_body
     )
     if not is_arxan:
         return fn_body

@@ -601,11 +601,10 @@ static int bkUpdateSubresource(void *u, PSHandleId res_id, uint32_t subres, cons
         if (off > bw || len > bw - off) return 0;
         if (s->constantBytes) {
             uint8_t *dst = (uint8_t *)s->constantBytes + off;
-            if (!__builtin_memcmp(dst, data, len)) {
+            if (!ps_update_bytes(dst, data, len)) {
                 ++self->_unchangedWrites;
                 return 1;
             }
-            __builtin_memcpy(dst, data, len);
             s->ringBatchSeq = 0;
             s->bindingStamp = ++self->_bindingSerial;
             ++self->_inlineWrites;
@@ -1158,6 +1157,8 @@ static void rejectedDraw(PSMetalD3D11 *self, const PSD3D11PipelineState *st) {
 static void bindStageCb(__unsafe_unretained PSMetalD3D11 *self, __unsafe_unretained id<MTLRenderCommandEncoder> enc,
                         PSEncoderBindings *bindings, unsigned stage, unsigned i,
                         __unsafe_unretained PSMetalD3D11Slot *cbSlot) {
+    uint64_t stamp = cbSlot ? cbSlot->bindingStamp : 1;
+    if (!PSCbNeedsBind(bindings, stage, i, stamp)) return;
     // The slot, renderer and current batch own these buffers throughout
     // encoding. Only consult a borrowed ring pointer in its original batch.
     __unsafe_unretained id<MTLBuffer> buf = nil;
@@ -1179,9 +1180,12 @@ static void bindStageCb(__unsafe_unretained PSMetalD3D11 *self, __unsafe_unretai
     } else if (cbSlot) {
         buf = cbSlot->buffer;
     }
-    uint64_t stamp = buf ? cbSlot->bindingStamp : 1;
-    if (!buf) buf = self->_zeroConstants;
-    int diff = PSCbBindChanged(bindings, stage, i, stamp, (uintptr_t)(__bridge void *)buf, off);
+    if (!buf) {
+        // A failed allocation must leave the real stamp eligible for retry.
+        stamp = 1;
+        buf = self->_zeroConstants;
+    }
+    int diff = PSCbRecordBind(bindings, stage, i, stamp, (uintptr_t)(__bridge void *)buf);
     if (diff == PS_BIND_BUFFER) {
         if (stage == 0) [enc setVertexBuffer:buf offset:off atIndex:i];
         else [enc setFragmentBuffer:buf offset:off atIndex:i];

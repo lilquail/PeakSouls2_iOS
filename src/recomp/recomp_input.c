@@ -301,8 +301,17 @@ void I_ws2_32_dll__151(CPU *c) { c->rax=0; } // no socket in a read/write set
 BAD_SOCKET(_1) BAD_SOCKET(_2) BAD_SOCKET(_3) BAD_SOCKET(_5) BAD_SOCKET(_6)
 BAD_SOCKET(_7) BAD_SOCKET(_10) BAD_SOCKET(_13) BAD_SOCKET(_16) BAD_SOCKET(_17)
 BAD_SOCKET(_18) BAD_SOCKET(_19) BAD_SOCKET(_20) BAD_SOCKET(_21) BAD_SOCKET(_22)
-BAD_SOCKET(_101) BAD_SOCKET(WSAEnumNetworkEvents) BAD_SOCKET(WSAEventSelect)
+BAD_SOCKET(_101) BAD_SOCKET(WSAEventSelect)
 #undef BAD_SOCKET
+void I_ws2_32_dll_WSAEnumNetworkEvents(CPU *c) {
+    if (c->rdx) {
+        ps_mutex_lock(&g_sync_lock);
+        GuestHandle *h = ps_get_handle_locked(c->rdx);
+        if (h && h->kind == H_EVENT) ps_event_reset_locked(h);
+        ps_mutex_unlock(&g_sync_lock);
+    }
+    offline_error(c, 10038, ~0ULL);
+}
 
 // DirectShow is unavailable on the phone. Never return S_OK with a null
 // interface. Scholar handles a negative HRESULT by disposing the graph.
@@ -315,7 +324,7 @@ void I_ws2_32_dll_WSACreateEvent(CPU *c) {
     ps_mutex_lock(&g_sync_lock);
     uint64_t h = ps_alloc_handle_locked(H_EVENT);
     GuestHandle *gh = ps_get_handle_locked(h);
-    if (gh) { gh->manual_reset = 1; gh->signaled = 0; }
+    if (gh) ps_event_init_locked(gh, 1, 0);
     ps_mutex_unlock(&g_sync_lock);
     if (gh) c->rax=h;
     else offline_error(c,8,0);

@@ -51,7 +51,7 @@ static void test_shared_return(void) {
 typedef struct { uint64_t hs[2]; unsigned count, all; } WaitArgs;
 static DWORD WINAPI run_wait(void *p) {
     WaitArgs *args = p;
-    return wait_handles_impl(args->count, args->hs, args->all, 3000, NULL, GetCurrentThreadId(), 0);
+    return wait_handles_impl(args->count, args->hs, args->all, 3000, NULL, GetCurrentThreadId(), 0, 0);
 }
 
 static void await_waiters(unsigned expected) {
@@ -72,7 +72,7 @@ static void test_pulse(int manual) {
     CPU c = {0};
     c.rdx = manual; K(CreateEventW); uint64_t ev = c.rax;
     c.rcx = ev; K(PulseEvent); assert(c.rax);
-    assert(wait_handles_impl(1, &ev, 0, 0, NULL, 1, 0) == WAIT_TIMEOUT);
+    assert(wait_handles_impl(1, &ev, 0, 0, NULL, 1, 0, 0) == WAIT_TIMEOUT);
     c.rdx = 1; K(CreateEventW); uint64_t other = c.rax;
     WaitArgs args = {{other, ev}, 2, 0};
     HANDLE threads[2];
@@ -99,7 +99,7 @@ static void test_pulse(int manual) {
     DWORD code;
     assert(WaitForSingleObject(all, 3000) == WAIT_OBJECT_0 && GetExitCodeThread(all, &code) && code == 0);
     CloseHandle(all);
-    assert(wait_handles_impl(1, &ev, 0, 0, NULL, 1, 0) == WAIT_TIMEOUT);
+    assert(wait_handles_impl(1, &ev, 0, 0, NULL, 1, 0, 0) == WAIT_TIMEOUT);
     c.rcx = ev; K(CloseHandle);
     c.rcx = other; K(CloseHandle);
 }
@@ -121,7 +121,7 @@ static void test_targeted_waits(void) {
     c.rcx = sem; c.rdx = 2; c.r8 = 0; K(ReleaseSemaphore);
     assert(WaitForMultipleObjects(2, threads + 1, TRUE, 2000) == WAIT_OBJECT_0);
     await_waiters(3);
-    assert(wait_handles_impl(1, &sem, 0, 1, NULL, 1, 0) == WAIT_TIMEOUT);
+    assert(wait_handles_impl(1, &sem, 0, 1, NULL, 1, 0, 0) == WAIT_TIMEOUT);
     c.rcx = gate; K(SetEvent);
     c.rcx = sem; K(ReleaseSemaphore);
     assert(WaitForSingleObject(threads[0], 2000) == WAIT_OBJECT_0);
@@ -187,6 +187,10 @@ void test_recomp_win32(void) {
     W(WSAWaitForMultipleEvents); assert(c.rax == 258);
     c.rcx = event; W(WSASetEvent); assert(c.rax);
     c.rcx = 1; W(WSAWaitForMultipleEvents); assert(!c.rax);
+    // WSAEnumNetworkEvents must reset the passed manual-reset event handle
+    c.rcx = 0; c.rdx = event; c.r8 = 0; W(WSAEnumNetworkEvents); assert(c.rax == ~0ULL);
+    c.rcx = 1; c.rdx = PTR(&event); c.r8 = 0; c.r9 = 0;
+    W(WSAWaitForMultipleEvents); assert(c.rax == 258);
     c.rcx = event; W(WSACloseEvent); assert(c.rax);
     ptr = 42; stack[5] = PTR(&ptr); I_ole32_dll_CoCreateInstance(&c);
     assert(!ptr && (uint32_t)c.rax == 0x80040154);
@@ -244,6 +248,40 @@ void test_recomp_win32(void) {
     c.rcx = PTR(cs_b); K(DeleteCriticalSection);
     uint64_t t0 = PSRecompMonotonicNs(), t1 = PSRecompMonotonicNs();
     assert(t0 > 0 && t1 >= t0);
+    uint64_t qf = 0, q0 = 0, q1 = 0;
+    c.rcx = PTR(&qf); K(QueryPerformanceFrequency); assert(c.rax == 1 && qf == PSRecompQpcFreq() && qf > 0);
+    c.rcx = PTR(&q0); K(QueryPerformanceCounter); assert(c.rax == 1);
+    c.rcx = PTR(&q1); K(QueryPerformanceCounter); assert(c.rax == 1 && q1 >= q0);
+
+    // Lock-free single-event fast-path: auto-reset consumes once, manual-reset stays set,
+    // closed/invalid handles return WAIT_FAILED with ERROR_INVALID_HANDLE.
+    c.rcx = 0; c.rdx = 0; c.r8 = 1; c.r9 = 0; K(CreateEventW);
+    uint64_t ev_auto = c.rax; assert(ev_auto >= HANDLE_BASE);
+    c.rcx = ev_auto; c.rdx = 0; K(WaitForSingleObject); assert(c.rax == 0);
+    c.rcx = ev_auto; c.rdx = 0; K(WaitForSingleObject); assert(c.rax == 0x102u);
+    c.rcx = ev_auto; K(SetEvent); assert(c.rax == 1);
+    c.rcx = ev_auto; c.rdx = 0; K(WaitForSingleObject); assert(c.rax == 0);
+    c.rcx = ev_auto; K(CloseHandle); assert(c.rax == 1);
+    state.last_error = 0;
+    c.rcx = ev_auto; c.rdx = 0; K(WaitForSingleObject);
+    assert(c.rax == 0xffffffffu && state.last_error == 6u);
+
+    // Win32Event::Wait native override (0x140889960): leaves normal manual-reset
+    // callers signaled, but resets RPCSystemImpl::run's fallback event (0x1406c4cc6).
+    c.rcx = 0; c.rdx = 1; c.r8 = 1; c.r9 = 0; K(CreateEventW);
+    uint64_t ev_man = c.rax; assert(ev_man);
+    uint64_t ev_wrap[2] = {0, ev_man};
+    uint64_t ret_slot = 0x140100000ull;
+    c.rsp = PTR(&ret_slot);
+    c.rcx = PTR(ev_wrap); c.rdx = 100000u; ps_native_win32_event_wait(&c); assert(c.rax == 0);
+    c.rcx = ev_man; c.rdx = 0; K(WaitForSingleObject); assert(c.rax == 0);
+    ret_slot = 0x1406c4cc6ull;
+    c.rcx = PTR(ev_wrap); c.rdx = 100000u; ps_native_win32_event_wait(&c); assert(c.rax == 0);
+    c.rcx = PTR(ev_wrap); c.rdx = 0u; ps_native_win32_event_wait(&c); assert(c.rax == 0xfffffffdu);
+    ev_wrap[1] = 0;
+    c.rcx = PTR(ev_wrap); c.rdx = 0u; ps_native_win32_event_wait(&c); assert(c.rax == 0xfffffffcu);
+    c.rsp = PTR(stack);
+    c.rcx = ev_man; K(CloseHandle); assert(c.rax == 1);
 
     // Heap realloc preserves contents, zero-fills tail, and keeps list intact
     uint64_t hr = ps_heap_alloc(32, 1);

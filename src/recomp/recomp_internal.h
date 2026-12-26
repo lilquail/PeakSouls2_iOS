@@ -214,8 +214,14 @@ enum {
     H_DIRECTORY = 8,
 };
 
+enum {
+    PS_EV_MANUAL   = 0x10u,
+    PS_EV_SIGNALED = 0x20u,
+};
+
 typedef struct GuestHandle {
     int kind;
+    _Atomic uint32_t fast_state; // Single source of truth for H_EVENT: H_EVENT | PS_EV_MANUAL | PS_EV_SIGNALED
     FILE *fp;
     int fd;
     PSMutex *file_lock;
@@ -224,7 +230,7 @@ typedef struct GuestHandle {
     void *find;
     int writable;
     int overlapped;
-    int signaled;
+    int signaled;     // Used by H_THREAD exit signaling
     int manual_reset;
     int sema_count;
     int sema_max;
@@ -292,6 +298,32 @@ void ps_stub_CreateSemaphoreExW(CPU *c);
 
 uint64_t ps_alloc_handle_locked(int kind);
 GuestHandle *ps_get_handle_locked(uint64_t h);
+static inline void ps_event_init_locked(GuestHandle *gh, int manual, int signaled) {
+    gh->manual_reset = manual != 0;
+    uint32_t v = (uint32_t)H_EVENT | (manual ? PS_EV_MANUAL : 0u) | (signaled ? PS_EV_SIGNALED : 0u);
+    atomic_store_explicit(&gh->fast_state, v, memory_order_release);
+}
+static inline void ps_event_set_locked(GuestHandle *gh) {
+    atomic_fetch_or_explicit(&gh->fast_state, PS_EV_SIGNALED, memory_order_release);
+}
+static inline void ps_event_reset_locked(GuestHandle *gh) {
+    atomic_fetch_and_explicit(&gh->fast_state, ~PS_EV_SIGNALED, memory_order_acq_rel);
+}
+static inline void ps_event_close_locked(GuestHandle *gh) {
+    atomic_store_explicit(&gh->fast_state, 0u, memory_order_release);
+}
+static inline int ps_event_is_signaled(const GuestHandle *gh) {
+    return (atomic_load_explicit(&gh->fast_state, memory_order_acquire) & PS_EV_SIGNALED) != 0u;
+}
+static inline int ps_event_try_acquire(GuestHandle *gh) {
+    uint32_t st = atomic_load_explicit(&gh->fast_state, memory_order_acquire);
+    if (!(st & PS_EV_SIGNALED)) return 0;
+    if (st & PS_EV_MANUAL) return 1;
+    return atomic_compare_exchange_strong_explicit(
+        &gh->fast_state, &st, st & ~PS_EV_SIGNALED,
+        memory_order_acq_rel, memory_order_acquire);
+}
+void ps_set_guest_thread_name(CPU *c, uint32_t target_tid, const char *name);
 enum { PS_WAKE_BATCH_MAX = 16 };
 unsigned ps_notify_handle_collect_locked(uint64_t handle, PSCond *out[PS_WAKE_BATCH_MAX]);
 static inline void ps_signal_collected(PSCond *const *list, unsigned n) {
@@ -303,8 +335,10 @@ static inline void ps_signal_collected(PSCond *const *list, unsigned n) {
 void I_kernel32_dll_ResetEvent(CPU *c);
 void I_kernel32_dll_SetEvent(CPU *c);
 void I_kernel32_dll_CloseHandle(CPU *c);
+void I_kernel32_dll_WaitForSingleObject(CPU *c);
 void I_kernel32_dll_WaitForMultipleObjects(CPU *c);
 void I_kernel32_dll_ExitThread(CPU *c);
+void ps_native_win32_event_wait(CPU *c);
 
 uint64_t ps_heap_alloc(size_t sz, int zero);
 int ps_heap_free(uint64_t ptr);

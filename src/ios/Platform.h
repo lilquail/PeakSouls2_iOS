@@ -5,7 +5,7 @@
 #else
 struct timespec { long tv_sec, tv_nsec; };
 extern int clock_gettime(int, struct timespec *);
-enum { CLOCK_REALTIME=0 };
+enum { CLOCK_REALTIME=0, CLOCK_PROCESS_CPUTIME_ID=12 };
 #endif
 
 // With Xcode prefer Apple's headers. Windows only needs the public declarations
@@ -35,7 +35,7 @@ extern long pread(int, void *, unsigned long, long long), pwrite(int, const void
 extern long long lseek(int, long long, int);
 extern void arc4random_buf(void *, unsigned long);
 extern char *strstr(const char *, const char *);
-enum { O_RDONLY=0, O_WRONLY=1, O_NONBLOCK=4, O_APPEND=0x0008, O_NOFOLLOW=0x0100, O_CREAT=0x0200, SEEK_SET=0, SEEK_END=2 };
+enum { O_RDONLY=0, O_WRONLY=1, O_NONBLOCK=4, O_APPEND=0x0008, O_NOFOLLOW=0x0100, O_CREAT=0x0200, O_TRUNC=0x0400, SEEK_SET=0, SEEK_END=2 };
 
 #define nil ((id)0)
 @class NSString, UIApplication, UIScene, UISceneSession, UISceneConnectionOptions, UIWindowScene;
@@ -231,7 +231,11 @@ enum { NSDocumentDirectory=9, NSApplicationSupportDirectory=14, NSUserDomainMask
 @interface UIDevice : NSObject
 + (instancetype)currentDevice;
 @property(readonly) NSString *systemVersion;
+@property(getter=isBatteryMonitoringEnabled) BOOL batteryMonitoringEnabled;
+@property(readonly) float batteryLevel;
+@property(readonly) NSInteger batteryState;
 @end
+enum { UIDeviceBatteryStateUnknown, UIDeviceBatteryStateUnplugged, UIDeviceBatteryStateCharging, UIDeviceBatteryStateFull };
 @interface UIPasteboard : NSObject
 @property(readonly) NSInteger changeCount;
 - (void)setData:(NSData *)data forPasteboardType:(NSString *)type;

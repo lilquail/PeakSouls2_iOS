@@ -2,10 +2,11 @@
 #define PEAKSOULS_METAL_CACHE_H
 #include "d3d11_runtime.h"
 
-// Small, CPU-written uniforms are snapshotted into the current command
-// buffer's shared staging slab. Never use this for vertex/index buffers.
+// CPU-written constant buffers (up to D3D11's 64 KiB max) are snapshotted into
+// the current command buffer's 4 MiB shared staging slab instead of hitting the
+// buffer pool lock on every skinning/scene update.
 static inline int PSInlineConstants(const PSD3D11BufferDesc *d) {
-    return d->BindFlags == PS_D3D_BIND_CB && d->ByteWidth && d->ByteWidth <= 4096 &&
+    return d->BindFlags == PS_D3D_BIND_CB && d->ByteWidth && d->ByteWidth <= 65536 &&
            (d->ByteWidth & 15u) == 0 && !d->MiscFlags &&
            (d->Usage == PS_D3D_USAGE_DEFAULT || d->Usage == PS_D3D_USAGE_DYNAMIC);
 }
@@ -141,7 +142,7 @@ typedef struct {
 
 typedef struct {
     PSPsoSlot slots[PS_PSO_CACHE_MAX + 1];
-    unsigned heads[PS_PSO_BUCKETS], used, freeHead, newest, oldest;
+    unsigned heads[PS_PSO_BUCKETS], used, freeHead, newest, oldest, last;
     unsigned count, hits, builds, evictions;
 } PSPsoCache;
 
@@ -173,6 +174,12 @@ static inline void PSPsoPromote(PSPsoCache *c, unsigned i) {
 }
 
 static inline unsigned PSPsoFind(PSPsoCache *c, const PSPsoKey *key) {
+    // Consecutive draws frequently use the same pipeline.
+    unsigned last = c->last;
+    if (last && !__builtin_memcmp(&c->slots[last].key, key, sizeof(*key))) {
+        ++c->hits;
+        return last;
+    }
     for (unsigned i = c->heads[PSPsoBucket(key)]; i; i = c->slots[i].bucketNext) {
         if (__builtin_memcmp(&c->slots[i].key, key, sizeof(*key))) continue;
         // Skip LRU promotion until the cache is full and evictions become possible.
@@ -180,6 +187,7 @@ static inline unsigned PSPsoFind(PSPsoCache *c, const PSPsoKey *key) {
             PSPsoUnlink(c, i);
             PSPsoPromote(c, i);
         }
+        c->last = i;
         ++c->hits;
         return i;
     }
@@ -187,6 +195,7 @@ static inline unsigned PSPsoFind(PSPsoCache *c, const PSPsoKey *key) {
 }
 
 static inline void PSPsoRemove(PSPsoCache *c, unsigned i) {
+    if (c->last == i) c->last = 0;
     PSPsoSlot *s = &c->slots[i];
     unsigned *link = &c->heads[PSPsoBucket(&s->key)];
     while (*link != i) link = &c->slots[*link].bucketNext;
@@ -212,6 +221,7 @@ static inline unsigned PSPsoInsert(PSPsoCache *c, const PSPsoKey *key) {
     c->slots[i].bucketNext = c->heads[b];
     c->heads[b] = i;
     PSPsoPromote(c, i);
+    c->last = i;
     ++c->count;
     ++c->builds;
     return i;
@@ -266,7 +276,6 @@ typedef struct {
     uint64_t cb[2][PS_D3D11_MAX_CB], textures[2][PS_D3D11_MAX_SRV];
     uint64_t samplers[2][PS_D3D11_MAX_SAMPLER], vb[15];
     uintptr_t cbBuf[2][PS_D3D11_MAX_CB];
-    uint32_t cbOff[2][PS_D3D11_MAX_CB];
     uint32_t offsets[15];
     uintptr_t pso, depth;
     uint64_t rsStamp;
@@ -291,14 +300,18 @@ static inline int PSBindChanged(PSEncoderBindings *b, uint64_t *slot, uint64_t s
 
 enum { PS_BIND_UNCHANGED, PS_BIND_OFFSET, PS_BIND_BUFFER };
 
-static inline int PSCbBindChanged(PSEncoderBindings *b, unsigned stage, unsigned i,
-                                  uint64_t stamp, uintptr_t bufPtr, uint32_t off) {
-    if (b->cb[stage][i] == stamp && b->cbBuf[stage][i] == bufPtr && b->cbOff[stage][i] == off) {
-        ++b->skipped;
-        return PS_BIND_UNCHANGED;
-    }
+// Each write or rename issues a new stamp. Within one encoder a given
+// stamp always refers to the same buffer and offset. Check it before
+// looking up the backing storage or staging inline bytes.
+static inline int PSCbNeedsBind(PSEncoderBindings *b, unsigned stage, unsigned i, uint64_t stamp) {
+    if (b->cb[stage][i] != stamp) return 1;
+    ++b->skipped;
+    return 0;
+}
+
+static inline int PSCbRecordBind(PSEncoderBindings *b, unsigned stage, unsigned i,
+                                 uint64_t stamp, uintptr_t bufPtr) {
     b->cb[stage][i] = stamp;
-    b->cbOff[stage][i] = off;
     if (bufPtr && b->cbBuf[stage][i] == bufPtr) {
         return PS_BIND_OFFSET;
     }

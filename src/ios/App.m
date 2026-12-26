@@ -54,6 +54,8 @@
     PSGamepadOverlay *gamepad;
     PSGameFolder *compiledSession;
     PSMemorySample gameMemory;
+    NSString *batteryStart;
+    BOOL batteryWasEnabled;
     NSString *sessionTag;
     BOOL awaitingFrame;
     unsigned resumeFrame;
@@ -67,6 +69,16 @@
 @end
 
 #ifdef PS_AOT
+static NSString *batteryReading(UIDevice *device) {
+    float level = device.batteryLevel;
+    if (!(level >= 0 && level <= 1)) return @"unavailable";
+    NSInteger state = device.batteryState;
+    NSString *power = state == UIDeviceBatteryStateUnplugged ? @"unplugged" :
+                      state == UIDeviceBatteryStateCharging ? @"charging" :
+                      state == UIDeviceBatteryStateFull ? @"full" : @"power unknown";
+    return [NSString stringWithFormat:@"%.0f%% (%@)", level * 100.0, power];
+}
+
 static __weak PSController *g_activeController = nil;
 
 static void psShowKeyboardCallback(const char *desc, const char *existing,
@@ -422,6 +434,10 @@ static void psUncaughtException(NSException *exc) {
     displayToggle.accessibilityLabel = @"Display settings";
     [hudContainer addSubview:displayToggle];
 
+    UIDevice *device = [UIDevice currentDevice];
+    batteryWasEnabled = device.batteryMonitoringEnabled;
+    device.batteryMonitoringEnabled = 1;
+    batteryStart = batteryReading(device);
     [gamepad startPolling];
     g_activeController = self;
     PSAOTSetKeyboardHandler(psShowKeyboardCallback);
@@ -680,6 +696,13 @@ static void psUncaughtException(NSException *exc) {
         [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(reportPendingStop:) object:launching];
         [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(sampleGameMemory:) object:launching];
         [gamepad stopPolling];
+        NSString *battery = nil;
+        if (batteryStart) {
+            UIDevice *device = [UIDevice currentDevice];
+            battery = [NSString stringWithFormat:@"\nBattery at launch and stop • %@ → %@", batteryStart, batteryReading(device)];
+            device.batteryMonitoringEnabled = batteryWasEnabled;
+            batteryStart = nil;
+        }
         PSAOTSetKeyboardHandler(NULL);
         g_activeController = nil;
         BOOL canReuse = PSAOTCanReuse() != 0;
@@ -711,7 +734,7 @@ static void psUncaughtException(NSException *exc) {
         NSString *report=[result launchDetails:@BUILD_ID];
 #ifdef PS_AOT
         if (result->reachedAOT) {
-            report=[NSString stringWithFormat:@"%@\nApp sampled peak %@",report,PSFormatMiB(gameMemory.peak)];
+            report=[NSString stringWithFormat:@"%@\nApp sampled peak %@%@",report,PSFormatMiB(gameMemory.peak),battery ?: @""];
             [self saveReport:report];
             if (canReuse) {
                 PSAOTLogLine("ui", "renderer shutdown");

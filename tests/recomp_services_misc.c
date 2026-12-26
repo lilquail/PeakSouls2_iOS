@@ -8,6 +8,7 @@
 #include "../src/graphics/metal_cache.h"
 #include "../src/graphics/metal_pass.h"
 #include "../src/graphics/render_size.h"
+#include "../src/graphics/cpu_timing.h"
 
 static void test_metal_cache(void) {
     static PSPsoCache c;
@@ -126,16 +127,52 @@ static void test_metal_cache(void) {
     assert(PSBindChanged(&b, &b.cb[1][1], 2)); // other shader stage
     assert(PSBindChanged(&b, &b.cb[0][1], 3)); // renamed storage
     assert(PSBindChanged(&b, &b.cb[0][1], 1)); // restore default
-    assert(PSCbBindChanged(&b, 0, 2, 10, 0x1000u, 64) == PS_BIND_BUFFER);
-    assert(PSCbBindChanged(&b, 0, 2, 10, 0x1000u, 64) == PS_BIND_UNCHANGED);
-    assert(PSCbBindChanged(&b, 0, 2, 11, 0x1000u, 128) == PS_BIND_OFFSET);
-    assert(PSCbBindChanged(&b, 0, 2, 12, 0x2000u, 0) == PS_BIND_BUFFER);
+    assert(PSCbNeedsBind(&b, 0, 2, 10));
+    assert(PSCbRecordBind(&b, 0, 2, 10, 0x1000u) == PS_BIND_BUFFER);
+    assert(!PSCbNeedsBind(&b, 0, 2, 10));
+    assert(PSCbNeedsBind(&b, 0, 2, 11));
+    assert(PSCbRecordBind(&b, 0, 2, 11, 0x1000u) == PS_BIND_OFFSET);
+    assert(PSCbNeedsBind(&b, 0, 2, 12));
+    assert(PSCbRecordBind(&b, 0, 2, 12, 0x2000u) == PS_BIND_BUFFER);
     assert(PSVertexBindChanged(&b, 0, 9, 16) == PS_BIND_BUFFER);
     assert(PSVertexBindChanged(&b, 0, 9, 16) == PS_BIND_UNCHANGED);
     assert(PSVertexBindChanged(&b, 0, 9, 32) == PS_BIND_OFFSET && b.skipped == 3);
     assert(PSVertexBindChanged(&b, 0, 10, 64) == PS_BIND_BUFFER); // renamed on discard
     b.vb[0] = 0; // unbound
     assert(PSVertexBindChanged(&b, 0, 10, 128) == PS_BIND_BUFFER);
+
+    // Single-pass constant buffer compare-and-copy helper (ps_update_bytes)
+    uint8_t cb_dst[37], cb_src[37];
+    for (unsigned i = 0; i < sizeof cb_dst; ++i) cb_dst[i] = cb_src[i] = (uint8_t)(i * 3u + 1u);
+    assert(!ps_update_bytes(cb_dst, cb_src, 0));
+    assert(!ps_update_bytes(cb_dst, cb_src, 5));
+    assert(!ps_update_bytes(cb_dst, cb_src, sizeof cb_dst));
+    cb_src[36] ^= 0x55u; // tail mismatch
+    assert(ps_update_bytes(cb_dst, cb_src, sizeof cb_dst) && memcmp(cb_dst, cb_src, sizeof cb_dst) == 0);
+    assert(!ps_update_bytes(cb_dst, cb_src, sizeof cb_dst));
+    cb_src[17] ^= 0xAAu; // mid-word mismatch
+    assert(ps_update_bytes(cb_dst, cb_src, sizeof cb_dst) && memcmp(cb_dst, cb_src, sizeof cb_dst) == 0);
+    cb_src[0] ^= 0x11u; // start mismatch
+    assert(ps_update_bytes(cb_dst, cb_src, sizeof cb_dst) && memcmp(cb_dst, cb_src, sizeof cb_dst) == 0);
+
+    // Per-thread guest CPU telemetry top-N accumulator
+    assert(PSCPUDelta(0, 100) == 0 && PSCPUDelta(100, 90) == 0 && PSCPUDelta(100, 350) == 250);
+    PSGuestCPUTotals cpu_tot = {0};
+    PSAccumulateGuestCPU(&cpu_tot, (PSGuestCPU){.ns = 500, .tid = 1});
+    PSAccumulateGuestCPU(&cpu_tot, (PSGuestCPU){.ns = 1500, .tid = 2});
+    PSAccumulateGuestCPU(&cpu_tot, (PSGuestCPU){.ns = 200, .tid = 3});
+    PSAccumulateGuestCPU(&cpu_tot, (PSGuestCPU){.ns = 1000, .tid = 4});
+    assert(cpu_tot.finished == 4 && cpu_tot.ns == 3200);
+    assert(cpu_tot.top[0].tid == 2 && cpu_tot.top[1].tid == 4 && cpu_tot.top[2].tid == 1);
+
+    // PSPsoCache last-hit slot must update on insert/find and invalidate on PSPsoRemove
+    assert(c.last == 0);
+    PSPsoKey last_key = {.vs = 7, .ps = 99, .rtv_fmt = {80}};
+    unsigned prev_last = PSPsoInsert(&c, &last_key);
+    assert(prev_last != 0 && c.last == prev_last);
+    assert(PSPsoFind(&c, &last_key) == prev_last);
+    PSPsoRemove(&c, prev_last);
+    assert(c.last == 0 && PSPsoFind(&c, &last_key) == 0);
 
     // Inline Wide UI layout resolution & stats
     g_ps_ui_wide = 0;

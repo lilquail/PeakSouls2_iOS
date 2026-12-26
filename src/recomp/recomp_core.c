@@ -625,19 +625,11 @@ static double round_mode(double v, int rc) {
 double fpu_round(CPU *c, double v) { return round_mode(v, (c->fcw >> 10) & 3); }
 double sse_round(CPU *c, double v) { return round_mode(v, (c->mxcsr >> 13) & 3); }
 
-uint64_t PSRecompMonotonicNs(void) {
-#ifdef _WIN32
-    static LARGE_INTEGER freq;
-    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    uint64_t f = (uint64_t)freq.QuadPart;
-    uint64_t t = (uint64_t)now.QuadPart;
-    return (t / f) * 1000000000ULL + ((t % f) * 1000000000ULL) / f;
-#elif defined(__APPLE__)
-    typedef struct { uint32_t numer, denom; } PSMachTimebase;
-    extern uint64_t mach_continuous_time(void);
-    extern int mach_timebase_info(PSMachTimebase *info);
+#if defined(__APPLE__)
+typedef struct { uint32_t numer, denom; } PSMachTimebase;
+extern uint64_t mach_continuous_time(void);
+extern int mach_timebase_info(PSMachTimebase *info);
+static void ps_apple_timebase(uint32_t *numer_out, uint32_t *denom_out) {
     static uint32_t numer = 0, denom = 0;
     if (__builtin_expect(!denom, 0)) {
         PSMachTimebase tb = {0, 0};
@@ -649,6 +641,41 @@ uint64_t PSRecompMonotonicNs(void) {
             denom = 3u;
         }
     }
+    *numer_out = numer;
+    *denom_out = denom;
+}
+#endif
+
+uint64_t PSRecompQpcFreq(void) {
+#ifdef __APPLE__
+    uint32_t numer, denom;
+    ps_apple_timebase(&numer, &denom);
+    return (1000000000ULL * (uint64_t)denom) / (uint64_t)numer;
+#else
+    return 10000000ULL;
+#endif
+}
+
+uint64_t PSRecompQpcNow(void) {
+#ifdef __APPLE__
+    return mach_continuous_time();
+#else
+    return PSRecompMonotonicNs() / 100ULL;
+#endif
+}
+
+uint64_t PSRecompMonotonicNs(void) {
+#ifdef _WIN32
+    static LARGE_INTEGER freq;
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    uint64_t f = (uint64_t)freq.QuadPart;
+    uint64_t t = (uint64_t)now.QuadPart;
+    return (t / f) * 1000000000ULL + ((t % f) * 1000000000ULL) / f;
+#elif defined(__APPLE__)
+    uint32_t numer, denom;
+    ps_apple_timebase(&numer, &denom);
     uint64_t t = mach_continuous_time();
     if (__builtin_expect(numer == 125u && denom == 3u, 1)) {
         // Apple Silicon 24 MHz clock: native 64-bit UMULH (~4 cycles, zero __udivti3).
@@ -726,6 +753,26 @@ void ps_native_memset(CPU *c) {
     if (c->r8) memset((void *)(uintptr_t)c->rcx, (int)(c->rdx & 0xffu), (size_t)c->r8);
     c->rax = c->rcx;
 }
+
+void ps_native_sqrtf(CPU *c)  { c->xmm[0].f[0] = sqrtf(c->xmm[0].f[0]); }
+void ps_native_cosf(CPU *c)   { c->xmm[0].f[0] = cosf(c->xmm[0].f[0]); }
+void ps_native_sinf(CPU *c)   { c->xmm[0].f[0] = sinf(c->xmm[0].f[0]); }
+void ps_native_floorf(CPU *c) { c->xmm[0].f[0] = floorf(c->xmm[0].f[0]); }
+void ps_native_fmodf(CPU *c)  { c->xmm[0].f[0] = fmodf(c->xmm[0].f[0], c->xmm[1].f[0]); }
+void ps_native_atan2f(CPU *c) { c->xmm[0].f[0] = atan2f(c->xmm[0].f[0], c->xmm[1].f[0]); }
+void ps_native_tanf(CPU *c)   { c->xmm[0].f[0] = tanf(c->xmm[0].f[0]); }
+void ps_native_acosf(CPU *c)  { c->xmm[0].f[0] = acosf(c->xmm[0].f[0]); }
+void ps_native_floor(CPU *c)  { c->xmm[0].d[0] = floor(c->xmm[0].d[0]); }
+void ps_native_powf(CPU *c)   { c->xmm[0].f[0] = powf(c->xmm[0].f[0], c->xmm[1].f[0]); }
+void ps_native_pow(CPU *c)    { c->xmm[0].d[0] = pow(c->xmm[0].d[0], c->xmm[1].d[0]); }
+void ps_native_asinf(CPU *c)  { c->xmm[0].f[0] = asinf(c->xmm[0].f[0]); }
+void ps_native_ceil(CPU *c)   { c->xmm[0].d[0] = ceil(c->xmm[0].d[0]); }
+void ps_native_sqrt(CPU *c)   { c->xmm[0].d[0] = sqrt(c->xmm[0].d[0]); }
+void ps_native_atanf(CPU *c)  { c->xmm[0].f[0] = atanf(c->xmm[0].f[0]); }
+void ps_native_expf(CPU *c)   { c->xmm[0].f[0] = expf(c->xmm[0].f[0]); }
+void ps_native_ceilf(CPU *c)  { c->xmm[0].f[0] = ceilf(c->xmm[0].f[0]); }
+void ps_native_logf(CPU *c)   { c->xmm[0].f[0] = logf(c->xmm[0].f[0]); }
+void ps_native_log(CPU *c)    { c->xmm[0].d[0] = log(c->xmm[0].d[0]); }
 
 // ---------------- setjmp / C++ EH stubs ----------------
 

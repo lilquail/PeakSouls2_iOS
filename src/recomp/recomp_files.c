@@ -572,7 +572,7 @@ static unsigned complete_io_locked(uint64_t ovl, uint32_t count, uint32_t error,
     uint64_t handle = rd64(ovl + 24) & ~1ULL;
     GuestHandle *ev = ps_get_handle_locked(handle);
     if (ev && ev->kind == H_EVENT) {
-        ev->signaled = 1;
+        ps_event_set_locked(ev);
         return ps_notify_handle_collect_locked(handle, woken);
     }
     return 0;

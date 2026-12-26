@@ -80,6 +80,9 @@ void ps_audio_set_realtime(int enabled);
 // Safe to call from an iOS AudioQueue callback or a Windows audio thread / unit test.
 void ps_audio_mix(float *out_lr, uint32_t frames);
 uint64_t ps_audio_mixed_frames(void);
+#ifdef __APPLE__
+void ps_audio_cpu_ns(uint64_t *mix, uint64_t *feeder);
+#endif
 
 #ifdef __cplusplus
 }

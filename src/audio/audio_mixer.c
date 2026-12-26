@@ -12,6 +12,12 @@
 #include <sys/time.h>
 #include <time.h>
 #ifdef __APPLE__
+#include "../graphics/cpu_timing.h"
+static _Atomic uint64_t g_mix_cpu, g_feeder_cpu;
+void ps_audio_cpu_ns(uint64_t *mix, uint64_t *feeder) {
+    *mix = atomic_load_explicit(&g_mix_cpu, memory_order_relaxed);
+    *feeder = atomic_load_explicit(&g_feeder_cpu, memory_order_relaxed);
+}
 extern int pthread_set_qos_class_self_np(unsigned int qos_class, int relative_priority);
 #endif
 #endif
@@ -356,6 +362,10 @@ static void *feeder_thread_fn(void *arg) {
         }
     }
     feeder_pump_once();
+#ifdef __APPLE__
+    // This dedicated thread lives for one realtime session.
+    atomic_store_explicit(&g_feeder_cpu, PSCPUTimeNS(CLOCK_THREAD_CPUTIME_ID), memory_order_relaxed);
+#endif
     return NULL;
 }
 #endif
@@ -625,6 +635,10 @@ void ps_audio_set_realtime(int enabled) {
     mix_ensure_init();
     atomic_store_explicit(&g_realtime_mode, enabled != 0, memory_order_release);
     if (enabled) {
+#ifdef __APPLE__
+        atomic_store_explicit(&g_mix_cpu, 0, memory_order_relaxed);
+        atomic_store_explicit(&g_feeder_cpu, 0, memory_order_relaxed);
+#endif
         feeder_ensure_started();
     } else {
         feeder_stop_and_join();
@@ -958,6 +972,9 @@ void ps_audio_mix(float *out_lr, uint32_t frames) {
     }
 
     int realtime = atomic_load_explicit(&g_realtime_mode, memory_order_acquire);
+#ifdef __APPLE__
+    uint64_t startCPU = PSCPUTimeNS(CLOCK_THREAD_CPUTIME_ID);
+#endif
     MixStream *finished_streams[PS_AUDIO_MAX_VOICES];
     int finished_n = 0;
 
@@ -1121,6 +1138,10 @@ void ps_audio_mix(float *out_lr, uint32_t frames) {
         }
     }
     atomic_fetch_add_explicit(&g_mixed_frames, frames, memory_order_relaxed);
+#ifdef __APPLE__
+    atomic_fetch_add_explicit(&g_mix_cpu, PSCPUDelta(startCPU, PSCPUTimeNS(CLOCK_THREAD_CPUTIME_ID)),
+                              memory_order_relaxed);
+#endif
 }
 
 uint32_t ps_audio_voice_position_ms(uint32_t handle) {

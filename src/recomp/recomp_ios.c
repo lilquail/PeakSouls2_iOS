@@ -2,6 +2,7 @@
 #include "recomp_ios.h"
 #include "scholar_input.h"
 #include "recomp_rt.h"
+#include "../audio/audio_mixer.h"
 #include "../graphics/ps_lock.h"
 #include "../ios/Prologue.h"
 #include <fcntl.h>
@@ -26,6 +27,8 @@ static PSFastLock g_log_lock = PS_FAST_LOCK_INIT;
 static char g_log_ring[PS_LOG_RING_SIZE];
 static unsigned g_log_pos, g_log_len;
 static uint64_t g_log_t0_ns;
+static uint64_t g_process_start;
+static PSGuestCPUTotals g_guest_cpu;
 static char g_last_crash[512];
 static _Atomic unsigned g_fault_count;
 static _Atomic unsigned g_fault_ready;
@@ -56,6 +59,8 @@ void PSAOTLogBegin(const char *path) {
     g_log_pos = 0;
     g_log_len = 0;
     g_log_t0_ns = PSRecompMonotonicNs();
+    g_process_start = PSCPUTimeNS(CLOCK_PROCESS_CPUTIME_ID);
+    g_guest_cpu = (PSGuestCPUTotals){0};
     g_last_crash[0] = '\0';
     atomic_store_explicit(&g_fault_ready, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_fault_count, 0u, memory_order_relaxed);
@@ -134,6 +139,39 @@ void movie_skip(CPU *c) { PSMovieCancel(); c->rsp += 8; }
 void movie_abort(CPU *c) { PSMovieCancel(); c->rsp += 8; }
 void movie_release(CPU *c) { PSMovieClose(); c->rsp += 8; }
 
+void PSAOTFinishThread(PSRecompThreadState *ts, uint64_t startCPU) {
+    ts->cpu_usage.tid = ts->tid;
+    ts->cpu_usage.ns = PSCPUDelta(startCPU, PSCPUTimeNS(CLOCK_THREAD_CPUTIME_ID));
+    ps_fast_lock(&g_log_lock);
+    PSAccumulateGuestCPU(&g_guest_cpu, ts->cpu_usage);
+    ps_fast_unlock(&g_log_lock);
+}
+
+static void report_session_cpu(char *out, unsigned capacity, unsigned presenter) {
+    ps_fast_lock(&g_log_lock);
+    PSGuestCPUTotals total = g_guest_cpu;
+    uint64_t start = g_process_start;
+    ps_fast_unlock(&g_log_lock);
+    uint64_t mix, feeder;
+    ps_audio_cpu_ns(&mix, &feeder);
+    uint64_t process = PSCPUDelta(start, PSCPUTimeNS(CLOCK_PROCESS_CPUTIME_ID));
+    int n = snprintf(out, capacity,
+        "\nSession CPU (s) - process %.2f, guest %.2f (%u finished, present tid %u), mix %.2f, feeder %.2f",
+        process / 1e9, total.ns / 1e9, total.finished, presenter, mix / 1e9, feeder / 1e9);
+    for (unsigned i = 0; i < PS_CPU_TOP && total.top[i].ns && n > 0 && (unsigned)n < capacity; ++i) {
+        const PSGuestCPU *w = &total.top[i];
+        out += n;
+        capacity -= (unsigned)n;
+        n = snprintf(out, capacity,
+            "\nGuest tid %u%s%s - %.2f CPU s, yields %llu, polls %llu, waits %llu (imm %llu fn 0x%llx ret 0x%llx h 0x%x kind %u), sleeps %llu, start 0x%llx",
+            w->tid, w->name[0] ? " " : "", w->name,
+            w->ns / 1e9, (unsigned long long)w->yields, (unsigned long long)w->polls,
+            (unsigned long long)w->waits, (unsigned long long)w->imm_waits,
+            (unsigned long long)w->wait_fn, (unsigned long long)w->wait_ret, w->wait_h, w->wait_kind,
+            (unsigned long long)w->sleeps, (unsigned long long)w->start_fn);
+    }
+}
+
 unsigned PSAOTPerfReport(char *out, unsigned capacity) {
     if (!out || !capacity) return 0;
     PSRecompPerfStats p;
@@ -155,6 +193,8 @@ unsigned PSAOTPerfReport(char *out, unsigned capacity) {
         PSMovieReport(out+n,capacity-(unsigned)n);
         n = (int)strlen(out);
         PSRecompWaitReport(out+n,capacity-(unsigned)n);
+        n = (int)strlen(out);
+        report_session_cpu(out+n, capacity-(unsigned)n, p.focus_tid);
         return (unsigned)strlen(out);
     }
     return (unsigned)n < capacity ? (unsigned)n : capacity - 1u;
@@ -162,9 +202,7 @@ unsigned PSAOTPerfReport(char *out, unsigned capacity) {
 
 uint64_t PSAOTSamplePerf(PSRecompPerfStats *out) {
     PSRecompGetPerfStats(out);
-    struct timespec ts = {0, 0};
-    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return 0;
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    return PSCPUTimeNS(CLOCK_THREAD_CPUTIME_ID);
 }
 
 void PSAOTSetKeyboardHandler(PSAOTKeyboardFn fn) {
@@ -399,10 +437,13 @@ void PSAOTExit(unsigned code) {
 int PSAOTCanReuse(void) {
     return (int)atomic_load(&reusable);
 }
+extern size_t malloc_zone_pressure_relief(void *zone, size_t goal);
+
 static void reset_session_now(void) {
     PSRecompFmodReset();
     PSRecompWin32Reset();
     PSRecompResetImage();
+    malloc_zone_pressure_relief(NULL, 0);
     cancelFlag = NULL;
     atomic_store(&reusable, 0);
     atomic_store(&exiting, 0);
@@ -477,8 +518,10 @@ int PSAOTRun(const char *game, const char *saves, const char *work, uint64_t use
     PSRecompThreadState *ts=PSRecompThread(cpu);
     ts->has_exit_jb=1;
     PSAOTLogLine("aot", "enter guest");
+    uint64_t startCPU = PSCPUTimeNS(CLOCK_THREAD_CPUTIME_ID);
     if (PS_SETJMP(ts->exit_jb)==0 && !PSAOTCancelled())
         ts->exit_code=(uint32_t)PSRecompGuestCall(cpu,gentry,0,NULL);
+    PSAOTFinishThread(ts, startCPU);
     ts->has_exit_jb=0;
     PSRecompClearCurrentCPU();
     PSRecompReleaseHeldCS(ts);

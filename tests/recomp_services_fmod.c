@@ -44,6 +44,25 @@ static void test_bank_transition(void) {
         assert(fsb5_read_bytes(stream, 68, &data, sizeof data) == sizeof data && data == i);
         fsb5_release(stream);
     }
+
+    // unloadFSB with stream_inst < 0 must release ALL matching stream instances, not just the first.
+    uint64_t s0 = 0, s1 = 0;
+    c.rdx = PTR(bytes); c.r8 = FMOD_MODE_OPENMEMORY_POINT;
+    c.r9 = PTR(info); stack[5] = PTR(&s0);
+    I_fmodex64_dll__createSound_System_FMOD__QEAA_AW4FMOD_RESULT__PEBDIPEAUFMOD_CREATESOUNDEXINFO__PEAPEAVSound_2__Z(&c);
+    assert(!c.rax && s0);
+    stack[5] = PTR(&s1);
+    I_fmodex64_dll__createSound_System_FMOD__QEAA_AW4FMOD_RESULT__PEBDIPEAUFMOD_CREATESOUNDEXINFO__PEAPEAVSound_2__Z(&c);
+    assert(!c.rax && s1);
+    c.rdx = PTR("multi.fsb"); c.r8 = 0; c.r9 = s0; stack[5] = 0;
+    I_fmod_event64_dll__preloadFSB_EventSystem_FMOD__QEAA_AW4FMOD_RESULT__PEBDHPEAVSound_2__N_Z(&c);
+    c.rdx = PTR("multi.fsb"); c.r8 = 1; c.r9 = s1; stack[5] = 0;
+    I_fmod_event64_dll__preloadFSB_EventSystem_FMOD__QEAA_AW4FMOD_RESULT__PEBDHPEAVSound_2__N_Z(&c);
+    c.rdx = PTR("multi.fsb"); c.r8 = (uint64_t)(int64_t)-1;
+    I_fmod_event64_dll__unloadFSB_EventSystem_FMOD__QEAA_AW4FMOD_RESULT__PEBDH_Z(&c);
+    assert(fm_find_loaded_bank_by_key_locked("multi") == NULL);
+    c.rcx = s0; I_fmodex64_dll__release_Sound_FMOD__QEAA_AW4FMOD_RESULT__XZ(&c);
+    c.rcx = s1; I_fmodex64_dll__release_Sound_FMOD__QEAA_AW4FMOD_RESULT__XZ(&c);
 }
 
 typedef struct { uint8_t *buf; size_t pos, cap; } BufWr;

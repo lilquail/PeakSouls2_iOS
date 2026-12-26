@@ -15,6 +15,8 @@ unsigned PSAOTLogRead(char *out, unsigned capacity);
 uint64_t PSAOTKuserTraps(void);
 unsigned PSAOTPerfReport(char *out, unsigned capacity);
 uint64_t PSAOTSamplePerf(PSRecompPerfStats *out);
+struct PSRecompThreadState;
+void PSAOTFinishThread(struct PSRecompThreadState *ts, uint64_t startCPU);
 typedef void (*PSAOTKeyboardFn)(const char *desc, const char *existing,
                                 uint32_t max_chars, int is_password);
 void PSAOTSetKeyboardHandler(PSAOTKeyboardFn fn);

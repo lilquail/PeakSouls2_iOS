@@ -44,6 +44,7 @@ void I_ws2_32_dll__23(CPU *c);
 void I_ws2_32_dll__111(CPU *c);
 void I_ws2_32_dll_getaddrinfo(CPU *c);
 void I_ws2_32_dll_WSACreateEvent(CPU *c);
+void I_ws2_32_dll_WSAEnumNetworkEvents(CPU *c);
 void I_ws2_32_dll_WSAWaitForMultipleEvents(CPU *c);
 void I_ws2_32_dll_WSASetEvent(CPU *c);
 void I_ws2_32_dll_WSACloseEvent(CPU *c);

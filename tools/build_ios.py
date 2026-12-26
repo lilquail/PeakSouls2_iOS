@@ -46,7 +46,7 @@ LIBS = {
         "___memcpy_chk ___memset_chk ___stderrp ___strcpy_chk ___tolower _abort _calloc _CC_SHA256_Final "
         "_CC_SHA256_Init _CC_SHA256_Update _closedir _dirfd _fclose _fflush _fileno _fopen _fread "
         "_CCCrypt _CC_SHA1 _pwrite _free _fseek _fseeko _fstat _fstatat _ftello _ftruncate _fwrite _ldexp _lstat _malloc "
-        "_malloc_create_zone _malloc_destroy_zone _malloc_zone_malloc _malloc_zone_calloc _malloc_zone_realloc _malloc_zone_free "
+        "_malloc_create_zone _malloc_destroy_zone _malloc_zone_malloc _malloc_zone_calloc _malloc_zone_realloc _malloc_zone_free _malloc_zone_pressure_relief "
         "_mkdir _mmap _mprotect _munmap _opendir _pthread_attr_destroy _pthread_attr_init "
         "_pthread_attr_setdetachstate _pthread_attr_setstacksize _pthread_cond_broadcast _pthread_cond_init "
         "_pthread_cond_destroy _pthread_cond_signal "
@@ -58,14 +58,14 @@ LIBS = {
         "_statvfs _chmod _gmtime_r _timegm _gettimeofday __setjmp _fcntl "
         "___error _CC_SHA256 _sigaction _signal "
         "___stack_chk_fail ___stack_chk_guard _bzero _memset _memcpy _memmove _memcmp _arc4random_buf "
-        "_cos _sin ___sincos_stret ___sincosf_stret _cosf _sinf _pow _powf _exp _exp2f _log _floor _ceil _fabs _fabsf _sqrt _sqrtf _tanhf _qsort _realloc _memset_pattern16 ___assert_rtn "
+        "_cos _sin ___sincos_stret ___sincosf_stret _cosf _sinf _pow _powf _exp _expf _exp2f _log _logf _floor _floorf _ceil _ceilf _fabs _fabsf _sqrt _sqrtf _tanhf _qsort _realloc _memset_pattern16 ___assert_rtn "
         "_task_info _mach_task_self_ __tlv_bootstrap __NSConcreteStackBlock __Unwind_Resume "
         "__NSConcreteGlobalBlock __Block_object_assign __Block_object_dispose "
         "_usleep _clock_gettime _mach_continuous_time _mach_timebase_info _open _read _pread _write _fsync _lseek _close "
         "_sigsetjmp _siglongjmp "
-        "_acos _asin _atan _atan2 _bsearch _cosh _exp2 _ferror _fmod _fprintf _fputc _fputs _frexp _ftell "
+        "_acos _acosf _asin _asinf _atan _atanf _atan2 _atan2f _bsearch _cosh _exp2 _ferror _fmod _fmodf _fprintf _fputc _fputs _frexp _ftell "
         "_getenv _hypot _isatty _localtime_r _memchr _mktime _nanosleep _posix_memalign _scalbn _sinh _sscanf "
-        "_strcspn _strerror_r _strspn _strtod _strtol _strtoll _strtoul _strtoull _tan _tanh _vsnprintf",
+        "_strcspn _strerror_r _strspn _strtod _strtol _strtoll _strtoul _strtoull _tan _tanf _tanh _vsnprintf",
     ),
     "z": ("/usr/lib/libz.1.dylib", "_inflate _inflateEnd _inflateInit2_ _zlibVersion"),
     "objc": (

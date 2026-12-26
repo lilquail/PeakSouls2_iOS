@@ -1237,23 +1237,24 @@ void I_fmod_event64_dll__unloadFSB_EventSystem_FMOD__QEAA_AW4FMOD_RESULT__PEBDH_
     int stream_inst = (int)c->r8;
     char key[128];
     fm_normalize_bank_key(filename, key);
-    Fsb5Bank *old = NULL;
+    Fsb5Bank *old[FM_PRELOADS];
+    int old_count = 0;
     if (key[0]) {
         fm_lock();
         for (int i = 0; i < FM_PRELOADS; ++i) {
             if (fm_preloads[i].bank && strcmp(fm_preloads[i].bank_key, key) == 0 &&
                 (stream_inst < 0 || fm_preloads[i].stream_instance == stream_inst)) {
-                old = fm_preloads[i].bank;
+                old[old_count++] = fm_preloads[i].bank;
                 fm_preloads[i].bank = NULL;
                 fm_preloads[i].bank_key[0] = '\0';
-                break;
+                if (stream_inst >= 0) break;
             }
         }
         fm_unlock();
     }
-    if (old) {
+    for (int i = 0; i < old_count; ++i) {
         atomic_fetch_add(&fm_bank_unloads, 1);
-        fsb5_release(old);
+        fsb5_release(old[i]);
     }
     c->rax = 0;
 }

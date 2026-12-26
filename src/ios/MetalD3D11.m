@@ -460,12 +460,14 @@ static void appendDiskShader(PSMetalD3D11 *self, uint64_t h1, uint64_t h2, uint8
                              const PSDxbcShaderInfo *info, const char *msl, size_t msl_len) {
     if (!self->_shaderCacheURL || !msl || !msl_len || msl_len > (1u << 20)) return;
     ps_fast_lock(&self->_archiveLock);
-    if (!self->_shaderDiskBuf) {
-        PSShaderDiskHeader hdr = {
-            PS_SHADER_CACHE_MAGIC, PS_SHADER_CACHE_VER, (uint32_t)sizeof(PSDxbcShaderInfo), 0u
-        };
-        self->_shaderDiskBuf = [NSMutableData dataWithLength:0];
-        [self->_shaderDiskBuf appendBytes:&hdr length:sizeof(hdr)];
+    if (!self->_shaderDiskDelta) {
+        self->_shaderDiskDelta = [NSMutableData dataWithLength:0];
+        if (!self->_shaderDiskHasHeader) {
+            PSShaderDiskHeader hdr = {
+                PS_SHADER_CACHE_MAGIC, PS_SHADER_CACHE_VER, (uint32_t)sizeof(PSDxbcShaderInfo), 0u
+            };
+            [self->_shaderDiskDelta appendBytes:&hdr length:sizeof(hdr)];
+        }
     }
     PSShaderDiskRecord rec = {0};
     rec.h1 = h1;
@@ -473,9 +475,8 @@ static void appendDiskShader(PSMetalD3D11 *self, uint64_t h1, uint64_t h2, uint8
     rec.mslLen = (uint32_t)msl_len;
     rec.stage = stage;
     rec.info = *info;
-    [self->_shaderDiskBuf appendBytes:&rec length:sizeof(rec)];
-    [self->_shaderDiskBuf appendBytes:msl length:msl_len];
-    self->_shaderDiskDirty = 1;
+    [self->_shaderDiskDelta appendBytes:&rec length:sizeof(rec)];
+    [self->_shaderDiskDelta appendBytes:msl length:msl_len];
     ps_fast_unlock(&self->_archiveLock);
 }
 
@@ -527,39 +528,41 @@ static void loadPrewarmedShaders(PSMetalD3D11 *self) {
         close(fd);
         return;
     }
-    NSMutableData *raw = [NSMutableData dataWithLength:(NSUInteger)size];
-    if (!raw) { close(fd); return; }
-    uint8_t *buf = (uint8_t *)raw.mutableBytes;
-    NSUInteger got = 0;
-    while (got < (NSUInteger)size) {
-        long r = read(fd, buf + got, (NSUInteger)size - got);
-        if (r <= 0) break;
-        got += (NSUInteger)r;
-    }
-    close(fd);
-    if (got != (NSUInteger)size) return;
+    @autoreleasepool {
+        NSMutableData *raw = [NSMutableData dataWithLength:(NSUInteger)size];
+        if (!raw) { close(fd); return; }
+        uint8_t *buf = (uint8_t *)raw.mutableBytes;
+        NSUInteger got = 0;
+        while (got < (NSUInteger)size) {
+            long r = read(fd, buf + got, (NSUInteger)size - got);
+            if (r <= 0) break;
+            got += (NSUInteger)r;
+        }
+        close(fd);
+        if (got != (NSUInteger)size) return;
 
-    PSShaderDiskHeader hdr;
-    __builtin_memcpy(&hdr, buf, sizeof(hdr));
-    if (hdr.magic != PS_SHADER_CACHE_MAGIC || hdr.version != PS_SHADER_CACHE_VER ||
-        hdr.infoSize != (uint32_t)sizeof(PSDxbcShaderInfo)) {
-        return;
-    }
+        PSShaderDiskHeader hdr;
+        __builtin_memcpy(&hdr, buf, sizeof(hdr));
+        if (hdr.magic != PS_SHADER_CACHE_MAGIC || hdr.version != PS_SHADER_CACHE_VER ||
+            hdr.infoSize != (uint32_t)sizeof(PSDxbcShaderInfo)) {
+            return;
+        }
 
-    self->_shaderDiskBuf = raw;
-    NSUInteger pos = sizeof(hdr);
-    while (pos + sizeof(PSShaderDiskRecord) <= got) {
-        PSShaderDiskRecord rec;
-        __builtin_memcpy(&rec, buf + pos, sizeof(rec));
-        pos += sizeof(PSShaderDiskRecord);
-        if (!rec.h1 || !rec.mslLen || pos + rec.mslLen > got) break;
-        const char *msl = (const char *)(buf + pos);
-        pos += rec.mslLen;
+        self->_shaderDiskHasHeader = 1;
+        NSUInteger pos = sizeof(hdr);
+        while (pos + sizeof(PSShaderDiskRecord) <= got) {
+            PSShaderDiskRecord rec;
+            __builtin_memcpy(&rec, buf + pos, sizeof(rec));
+            pos += sizeof(PSShaderDiskRecord);
+            if (!rec.h1 || !rec.mslLen || pos + rec.mslLen > got) break;
+            const char *msl = (const char *)(buf + pos);
+            pos += rec.mslLen;
 
-        unsigned empty = PS_SHADER_SLOTS;
-        if (findShaderSlot(self, rec.h1, rec.h2, rec.stage, &empty) >= 0 || empty >= PS_SHADER_SLOTS)
-            continue;
-        queueShaderJob(self, rec.h1, rec.h2, rec.stage, empty, msl, rec.mslLen, nil, &rec.info, NULL);
+            unsigned empty = PS_SHADER_SLOTS;
+            if (findShaderSlot(self, rec.h1, rec.h2, rec.stage, &empty) >= 0 || empty >= PS_SHADER_SLOTS)
+                continue;
+            queueShaderJob(self, rec.h1, rec.h2, rec.stage, empty, msl, rec.mslLen, nil, &rec.info, NULL);
+        }
     }
 }
 
@@ -730,7 +733,7 @@ static void applyBlend(MTLRenderPipelineColorAttachmentDescriptor *a, const PSD3
 
 static void enqueueArchivePso(PSMetalD3D11 *self, MTLRenderPipelineDescriptor *pd) {
     if (!self->_archiveQueue || !self->_binaryArchive || !self->_archiveURL) return;
-    if (__atomic_load_n(&self->_archivePending, __ATOMIC_RELAXED) >= PS_PSO_CACHE_MAX) return;
+    if (__atomic_load_n(&self->_archivePending, __ATOMIC_RELAXED) >= 128) return;
     MTLRenderPipelineDescriptor *copy = [pd copy];
     if (!copy) return;
     copy.binaryArchives = nil;
@@ -778,17 +781,9 @@ BOOL ps_metal_get_or_build_pso(
     key.stencil_fmt = (wantStencil && key.dsv_fmt == MTLPixelFormatDepth32Float_Stencil8)
         ? key.dsv_fmt : 0;
 
-    if (self->_lastPso && __builtin_memcmp(&self->_lastPsoKey, &key, sizeof key) == 0) {
-        ++self->_pipelines.hits;
-        *psoOut = self->_lastPso;
-        return 1;
-    }
-
     unsigned cached = PSPsoFind(&self->_pipelines, &key);
     if (cached) {
-        self->_lastPsoKey = key;
-        self->_lastPso = self->_psoCache[cached];
-        *psoOut = self->_lastPso;
+        *psoOut = self->_psoCache[cached];
         return 1;
     }
 
@@ -855,8 +850,6 @@ BOOL ps_metal_get_or_build_pso(
         if (self->_pipelines.count == PS_PSO_CACHE_MAX) ++self->_work.evictions;
         unsigned index = PSPsoInsert(&self->_pipelines, &key);
         self->_psoCache[index] = pso;
-        self->_lastPsoKey = key;
-        self->_lastPso = pso;
         *psoOut = pso;
         return 1;
     }
@@ -868,16 +861,33 @@ static void serializeArchivesNow(PSMetalD3D11 *s) {
     if (!s) return;
     NSFileManager *fm = [NSFileManager defaultManager];
     BOOL archiveWrote = 0;
-    NSData *shaderSnap = nil;
     ps_fast_lock(&s->_archiveLock);
     if (s->_archiveDirty && s->_binaryArchive && s->_archiveURL && s->_archiveTmpURL) {
         NSError *err = nil;
         [fm removeItemAtURL:s->_archiveTmpURL error:NULL];
         archiveWrote = [s->_binaryArchive serializeToURL:s->_archiveTmpURL error:&err];
     }
-    if (s->_shaderDiskDirty && s->_shaderDiskBuf && s->_shaderCacheURL) {
-        shaderSnap = [s->_shaderDiskBuf copy];
-        if (shaderSnap) s->_shaderDiskDirty = 0;
+    if (s->_shaderDiskDelta && s->_shaderDiskDelta.length && s->_shaderCacheURL) {
+        const char *path = s->_shaderCacheURL.fileSystemRepresentation;
+        if (path) {
+            int flags = s->_shaderDiskHasHeader ? (O_WRONLY | O_CREAT | O_APPEND) : (O_WRONLY | O_CREAT | O_TRUNC);
+            int fd = open(path, flags, 0644);
+            if (fd >= 0) {
+                const uint8_t *p = (const uint8_t *)s->_shaderDiskDelta.bytes;
+                NSUInteger rem = s->_shaderDiskDelta.length;
+                while (rem) {
+                    long w = write(fd, p, rem);
+                    if (w <= 0) break;
+                    p += w;
+                    rem -= (NSUInteger)w;
+                }
+                close(fd);
+                if (!rem) {
+                    s->_shaderDiskHasHeader = 1;
+                    s->_shaderDiskDelta = nil;
+                }
+            }
+        }
     }
     ps_fast_unlock(&s->_archiveLock);
     if (archiveWrote) {
@@ -890,14 +900,6 @@ static void serializeArchivesNow(PSMetalD3D11 *s) {
             ps_fast_unlock(&s->_archiveLock);
         } else {
             [fm removeItemAtURL:s->_archiveTmpURL error:NULL];
-        }
-    }
-    if (shaderSnap && s->_shaderCacheURL) {
-        NSError *err = nil;
-        if (![shaderSnap writeToURL:s->_shaderCacheURL options:NSDataWritingAtomic error:&err]) {
-            ps_fast_lock(&s->_archiveLock);
-            s->_shaderDiskDirty = 1;
-            ps_fast_unlock(&s->_archiveLock);
         }
     }
 }
@@ -917,7 +919,7 @@ static void runArchiveOp(PSMetalD3D11 *s, MTLRenderPipelineDescriptor *desc, BOO
     if ([s->_binaryArchive addRenderPipelineFunctionsWithDescriptor:desc error:&err]) {
         s->_archiveDirty = 1;
         ++s->_archiveAdded;
-        if (++s->_archiveUnsaved >= 64u) flush = 1;
+        if (++s->_archiveUnsaved >= 256u) flush = 1;
     }
     ps_fast_unlock(&s->_archiveLock);
     if (flush) serializeArchivesNow(s);
@@ -982,11 +984,10 @@ static void stopSubmissionAndCompiler(PSMetalD3D11 *self, BOOL cancelArchives) {
         _compileOpts.optimizationLevel = MTLLibraryOptimizationLevelDefault;
         _compileOpts.mathMode = MTLMathModeFast;
     }
-    NSUInteger cores = [NSProcessInfo processInfo].activeProcessorCount;
-    _compilerMaxOps = (cores >= 6) ? 4 : 2;
+    _compilerMaxOps = 2;
     _compiler = [NSOperationQueue new];
     _compiler.maxConcurrentOperationCount = _compilerMaxOps;
-    _compiler.qualityOfService = NSQualityOfServiceUserInitiated;
+    _compiler.qualityOfService = NSQualityOfServiceUtility;
     _archiveQueue = [NSOperationQueue new];
     _archiveQueue.maxConcurrentOperationCount = 1;
     _archiveQueue.qualityOfService = NSQualityOfServiceUtility;
@@ -1202,9 +1203,7 @@ static void stopSubmissionAndCompiler(PSMetalD3D11 *self, BOOL cancelArchives) {
         _archiveURL = nil;
         _archiveTmpURL = nil;
         _shaderCacheURL = nil;
-        _shaderDiskBuf = nil;
-        _lastPso = nil;
-        _lastPsoKey = (PSPsoKey){0};
+        _shaderDiskDelta = nil;
         for (unsigned i = 1; i <= _pipelines.used; ++i) _psoCache[i] = nil;
         for (unsigned i = 1; i < _rt.next_unused; ++i) _slots[i] = nil;
         _screen = nil;
@@ -1232,6 +1231,7 @@ static void stopSubmissionAndCompiler(PSMetalD3D11 *self, BOOL cancelArchives) {
         _presentPassDesc = nil;
         for (unsigned i = 0; i < 6; ++i) _dummyTex[i] = nil;
     }
+    malloc_zone_pressure_relief(NULL, 0);
 #ifdef PS_AOT
     PSAOTLogLine("metal", [NSString stringWithFormat:@"drained %.1f -> %.1f MiB, session cache only",
         (double)_bytesBeforeDrain / 1048576.0, (double)_device.currentAllocatedSize / 1048576.0].UTF8String);
