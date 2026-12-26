@@ -185,10 +185,19 @@ class DevTests(unittest.TestCase):
             f"[+{i * 5}.00s][sample] submitted {i * 300}, displayed {i * 300}, age ms 10/10, GPU errors 0, Metal 580 MiB"
             for i in range(1, 90)
         ]
+        long_lines += [
+            "Battery timeline • elapsed/active seconds, level, power, FPS cap, thermal",
+            "0/0 35% charging 30 nominal start",
+            "32 earlier readings omitted",
+            *(f"{i*60}/{i*60-120} 45% unplugged 30 fair" for i in range(33, 159)),
+            "9540/9420 30% unplugged 30 fair stop",
+        ]
         long_text = "\n".join(long_lines)
         self.assertGreater(len(long_text), 8000)
         code, reply = self.request("report", {"kind": "results", "text": long_text})
         self.assertEqual((code, json.loads(reply)["match"]), (200, "current"))
+        saved = (self.folder / "reports").glob("*-results.txt")
+        self.assertTrue(any(long_text in path.read_text(encoding="utf-8") for path in saved))
 
     def test_recovered_session_and_pending_stop(self):
         self.server.build = self.ready

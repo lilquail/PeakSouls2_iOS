@@ -244,7 +244,11 @@ static void check_passes(void) {
     state.ps = 32;
     state.blend_state = 33;
     PSMetalTargets next = PSMetalDrawTargets(&state);
-    assert(PSMetalSameTargets(&first, &next));
+    assert(PSMetalDrawTransition(&first, &next, 0, 0, 0, 0) == PS_PASS_KEEP);
+    assert(PSMetalDrawTransition(&first, &next, 1, 0, 0, 0) == PS_PASS_NATIVE);
+    assert(PSMetalDrawTransition(&first, &next, 0, 1, 0, 0) == PS_PASS_MOTION);
+    assert(PSMetalDrawTransition(&first, &next, 0, 0, 1, 0) == PS_PASS_STENCIL);
+    assert(PSMetalDrawTransition(&first, &next, 0, 0, 0, 1) == PS_PASS_VISIBILITY);
     PSMetalClears clears = {0};
     assert(PSMetalQueueColor(&clears, 11, (const float[4]){0,0,0,1}));
     assert(PSMetalQueueColor(&clears, 11, (const float[4]){1,0,0,1}));
@@ -255,15 +259,17 @@ static void check_passes(void) {
     assert(clears.depthCount == 1 && dc12 && dc12->flags == 3 && dc12->depth == 0.75f && dc12->stencil == 7);
     assert(!PSMetalClearColor(&clears,10) && PSMetalClearColor(&clears,11)[0] == 1);
     next.dsv = 0;
-    assert(!PSMetalSameTargets(&first,&next));
+    assert(PSMetalDrawTransition(&first, &next, 0, 0, 0, 0) == PS_PASS_DEPTH_CHANGE);
+    next.rtv[0] = 15;
+    assert(PSMetalDrawTransition(&first, &next, 0, 0, 0, 0) == PS_PASS_COLOR_CHANGE);
     state.rtv_count = 1;
     next = PSMetalDrawTargets(&state);
-    assert(!PSMetalSameTargets(&first,&next));
+    assert(PSMetalDrawTransition(&first, &next, 0, 0, 0, 0) == PS_PASS_COLOR_CHANGE);
     state.rtv_count = 2;
     state.rtv[0] = 11;
     state.rtv[1] = 10;
     next = PSMetalDrawTargets(&state);
-    assert(!PSMetalSameTargets(&first,&next));
+    assert(PSMetalDrawTransition(&first, &next, 0, 0, 0, 0) == PS_PASS_COLOR_CHANGE);
 
     // Partial clear extraction, in-place color replacement, and multi-DSV folding
     PSMetalClears multi = {0};
@@ -590,7 +596,16 @@ int main(int argc, char **argv) {
         const float rgba[4] = {0.25f, 0, 0, 1};
         for (int i = 0; i < 3; ++i) assert(PSMetalQueueColor(&pending, rt_rtvs[i], rgba));
         assert(PSMetalQueueDepth(&pending, depth_dsv, PS_D3D_CLEAR_DEPTH, 0.75f, 0));
-        PSHandleId reads[] = {PSMetalViewResource(&rt, rt_srvs[0]), PSMetalViewResource(&rt, depth_srv)};
+        PSD3D11PipelineState draw = {.vs_srv = {rt_srvs[0]}, .ps_srv = {rt_srvs[1], depth_srv}};
+        PSHandleId reads[PS_D3D11_MAX_SRV * 2];
+        PSMetalTargets prior = {.rtv = {rt_rtvs[1], rt_rtvs[0]}, .dsv = depth_dsv};
+        assert(PSMetalDrawInputs(&rt, &draw, 0, 0, reads) == 0);
+        assert(PSMetalDrawInputs(&rt, &draw, 1, 0x80000006u, reads) == 2);
+        assert(reads[0] == rts[0] && reads[1] == depth_tex);
+        assert(PSMetalUsesPriorColor(&rt, &prior, reads, 2));
+        assert(!PSMetalUsesPriorColor(&rt, &prior, reads, 0));
+        prior.rtv[1] = rt_rtvs[2];
+        assert(!PSMetalUsesPriorColor(&rt, &prior, reads, 2)); // Only depth aliases.
         PSMetalClearConflicts inputs = {&rt, NULL, reads, 2};
         assert(PSMetalPartitionClears(&pending, PSMetalMatchConflict, &inputs, &hit) == 2);
         assert(hit.count == 1 && hit.colors[0].view == rt_rtvs[0]);

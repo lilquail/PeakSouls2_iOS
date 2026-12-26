@@ -99,6 +99,7 @@ typedef struct {
     uint32_t                   ringOffset;
     uint64_t                   ringBatchSeq;
     uint64_t                   lastReadBatchSeq;
+    PSMetalStoredColor         storedColor;
     PSHandleId                 parentRes;
     uint32_t                   canonId;
     uint32_t                   byteWidth;
@@ -180,6 +181,9 @@ enum { PS_SCALE_PSO_COLOR, PS_SCALE_PSO_D16, PS_SCALE_PSO_D32, PS_SCALE_PSO_D32S
     MTLRenderPassDescriptor *_presentPassDesc;
     unsigned _passColorMask;
     uint8_t _passColorDiscardMask;
+    PSMetalGuestColors _guestColors;
+    PSMetalColorStats _frameColors;
+    PSMetalColorTrace _colorTrace;
     BOOL _passHasDepth, _passHasStencil, _passHasVis;
     BOOL _passDepthDiscard, _passStencilDiscard;
     id<MTLBuffer> _visBuf;
@@ -337,14 +341,25 @@ static inline uint32_t resDxgiFormat(__unsafe_unretained PSMetalD3D11 *self, PSH
     return 0u;
 }
 
-static inline void markTextureRead(__unsafe_unretained PSMetalD3D11 *self, __unsafe_unretained PSMetalD3D11Slot *s) {
+static inline PSMetalStoredColor *findStoredColor(void *ctx, PSHandleId resource) {
+    __unsafe_unretained PSMetalD3D11 *self = (__bridge PSMetalD3D11 *)ctx;
+    __unsafe_unretained PSMetalD3D11Slot *s = slotOf(self, resource);
+    return s ? &s->storedColor : NULL;
+}
+
+static inline void observeColor(__unsafe_unretained PSMetalD3D11 *self,
+                                 __unsafe_unretained PSMetalD3D11Slot *resource, PSMetalColorUse use) {
+    if (resource && resource->storedColor.pixels)
+        PSMetalObserveColor(&self->_colorTrace, &resource->storedColor, use);
+}
+
+static inline void markTextureUse(__unsafe_unretained PSMetalD3D11 *self,
+                                  __unsafe_unretained PSMetalD3D11Slot *s, PSMetalColorUse use) {
     if (!s) return;
-    if (s->parentRes) {
-        __unsafe_unretained PSMetalD3D11Slot *p = slotOf(self, s->parentRes);
-        if (p) p->lastReadBatchSeq = self->_batchSeq;
-    } else {
-        s->lastReadBatchSeq = self->_batchSeq;
-    }
+    __unsafe_unretained PSMetalD3D11Slot *resource = s->parentRes ? slotOf(self, s->parentRes) : s;
+    if (!resource) return;
+    resource->lastReadBatchSeq = self->_batchSeq;
+    observeColor(self, resource, use);
 }
 
 // ---- Core (MetalD3D11.m) Internal Helpers ----
@@ -356,7 +371,7 @@ uint8_t *ps_metal_reserve_stage(__unsafe_unretained PSMetalD3D11 *self, PSStageA
                                 uint32_t bytes, uint32_t *offOut);
 id<MTLBuffer> ps_metal_alloc_texture_stage(PSMetalD3D11 *self, uint32_t bytes, BOOL forUpload,
                                            uint32_t *offOut, uint8_t **dst);
-void ps_metal_end_pass(PSMetalD3D11 *self);
+void ps_metal_end_pass(PSMetalD3D11 *self, PSMetalPassEnd reason);
 void ps_metal_end_blit(PSMetalD3D11 *self);
 void ps_metal_commit_upload_batch(PSMetalD3D11 *self);
 id<MTLBlitCommandEncoder> ps_metal_upload_blit_encoder(PSMetalD3D11 *self);

@@ -141,6 +141,7 @@ LIBS = {
     "UIKit": (
         None,
         "_UIApplicationMain _UIApplicationUserDidTakeScreenshotNotification _UIApplicationDidReceiveMemoryWarningNotification "
+        "_UIDeviceBatteryLevelDidChangeNotification _UIDeviceBatteryStateDidChangeNotification "
         "_UIGraphicsGetCurrentContext "
         "_NSFontAttributeName _NSForegroundColorAttributeName _NSKernAttributeName "
         "_OBJC_METACLASS_$_UIView _OBJC_METACLASS_$_UIControl _OBJC_METACLASS_$_UIResponder _OBJC_METACLASS_$_UIViewController "

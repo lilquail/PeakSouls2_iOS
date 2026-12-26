@@ -12,7 +12,7 @@ void ps_metal_encode_scale_color(id<MTLRenderPipelineState> pipeline, id<MTLRend
 }
 
 BOOL ps_metal_restore_guest_color(PSMetalD3D11 *self, PSMetalD3D11Slot *res, BOOL willWrite) {
-    ps_metal_end_pass(self);
+    ps_metal_end_pass(self, PS_PASS_TRANSFER);
     ps_metal_end_blit(self);
     @autoreleasepool {
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -27,7 +27,7 @@ BOOL ps_metal_restore_guest_color(PSMetalD3D11 *self, PSMetalD3D11Slot *res, BOO
         ++self->_renderPasses;
         ++self->_work.passes.restores;
     }
-    markTextureRead(self, res);
+    markTextureUse(self, res, PS_USE_REPLACE);
     if (willWrite) res->nativeStamp = 0;
     return 1;
 }
@@ -151,7 +151,7 @@ static BOOL runTemporalUpscale(PSMetalD3D11 *self, __unsafe_unretained PSMetalD3
         return 0;
     // Only the two inputs need their clears now. The tone-map target can
     // still absorb its clear as a load action after MetalFX.
-    ps_metal_end_pass(self);
+    ps_metal_end_pass(self, PS_PASS_UPSCALE);
     PSHandleId inputs[] = {hdr->parentRes, self->_sceneDepth->parentRes};
     ps_metal_drain_resource_clears(self, inputs, 2);
     ps_metal_end_blit(self);
@@ -175,8 +175,8 @@ static BOOL runTemporalUpscale(PSMetalD3D11 *self, __unsafe_unretained PSMetalD3
         if (!ce) return 0;
         // The scene passes may have been submitted in an earlier batch.
         // Keep subsequent texture uploads ordered after both reads here.
-        markTextureRead(self, self->_sceneDepth);
-        markTextureRead(self, hdr);
+        markTextureUse(self, self->_sceneDepth, PS_USE_READ);
+        markTextureUse(self, hdr, PS_USE_READ);
         [ce setComputePipelineState:self->_temporalMotionCS];
         [ce setTexture:self->_sceneDepth->texture atIndex:0];
         [ce setTexture:self->_temporalDepthTex atIndex:1];
@@ -293,6 +293,7 @@ BOOL ps_metal_prepare_temporal_draw(
             if (src && PSMetalGammaDraw(ps) && self->_screenGamma && isSwapchainColor(self, dst)) {
                 __unsafe_unretained PSMetalD3D11Slot *lut = slotOf(self, st->ps_srv[1]);
                 if (lut && lut->texture) {
+                    observeColor(self, slotOf(self, lut->parentRes), PS_USE_READ);
                     self->_gammaSource = src->nativeColor;
                     self->_gammaLutTex = lut->texture;
                     self->_gammaTarget = dst;
@@ -347,7 +348,7 @@ static int uploadMovie(void *context, const uint8_t *planes[3], const int stride
 static int bkPresent(void *u, PSHandleId sc_id, PSHandleId backbuf_id, uint32_t sync_interval, uint32_t flags) {
     (void)sc_id; (void)sync_interval; (void)flags;
     PSMetalD3D11 *self = (__bridge PSMetalD3D11 *)u;
-    ps_metal_end_pass(self);
+    ps_metal_end_pass(self, PS_PASS_PRESENT);
     ps_metal_drain_present_colors(self);
     // Capture before EndFrame resets the camera marker and before the
     // asynchronous presentation handler can observe a different frame.
@@ -436,6 +437,7 @@ static int bkPresent(void *u, PSHandleId sc_id, PSHandleId backbuf_id, uint32_t 
                     ++self->_temporal.stats.gammaFolded;
                 } else {
                     [enc setRenderPipelineState:self->_screen];
+                    if (!bb->nativeStamp) observeColor(self, bb, PS_USE_READ);
                 }
                 [enc setFragmentTexture:screenColor atIndex:0];
             }
@@ -478,6 +480,7 @@ static int bkPresent(void *u, PSHandleId sc_id, PSHandleId backbuf_id, uint32_t 
         }
         double submitted = CACurrentMediaTime();
         @synchronized(self) {
+            PSMetalColorOrigin origin = PS_ORIGIN_CURRENT;
             PSTimingAdd(&self->_timing.drawable, acquired - request);
             self->_work.drawable += acquired - request;
             if (presenting) {
@@ -520,11 +523,19 @@ static int bkPresent(void *u, PSHandleId sc_id, PSHandleId backbuf_id, uint32_t 
                 self->_prevThreadNs = threadNs;
                 self->_hasPrevPerf = 1;
 #endif
-                PSTimingSubmit(&self->_timing, submitted, self->_work);
+                PSFrameTotals *sum = PSTimingSubmit(&self->_timing, submitted, self->_work);
+                if (sum) {
+                    PSMetalAccumulateColors(&sum->colors, &self->_frameColors);
+                    origin = world ? PS_ORIGIN_WORLD : PS_ORIGIN_OTHER;
+                }
                 deadline = PSFrameDeadline(&self->_pacer, fps, mach_absolute_time(), self->_tickToSeconds);
                 if (thermal >= 0) PSTimingThermal(&self->_timing, (unsigned)thermal);
             }
+            PSMetalSubmitColors(&self->_colorTrace, origin, findStoredColor, (__bridge void *)self);
+            self->_timing.world.firstUses = self->_colorTrace.totals[PS_ORIGIN_WORLD];
+            self->_timing.other.firstUses = self->_colorTrace.totals[PS_ORIGIN_OTHER];
             self->_work = (PSFrameCost){0};
+            self->_frameColors = (PSMetalColorStats){0};
         }
     }
     // The frame is already committed. Let workers stream resources while

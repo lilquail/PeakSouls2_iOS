@@ -3,6 +3,8 @@
 #import "Platform.h"
 #include "d3d11_runtime.h"
 
+NSString *PSThermalStateName(NSInteger state);
+
 @interface PSMetalD3D11 : NSObject
 - (instancetype)initWithDevice:(id<MTLDevice>)device width:(uint32_t)width height:(uint32_t)height
                    outputWidth:(uint32_t)outputWidth outputHeight:(uint32_t)outputHeight
@@ -12,6 +14,8 @@
 - (uint32_t)cachedPipelineCount;
 - (BOOL)attachOutput:(CAMetalLayer *)output;
 - (void)setFrameRateLimit:(unsigned)fps;
+- (unsigned)frameRateLimit;
+- (double)activeSeconds;
 - (void)requestWidth:(uint32_t)width height:(uint32_t)height completion:(void (^)(BOOL applied))completion;
 - (NSString *)failure;
 - (NSString *)displayReport;

@@ -5,6 +5,7 @@
 #include "../src/graphics/texture_bc.h"
 #include "../src/graphics/metal_blend.h"
 #include "../src/graphics/frame_timing.h"
+#include "../src/graphics/battery_timing.h"
 #include "../src/graphics/metal_cache.h"
 #include "../src/graphics/metal_pass.h"
 #include "../src/graphics/render_size.h"
@@ -216,6 +217,54 @@ static void test_constant_updates(void) {
     assert(!memcmp(dst + 1, src + 3, 120));
 }
 
+static void test_battery_history(void) {
+    assert(PSBatteryPercent(-1) == -1 && PSBatteryPercent(NAN) == -1);
+    assert(PSBatteryPercent(0) == 0 && PSBatteryPercent(1) == 100);
+    assert(PSBatteryPercent(0.44999f) == 45 && PSBatteryPercent(1.1f) == -1);
+    PSBatteryHistory h = {0};
+    PSBatterySample s = {.percent=35, .power=2, .fps=30, .event=PS_BATTERY_START};
+    assert(PSBatteryRecord(&h, s));
+    s.event = PS_BATTERY_SAMPLE;
+    s.elapsed = 15;
+    s.active = 12;
+    assert(!PSBatteryRecord(&h, s));
+    s.elapsed = 60;
+    s.active = 57;
+    assert(PSBatteryRecord(&h, s));
+    s.elapsed = 65;
+    s.percent = 45;
+    assert(PSBatteryRecord(&h, s));
+    s.power = 1; // Unplugged without a level change.
+    assert(PSBatteryRecord(&h, s) && !PSBatteryRecord(&h, s));
+    s.fps = 40;
+    assert(PSBatteryRecord(&h, s));
+    s.thermal = 1;
+    assert(PSBatteryRecord(&h, s));
+    s.event = PS_BATTERY_PAUSE;
+    assert(PSBatteryRecord(&h, s));
+    s.elapsed += 240;
+    s.event = PS_BATTERY_RESUME;
+    assert(PSBatteryRecord(&h, s));
+    assert(PSBatteryAt(&h, h.count - 1)->active == PSBatteryAt(&h, h.count - 2)->active);
+    assert(PSBatteryAt(&h, 3)->power == 1 && PSBatteryAt(&h, 3)->percent == 45);
+    s.event = PS_BATTERY_SAMPLE;
+    for (unsigned i = 0; i < 3 * PS_BATTERY_ROWS; ++i) {
+        s.elapsed += 60;
+        s.active += 60;
+        assert(PSBatteryRecord(&h, s));
+    }
+    s.event = PS_BATTERY_STOP;
+    assert(PSBatteryRecord(&h, s) && !PSBatteryRecord(&h, s));
+    assert(h.count == PS_BATTERY_ROWS && h.omitted == 2 * PS_BATTERY_ROWS + 9);
+    assert(PSBatteryAt(&h, 0)->percent == 35 && PSBatteryAt(&h, 0)->event == PS_BATTERY_START);
+    for (unsigned i = 1; i + 1 < h.count; ++i)
+        assert(PSBatteryAt(&h, i)->elapsed == s.elapsed - 60 * (h.count - 2 - i));
+    assert(PSBatteryAt(&h, h.count - 1)->event == PS_BATTERY_STOP && !PSBatteryAt(&h, h.count));
+    s = (PSBatterySample){.event=PS_BATTERY_START, .percent=-1};
+    assert(PSBatteryRecord(&h, s) && h.count == 1 && !h.omitted);
+    assert(PSBatteryAt(&h, 0)->percent == -1 && !PSBatteryAt(&h, 1));
+}
+
 static void test_frame_pacing(void) {
     const unsigned rates[] = {30, 40, 45, 60};
     assert(PS_FPS_COUNT == sizeof rates / sizeof rates[0]);
@@ -328,6 +377,73 @@ static void test_frame_timing(void) {
     assert(travel.bursts == 7 && !travel.hitches[0].priorBytes && travel.scenePeak.frame == 243);
 }
 
+static PSMetalStoredColor *find_test_color(void *ctx, PSHandleId id) {
+    PSMetalStoredColor *colors = ctx;
+    assert(id < 130);
+    return id == 129 ? NULL : &colors[id];
+}
+
+static void test_color_lifetime(void) {
+    PSMetalColorTrace trace = {0};
+    PSMetalStoredColor colors[130] = {0};
+    PSD3D11Tex2DDesc desc = {.Width=1312, .Height=604, .MipLevels=1, .ArraySize=1,
+                             .Format=PS_FMT_R8G8B8A8_UNORM};
+    const unsigned area = desc.Width * desc.Height;
+    // Two stored attachments have different first uses. A later clear must
+    // not hide the shader read, even when both refer to the same texture.
+    PSMetalTrackColor(&trace, &colors[1], 1, &desc, area, 0);
+    PSMetalTrackColor(&trace, &colors[65], 65, &desc, area, 0);
+    PSMetalObserveColor(&trace, &colors[1], PS_USE_SHADER);
+    PSMetalObserveColor(&trace, &colors[1], PS_USE_CLEAR);
+    PSMetalSubmitColors(&trace, PS_ORIGIN_WORLD, find_test_color, colors);
+    PSMetalFirstUses *world = &trace.totals[PS_ORIGIN_WORLD];
+    assert(world->pixels[PS_USE_SHADER] == area && !world->pixels[PS_USE_CLEAR]);
+    assert(PSMetalUnresolvedColors(world, 2 * area) == area);
+    assert(!trace.words && !trace.fresh[0] && !trace.fresh[1]);
+    // First load after Present is attributed to the producing gameplay frame.
+    PSMetalObserveColor(&trace, &colors[65], PS_USE_LOAD);
+    PSMetalTrackColor(&trace, &colors[65], 65, &desc, area, 1);
+    PSMetalObserveColor(&trace, &colors[65], PS_USE_CLEAR);
+    PSMetalSubmitColors(&trace, PS_ORIGIN_OTHER, find_test_color, colors);
+    assert(world->pixels[PS_USE_LOAD] == area && world->laterFrame == area);
+    assert(!PSMetalUnresolvedColors(world, 2 * area));
+    assert(trace.totals[PS_ORIGIN_OTHER].pixels[PS_USE_CLEAR] == area);
+    assert(!trace.totals[PS_ORIGIN_OTHER].noLoadCandidates && !world->noLoadCandidates);
+    // Release and reuse before Present, with and without a replacement.
+    PSMetalTrackColor(&trace, &colors[63], 63, &desc, area, 0);
+    PSMetalObserveColor(&trace, &colors[63], PS_USE_RELEASE);
+    PSMetalTrackColor(&trace, &colors[63], 63, &desc, area, 0);
+    PSMetalTrackColor(&trace, &colors[129], 129, &desc, area, 1);
+    PSMetalObserveColor(&trace, &colors[129], PS_USE_RELEASE);
+    PSMetalSubmitColors(&trace, PS_ORIGIN_WORLD, find_test_color, colors);
+    PSMetalObserveColor(&trace, &colors[63], PS_USE_READ);
+    assert(world->pixels[PS_USE_RELEASE] == 2 * area && world->pixels[PS_USE_READ] == area);
+    assert(world->noLoadCandidates == area && world->largest.format == desc.Format);
+    assert(world->largest.width == 1312 && world->largest.height == 604);
+    PSMetalTrackColor(&trace, &colors[1], 1, &desc, area, 0);
+    PSMetalSubmitColors(&trace, PS_ORIGIN_WORLD, find_test_color, colors);
+    PSMetalObserveColor(&trace, &colors[1], PS_USE_REPLACE);
+    assert(world->noLoadCandidates == 2 * area && world->pixels[PS_USE_REPLACE] == area);
+    // Excluded start/resume frames must not leak into the next window.
+    PSMetalTrackColor(&trace, &colors[1], 1, &desc, area, 0);
+    PSMetalSubmitColors(&trace, PS_ORIGIN_CURRENT, find_test_color, colors);
+    PSMetalObserveColor(&trace, &colors[1], PS_USE_CLEAR);
+    assert(!colors[1].pixels && !world->pixels[PS_USE_CLEAR]);
+    // Mips, array views and renderer-owned motion targets cannot establish
+    // a full guest texture overwrite.
+    desc.MipLevels = 2;
+    PSMetalTrackColor(&trace, &colors[1], 1, &desc, area, 0);
+    desc.MipLevels = 1;
+    desc.ArraySize = 2;
+    PSMetalTrackColor(&trace, &colors[1], 1, &desc, area, 0);
+    PSMetalTrackColor(&trace, NULL, 0, NULL, area, 0);
+    PSMetalSubmitColors(&trace, PS_ORIGIN_WORLD, find_test_color, colors);
+    assert(world->pixels[PS_USE_UNTRACKED] == 3 * area && !colors[1].pixels);
+    assert(PSMetalRegionUse(0,0,0, 1312,604,1, 1312,604,1) == PS_USE_REPLACE);
+    assert(PSMetalRegionUse(0,0,0, 1311,603,1, 1312,604,1) == PS_USE_PARTIAL);
+    assert(PSMetalRegionUse(1,0,0, 1311,604,1, 1312,604,1) == PS_USE_PARTIAL);
+}
+
 static void test_gameplay_timing(void) {
     PSFrameTiming t = {0};
     PSFrameCost game = {.scene=1, .draws=800, .d3d=0.005, .cpuCs=0.001,
@@ -337,9 +453,25 @@ static void test_gameplay_timing(void) {
         .changed=4, .unchanged=10, .writeMaps=1, .unchangedBytes=4096, .stagedBytes=1024};
     PSFrameCost menu = {.draws=8, .unchangedBytes=16, .stagedBytes=128,
         .passes={.color=1, .native=2, .backgrounds=1, .replacedDepthClears=1}};
-    PSTimingSubmit(&t, 1, game); // no preceding interval
-    PSTimingSubmit(&t, 1.016, game);
-    PSTimingSubmit(&t, 1.016, game); // duplicate
+    // A guest encoder with two attachments and one clear. Discard only
+    // the first at the end. Neither no-color encoders nor kept draws count.
+    PSMetalGuestColors colors = {0};
+    PSMetalColorStats frame = {0};
+    PSMetalRecordGuestEnd(&frame, PS_PASS_CLEAR, &colors, 0);
+    PSMetalGuestAttachment(&colors, 0, 1312, 604, 1);
+    PSMetalGuestAttachment(&colors, 2, 656, 302, 0);
+    PSMetalRecordGuestEnd(&frame, PS_PASS_KEEP, &colors, 0);
+    PSMetalRecordGuestEnd(&frame, PS_PASS_CLEAR, &colors, 1u);
+    assert(frame.ends[PS_PASS_CLEAR].passes == 1);
+    assert(frame.ends[PS_PASS_CLEAR].loaded == 1312 * 604);
+    assert(frame.ends[PS_PASS_CLEAR].stored == 656 * 302);
+    PSMetalRecordGuestEnd(&frame, PS_PASS_COLOR_INPUT, &colors, 0);
+    assert(frame.ends[PS_PASS_COLOR_INPUT].stored == 1312 * 604 + 656 * 302);
+    assert(!PSTimingSubmit(&t, 1, game)); // no preceding interval
+    PSFrameTotals *bucket = PSTimingSubmit(&t, 1.016, game);
+    assert(bucket == &t.world);
+    PSMetalAccumulateColors(&bucket->colors, &frame);
+    assert(!PSTimingSubmit(&t, 1.016, game)); // duplicate
     PSTimingDisplay(&t, 1, 1, 60);
     PSTimingDisplay(&t, 1.016, 1, 60);
     PSTimingGpuBatch(&t, 0.003, 1);
@@ -348,7 +480,7 @@ static void test_gameplay_timing(void) {
     // Let the menu evict every gameplay sample from the general windows.
     for (unsigned i = 0; i <= PS_TIMING_WINDOW; ++i) {
         double now = 2 + i * 0.010;
-        PSTimingSubmit(&t, now, menu);
+        assert(PSTimingSubmit(&t, now, menu) == &t.other);
         PSTimingDisplay(&t, now, 0, 60);
         PSTimingGpuBatch(&t, 0.001, 0);
     }
@@ -369,9 +501,15 @@ static void test_gameplay_timing(void) {
     PSTimingDisplay(&t, 99, 0, 60); // stale callback
     PSTimingDisplay(&t, 100.020, 1, 60);
     assert(t.worldDisplay.count == 2 && PSTimingSummarize(&t.worldDisplay).mean == 18);
-    PSTimingSubmit(&t, 100, game);
+    assert(!PSTimingSubmit(&t, 100, game));
     game.hasThreadTime = 0;
-    PSTimingSubmit(&t, 100.020, game);
+    bucket = PSTimingSubmit(&t, 100.020, game);
+    assert(bucket == &t.world);
+    PSMetalAccumulateColors(&bucket->colors, &frame);
+    assert(!t.other.colors.ends[PS_PASS_CLEAR].passes);
+    assert(t.world.colors.ends[PS_PASS_CLEAR].passes == 2);
+    assert(t.world.colors.ends[PS_PASS_CLEAR].stored == 2 * 656 * 302);
+    assert(t.world.colors.ends[PS_PASS_COLOR_INPUT].loaded == 2 * 1312 * 604);
     assert(t.world.frames == 2 && t.world.draws == 1600 && t.world.d3d == 0.010);
     assert(PSRenderPassTotal(t.world.passes) == 124 && t.world.passes.clearOnly == 8);
     assert(t.world.passes.drawRestores == 2 && t.world.passes.mergedRestores == 4);
@@ -847,8 +985,10 @@ void test_recomp_misc(void) {
     test_steam_keyboard();
     test_gamepad_sampling();
     test_constant_updates();
+    test_battery_history();
     test_frame_pacing();
     test_frame_timing();
+    test_color_lifetime();
     test_gameplay_timing();
     test_metal_cache();
     test_blend_bc_and_xinput();

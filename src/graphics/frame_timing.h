@@ -2,6 +2,7 @@
 #define PEAKSOULS_FRAME_TIMING_H
 #include <stdint.h>
 #include "frame_pacing.h"
+#include "metal_pass.h"
 
 // Only sort a snapshot when formatting a report.
 enum { PS_TIMING_WINDOW = 240, PS_HITCH_HISTORY = 4 };
@@ -42,6 +43,8 @@ typedef struct {
     double d3d, cpuThread, cpuCs, waits, drawable;
     uint64_t draws, changed, unchanged, writeMaps, unchangedBytes, stagedBytes;
     PSRenderPassCounts passes;
+    PSMetalColorStats colors;
+    PSMetalFirstUses firstUses;
 } PSFrameTotals;
 
 typedef struct {
@@ -144,13 +147,16 @@ static inline void PSTimingHitch(PSFrameTiming *t, double now, PSFrameCost cost)
 
 // Store work with the gap it belongs to. Other series can advance at different
 // rates, especially when the GPU executes several batches per present.
-static inline void PSTimingSubmit(PSFrameTiming *t, double now, PSFrameCost cost) {
+// Return the accepted interval's totals for attachment statistics. Keep the
+// breakdown out of the rolling cost history and hitch snapshots.
+static inline PSFrameTotals *PSTimingSubmit(PSFrameTiming *t, double now, PSFrameCost cost) {
     PSTimingSeries *s = &t->submitted;
-    if (!(now > s->previous)) return;
+    if (!(now > s->previous)) return NULL;
+    PSFrameTotals *sum = NULL;
     ++t->frame;
     ++t->capFrames[PSFrameRateIndex(cost.fps)];
     if (s->previous > 0) {
-        PSFrameTotals *sum = cost.scene ? &t->world : &t->other;
+        sum = cost.scene ? &t->world : &t->other;
         ++sum->frames;
         sum->draws += cost.draws;
         sum->passes.color += cost.passes.color;
@@ -185,6 +191,7 @@ static inline void PSTimingSubmit(PSFrameTiming *t, double now, PSFrameCost cost
         t->recent = 0;
     }
     PSTimingTick(s, now);
+    return sum;
 }
 
 static inline PSFrameCost PSTimingWorst(const PSFrameTiming *t) {

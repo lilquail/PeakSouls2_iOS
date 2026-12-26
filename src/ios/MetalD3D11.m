@@ -108,14 +108,22 @@ static BOOL lockForSubmission(PSMetalD3D11 *self) {
     return 1;
 }
 
-void ps_metal_end_pass(PSMetalD3D11 *self) {
+void ps_metal_end_pass(PSMetalD3D11 *self, PSMetalPassEnd reason) {
     if (!self->_render) return;
+    PSMetalRecordGuestEnd(&self->_frameColors, reason, &self->_guestColors, self->_passColorDiscardMask);
     unsigned cm = self->_passColorMask;
     while (cm) {
         unsigned i = (unsigned)__builtin_ctz(cm);
         cm &= cm - 1u;
-        [self->_render setColorStoreAction:(self->_passColorDiscardMask & (1u << i))
-                                            ? MTLStoreActionDontCare : MTLStoreActionStore
+        BOOL discard = (self->_passColorDiscardMask & (1u << i)) != 0;
+        if (!discard && reason == PS_PASS_COLOR_CHANGE && (self->_guestColors.mask & (1u << i))) {
+            PSHandleId resource = PSMetalViewResource(&self->_rt, self->_targets.rtv[i]);
+            const PSD3D11Object *o = PSD3D11GetObject(&self->_rt, resource);
+            PSMetalTrackColor(&self->_colorTrace, findStoredColor((__bridge void *)self, resource), resource,
+                              o && o->kind == PS_OBJ_TEX2D ? &o->u.tex2d : NULL,
+                              self->_guestColors.pixels[i], self->_guestColors.loads & (1u << i));
+        }
+        [self->_render setColorStoreAction:discard ? MTLStoreActionDontCare : MTLStoreActionStore
                                    atIndex:i];
     }
     if (self->_passHasDepth) {
@@ -259,7 +267,7 @@ static void releaseInFlightFrame(PSMetalD3D11 *self) {
 
 void ps_metal_commit_batch_internal(PSMetalD3D11 *self, BOOL wait, BOOL releaseFrame, BOOL recordGpu) {
     ps_metal_end_blit(self);
-    ps_metal_end_pass(self);
+    ps_metal_end_pass(self, PS_PASS_SUBMIT);
     if (self->_uploadBatch) ps_metal_commit_upload_batch(self);
     id<MTLCommandBuffer> cb = self->_batch;
     uint64_t seq = cb ? self->_batchSeq : 0;
@@ -357,7 +365,7 @@ id<MTLCommandBuffer> ps_metal_batch(PSMetalD3D11 *self) {
 }
 
 id<MTLBlitCommandEncoder> ps_metal_blit_encoder(PSMetalD3D11 *self) {
-    ps_metal_end_pass(self);
+    ps_metal_end_pass(self, PS_PASS_TRANSFER);
     if (self->_blit) return self->_blit;
     id<MTLCommandBuffer> cb = ps_metal_batch(self);
     if (!cb) return nil;
@@ -948,6 +956,16 @@ static void stopSubmissionAndCompiler(PSMetalD3D11 *self, BOOL cancelArchives) {
 }
 
 // ---- PSMetalD3D11 Lifecycle & Telemetry ----
+NSString *PSThermalStateName(NSInteger state) {
+    switch (state) {
+        case NSProcessInfoThermalStateNominal: return @"nominal";
+        case NSProcessInfoThermalStateFair: return @"fair";
+        case NSProcessInfoThermalStateSerious: return @"serious";
+        case NSProcessInfoThermalStateCritical: return @"critical";
+        default: return @"unknown";
+    }
+}
+
 static void appendFrameTotals(NSMutableString *report, NSString *label, const PSFrameTotals *sum) {
     if (!sum->frames) return;
     double n = sum->frames, ms = 1000.0 / n;
@@ -965,6 +983,39 @@ static void appendFrameTotals(NSMutableString *report, NSString *label, const PS
         p.clearOnly / n, p.restores / n, p.backgrounds / n, p.toneClears / n, p.replacedDepthClears / n];
     [report appendFormat:@"%@ guest restores per frame • %.3f merged with draws, %.3f separate for draws, %.3f for transfers\n",
         label, p.mergedRestores / n, p.drawRestores / n, (p.restores - p.drawRestores) / n];
+    if (!p.color) return;
+    static const char *const names[PS_PASS_END_COUNT] = {
+        [PS_PASS_COLOR_INPUT] = "color to input", [PS_PASS_COLOR_CHANGE] = "other color change",
+        [PS_PASS_DEPTH_CHANGE] = "depth change", [PS_PASS_NATIVE] = "native",
+        [PS_PASS_MOTION] = "motion", [PS_PASS_STENCIL] = "stencil", [PS_PASS_VISIBILITY] = "visibility",
+        [PS_PASS_CLEAR] = "clear", [PS_PASS_DRAIN] = "pending clear", [PS_PASS_TRANSFER] = "transfer",
+        [PS_PASS_UPSCALE] = "upscale", [PS_PASS_PRESENT] = "present", [PS_PASS_SUBMIT] = "submit",
+        [PS_PASS_RELEASE] = "release"
+    };
+    [report appendFormat:@"%@ guest color ends per frame • passes (MP loaded/stored)", label];
+    for (unsigned i = 0; i < PS_PASS_END_COUNT; ++i) {
+        const PSMetalColorTotals *end = &sum->colors.ends[i];
+        if (end->passes)
+            [report appendFormat:@", %s %.3f (%.3f/%.3f)", names[i], end->passes / n,
+                end->loaded / (n * 1e6), end->stored / (n * 1e6)];
+    }
+    [report appendString:@"\n"];
+    uint64_t stored = sum->colors.ends[PS_PASS_COLOR_CHANGE].stored;
+    if (stored) {
+        const PSMetalFirstUses *uses = &sum->firstUses;
+        const uint64_t *pixels = uses->pixels;
+        double mp = 1.0 / (n * 1e6);
+        [report appendFormat:@"%@ other color change first use (MP/frame) • %.3f stored, %.3f shader, %.3f load, "
+            "%.3f other read, %.3f clear, %.3f replaced, %.3f partial, %.3f released, %.3f untracked, "
+            "%.3f unresolved, %.3f first used in later frames\n",
+            label, stored * mp, pixels[PS_USE_SHADER] * mp, pixels[PS_USE_LOAD] * mp,
+            pixels[PS_USE_READ] * mp, pixels[PS_USE_CLEAR] * mp, pixels[PS_USE_REPLACE] * mp,
+            pixels[PS_USE_PARTIAL] * mp, pixels[PS_USE_RELEASE] * mp, pixels[PS_USE_UNTRACKED] * mp,
+            PSMetalUnresolvedColors(uses, stored) * mp, uses->laterFrame * mp];
+        if (uses->noLoadCandidates)
+            [report appendFormat:@"%@ stored without load or observed read • %.3f MP/frame, largest %ux%u DXGI %u\n",
+                label, uses->noLoadCandidates * mp, uses->largest.width, uses->largest.height, uses->largest.format];
+    }
 }
 
 @implementation PSMetalD3D11
@@ -1111,14 +1162,7 @@ static void appendFrameTotals(NSMutableString *report, NSString *label, const PS
         displayed = _timing.displayed.previous;
     }
     double now = CACurrentMediaTime();
-    NSString *thermal;
-    switch ([NSProcessInfo processInfo].thermalState) {
-        case NSProcessInfoThermalStateNominal:  thermal = @"nominal"; break;
-        case NSProcessInfoThermalStateFair:     thermal = @"fair"; break;
-        case NSProcessInfoThermalStateSerious:  thermal = @"serious"; break;
-        case NSProcessInfoThermalStateCritical: thermal = @"critical"; break;
-        default: thermal = @"unknown"; break;
-    }
+    NSString *thermal = PSThermalStateName([NSProcessInfo processInfo].thermalState);
     return [NSString stringWithFormat:
         @"submitted %u, displayed %u, age ms %.0f/%.0f, GPU errors %u, Metal %.0f MiB, thermal %@",
         frame, self.displayedFrames, submitted ? (now - submitted) * 1000 : -1,
@@ -1143,6 +1187,14 @@ static void appendFrameTotals(NSMutableString *report, NSString *label, const PS
 
 - (void)setFrameRateLimit:(unsigned)fps {
     __atomic_store_n(&_frameRateLimit, PSFrameRateAt(PSFrameRateIndex(fps)), __ATOMIC_RELAXED);
+}
+
+- (unsigned)frameRateLimit {
+    return __atomic_load_n(&_frameRateLimit, __ATOMIC_RELAXED);
+}
+
+- (double)activeSeconds {
+    @synchronized(self) { return _timing.activeSeconds; }
 }
 
 - (void)setPaused:(BOOL)paused {
@@ -1187,7 +1239,7 @@ static void appendFrameTotals(NSMutableString *report, NSString *label, const PS
     _bytesBeforeDrain = _device.currentAllocatedSize;
     PSMetalResetClears(&_clears);
     ps_metal_end_blit(self);
-    ps_metal_end_pass(self);
+    ps_metal_end_pass(self, PS_PASS_RELEASE);
     if (_uploadBlit) { [_uploadBlit endEncoding]; _uploadBlit = nil; }
     _uploadBatch = nil;
     _upStage = (PSStageArena){0};

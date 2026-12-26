@@ -126,6 +126,7 @@ enum { NSOperationQueuePriorityVeryHigh = 8 };
 - (void)waitUntilAllOperationsAreFinished;
 @end
 @interface NSThread : NSObject
++ (BOOL)isMainThread;
 - (instancetype)initWithTarget:(id)target selector:(SEL)action object:(id)object;
 @property NSUInteger stackSize;
 @property NSInteger qualityOfService;
@@ -133,6 +134,8 @@ enum { NSOperationQueuePriorityVeryHigh = 8 };
 @end
 extern NSString *const UIApplicationUserDidTakeScreenshotNotification;
 extern NSString *const UIApplicationDidReceiveMemoryWarningNotification;
+extern NSString *const UIDeviceBatteryLevelDidChangeNotification;
+extern NSString *const UIDeviceBatteryStateDidChangeNotification;
 @interface NSNumber : NSObject
 + (instancetype)numberWithDouble:(double)value;
 + (instancetype)numberWithBool:(BOOL)value;

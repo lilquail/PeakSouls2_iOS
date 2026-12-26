@@ -24,7 +24,11 @@ Tap **Apply** to rebuild the scene targets and save the accepted scale for the n
 
 ## Comparing battery life at 60 FPS
 
-Use the same route, brightness, render preset and starting thermal state for each run. Set **Display → FPS cap** to 60 before launch. Warm the shader cache first, let the phone cool, then play unplugged for 20 minutes. Record the battery percentage at both ends. Repeat the run to check whether a small change holds up.
+Use the same route, brightness, render preset and starting thermal state for each run. Set **Display → FPS cap** to 60 before launch. Warm the shader cache first, let the phone cool, then play unplugged for 20 minutes. Repeat the run to check whether a small change holds up.
+
+**Battery timeline** pairs elapsed seconds since monitoring began with active rendering seconds, excluding app pauses from the second number. Each row includes the reported percentage, power state, FPS cap and thermal state. Compare uninterrupted unplugged stretches at the same cap. The first unplugged reading is a better starting point than the launch reading if the phone started on a charger. A steady percentage over a short interval can reflect rounding.
+
+The app samples at launch and stop, on pause and resume, when an FPS change is applied and when iOS sends battery notifications. The existing 15-second session check also samples the battery. The report keeps changes and roughly one reading per minute when stable. Long sessions keep the first reading and the latest 127, with a count of omitted readings.
 
 The **FPS cap** line counts submitted frames at each setting. To compare caps, use a separate session for each. Changing the cap resets the display interval windows when the first frame at the new rate appears. Gameplay totals and thermal samples still cover the whole session.
 
@@ -33,6 +37,14 @@ After stopping, check **Resolution** and **Thermal samples** in the startup repo
 Compare **Gameplay** across runs. It averages frames with a world camera over the session, including any overlay drawn over the world. **No world** covers menus, loading screens and other frames without that camera. Both work with MetalFX on or off. The first submission at launch or after a pause has no preceding interval and is excluded. Present thread CPU measures one thread. D3D measures elapsed dispatch time, which can overlap that CPU time.
 
 **Gameplay constants per frame** separates changed updates, identical updates and writable maps. Unchanged KiB counts the input that matched. Staged KiB counts actual copies into Metal constant buffers. These figures describe CPU work and cannot measure physical memory bandwidth.
+
+**Gameplay guest color ends per frame** groups guest color passes by what ended each encoder. The counts should add up to **guest color** in the pass totals, allowing for rounding. Each pair in parentheses gives the megapixels of color attachments loaded and stored by those passes, including motion output. Clears skip loads and discarded attachments skip stores. These areas help rank passes by size. Compression, caching and partial writes can change actual memory traffic.
+
+**Color to input** means the next draw switched color targets and bound a previous color resource in a slot referenced by its vertex or pixel shader. Check the texture views and sampling coordinates before merging these passes. **Depth change**, **motion**, **stencil** and **visibility** mean the color views stayed the same. Look for large store areas in these groups first. The **No world** line separates menus and loading screens from gameplay.
+
+**Other color change first use** follows each stored image through its parent texture until the first subsequent use. The amounts are megapixels per producing frame. A shader binding, attachment load, source copy, upscale or presentation can require the old pixels. A clear, full replacement or resource release ends their lifetime. Partial writes remain separate. The later-frame figure overlaps those categories and stays with the original gameplay or menu frame.
+
+**Untracked** includes array and mip views, internal motion output and ambiguous uses. **Unresolved** means the report ended before the next use. **Stored without load or observed read** flags passes that started without loading old pixels and ended in a clear, full replacement or release before any observed read. The dimensions and DXGI format identify the largest such image. Check all uses of that resource before considering memoryless storage. The counters never decide whether to discard pixels.
 
 **Gameplay display** keeps up to 240 intervals between consecutive world frames. **Gameplay GPU** keeps up to 240 timed command batches submitted with a world camera. A frame can use several batches. Both windows survive a return to the title screen. The general **Frame timing** window includes menus. For a MetalFX comparison, keep render scale fixed, change only MetalFX between launches and finish each route in the same scene.
 

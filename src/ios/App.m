@@ -13,6 +13,7 @@
 #ifdef PS_AOT
 #import "Gamepad.h"
 #import "AudioOut.h"
+#include "battery_timing.h"
 #include "metal_pass.h"
 #include "Prologue.h"
 #include "recomp_ios.h"
@@ -54,7 +55,8 @@
     PSGamepadOverlay *gamepad;
     PSGameFolder *compiledSession;
     PSMemorySample gameMemory;
-    NSString *batteryStart;
+    PSBatteryHistory batteryHistory;
+    uint64_t batteryBegan;
     BOOL batteryWasEnabled;
     NSString *sessionTag;
     BOOL awaitingFrame;
@@ -63,20 +65,33 @@
 #endif
 }
 #ifdef PS_AOT
+- (void)recordBattery:(PSBatteryEvent)event;
 - (void)presentKeyboardWithTitle:(NSString *)title existing:(NSString *)existing
                         maxChars:(uint32_t)maxChars password:(BOOL)isPwd;
 #endif
 @end
 
 #ifdef PS_AOT
-static NSString *batteryReading(UIDevice *device) {
-    float level = device.batteryLevel;
-    if (!(level >= 0 && level <= 1)) return @"unavailable";
-    NSInteger state = device.batteryState;
-    NSString *power = state == UIDeviceBatteryStateUnplugged ? @"unplugged" :
-                      state == UIDeviceBatteryStateCharging ? @"charging" :
-                      state == UIDeviceBatteryStateFull ? @"full" : @"power unknown";
-    return [NSString stringWithFormat:@"%.0f%% (%@)", level * 100.0, power];
+static NSString *batteryLine(const PSBatterySample *s) {
+    NSString *level = s->percent < 0 ? @"unavailable" : [NSString stringWithFormat:@"%d%%", s->percent];
+    NSString *power = s->power == UIDeviceBatteryStateUnplugged ? @"unplugged" :
+                      s->power == UIDeviceBatteryStateCharging ? @"charging" :
+                      s->power == UIDeviceBatteryStateFull ? @"full" : @"unknown";
+    static const char *const events[] = {" start", "", " pause", " resume", " stop"};
+    return [NSString stringWithFormat:@"%u/%u %@ %@ %u %@%s", s->elapsed, s->active, level, power,
+            s->fps, PSThermalStateName(s->thermal), events[s->event]];
+}
+
+static NSString *batteryReport(const PSBatteryHistory *history) {
+    if (!history->count) return @"";
+    NSMutableString *text = [NSMutableString stringWithCapacity:64 + history->count * 40];
+    [text appendString:@"\nBattery timeline • elapsed/active seconds, level, power, FPS cap, thermal"];
+    for (unsigned i = 0; i < history->count; ++i) {
+        if (i == 1 && history->omitted)
+            [text appendFormat:@"\n%u earlier readings omitted", history->omitted];
+        [text appendFormat:@"\n%@", batteryLine(PSBatteryAt(history, i))];
+    }
+    return text;
 }
 
 static __weak PSController *g_activeController = nil;
@@ -124,6 +139,10 @@ static void psUncaughtException(NSException *exc) {
         name:UIApplicationUserDidTakeScreenshotNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(gameMemoryWarning:)
         name:UIApplicationDidReceiveMemoryWarningNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(gameBatteryChanged:)
+        name:UIDeviceBatteryLevelDidChangeNotification object:[UIDevice currentDevice]];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(gameBatteryChanged:)
+        name:UIDeviceBatteryStateDidChangeNotification object:[UIDevice currentDevice]];
     NSString *recovered = PSRecoverUnfinishedSessionLog(@BUILD_ID);
     if (recovered.length) {
         [self saveReport:recovered];
@@ -327,6 +346,7 @@ static void psUncaughtException(NSException *exc) {
         PSSaveRenderScale(preset, percent);
         PSSaveFrameRate(fps);
         [controller->launching->renderer setFrameRateLimit:fps];
+        [controller recordBattery:PS_BATTERY_SAMPLE];
         controller->renderSize = next;
         controller->outputSize = PSPrefTemporalUpscale() ? controller->nativeSize : next;
         PSAOTLogLine("display", PSRenderSizeLabel(next, controller->outputSize).UTF8String);
@@ -339,6 +359,31 @@ static void psUncaughtException(NSException *exc) {
         displayToggle.enabled = 0;
         [launching->renderer requestWidth:next.width height:next.height completion:finish];
     }
+}
+- (void)recordBattery:(PSBatteryEvent)event {
+    if (!gameSurface || !launching || !launching->renderer) return;
+    if (event != PS_BATTERY_START && !batteryHistory.count) return;
+    uint64_t now = PSD3D11DispatchTicks();
+    if (event == PS_BATTERY_START) batteryBegan = now;
+    UIDevice *device = [UIDevice currentDevice];
+    PSBatterySample sample = {
+        .elapsed = (unsigned)((now - batteryBegan) * PSD3D11DispatchTickSeconds() + 0.5),
+        .active = (unsigned)(launching->renderer.activeSeconds + 0.5),
+        .fps = launching->renderer.frameRateLimit,
+        .percent = PSBatteryPercent(device.batteryLevel),
+        .power = (int)device.batteryState,
+        .thermal = (int)[NSProcessInfo processInfo].thermalState,
+        .event = event
+    };
+    if (PSBatteryRecord(&batteryHistory, sample))
+        PSAOTLogLine("battery", batteryLine(&sample).UTF8String);
+}
+- (void)gameBatteryChanged:(id)note {
+    if (![NSThread isMainThread]) {
+        [self performSelectorOnMainThread:@selector(gameBatteryChanged:) withObject:note waitUntilDone:0];
+        return;
+    }
+    if (sceneActive) [self recordBattery:PS_BATTERY_SAMPLE];
 }
 - (void)logGameEvent:(const char *)event {
     if (!gameSurface || !launching) return;
@@ -355,8 +400,9 @@ static void psUncaughtException(NSException *exc) {
 - (void)saveLiveReport:(NSString *)status attempt:(PSGameFolder *)attempt {
     if (!attempt->renderer) return;
     unsigned elapsed = (unsigned)(CACurrentMediaTime() - launchBegan);
-    [self saveReport:PSFormatLiveReport(@BUILD_ID, status, elapsed,
-        attempt->renderer.displayedFrames, gameMemory, sessionTag, [attempt->renderer timingReport])];
+    NSString *checkpoint = PSFormatLiveReport(@BUILD_ID, status, elapsed,
+        attempt->renderer.displayedFrames, gameMemory, sessionTag, [attempt->renderer timingReport]);
+    [self saveReport:[NSString stringWithFormat:@"%@%@", checkpoint, batteryReport(&batteryHistory)]];
 }
 - (void)gameMemoryWarning:(id)note {
     (void)note;
@@ -380,7 +426,10 @@ static void psUncaughtException(NSException *exc) {
     }
     // Steady state: poll every 5 s, log every 15 s (persist NSUserDefaults only on lifecycle/stop events).
     unsigned tick = gameSamples++;
-    if (!(tick % 3)) [self logGameEvent:"sample"];
+    if (!(tick % 3)) {
+        [self recordBattery:PS_BATTERY_SAMPLE];
+        [self logGameEvent:"sample"];
+    }
     else PSSampleFootprint(&gameMemory);
     [self performSelector:@selector(sampleGameMemory:) withObject:attempt afterDelay:5.0];
 }
@@ -440,7 +489,7 @@ static void psUncaughtException(NSException *exc) {
     UIDevice *device = [UIDevice currentDevice];
     batteryWasEnabled = device.batteryMonitoringEnabled;
     device.batteryMonitoringEnabled = 1;
-    batteryStart = batteryReading(device);
+    [self recordBattery:PS_BATTERY_START];
     [gamepad startPolling];
     g_activeController = self;
     PSAOTSetKeyboardHandler(psShowKeyboardCallback);
@@ -540,6 +589,7 @@ static void psUncaughtException(NSException *exc) {
     PSAOTLogLine("ui", "stopActiveGame start");
     if (gameSurface && launching->renderer) {
         PSSampleFootprint(&gameMemory);
+        [self recordBattery:PS_BATTERY_STOP];
         [self saveLiveReport:@"Stopped by user" attempt:launching];
     }
     stopGame.enabled = 0;
@@ -700,11 +750,12 @@ static void psUncaughtException(NSException *exc) {
         [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(sampleGameMemory:) object:launching];
         [gamepad stopPolling];
         NSString *battery = nil;
-        if (batteryStart) {
+        if (batteryHistory.count) {
+            [self recordBattery:PS_BATTERY_STOP];
+            battery = batteryReport(&batteryHistory);
+            batteryHistory = (PSBatteryHistory){0};
             UIDevice *device = [UIDevice currentDevice];
-            battery = [NSString stringWithFormat:@"\nBattery at launch and stop • %@ → %@", batteryStart, batteryReading(device)];
             device.batteryMonitoringEnabled = batteryWasEnabled;
-            batteryStart = nil;
         }
         PSAOTSetKeyboardHandler(NULL);
         g_activeController = nil;
@@ -922,6 +973,7 @@ static void psUncaughtException(NSException *exc) {
             awaitingFrame = 1;
         }
         [launching->renderer setPaused:!isActive];
+        [self recordBattery:isActive ? PS_BATTERY_RESUME : PS_BATTERY_PAUSE];
         PSAudioOutSetPaused(!isActive);
         [self logGameEvent:isActive ? "active" : "inactive"];
         if (isActive)
